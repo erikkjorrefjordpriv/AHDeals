@@ -1,0 +1,33 @@
+# AHDeals
+
+A World of Warcraft addon for the auction house (made for WoW Forever, Interface 16001: classic content with the modern
+auction house). It finds green gear with a random suffix ("of the Bandit", "of the Beast" ...) listed far below what it
+sells for, buys it with one click and helps you post it again.
+
+## Install
+
+Copy the folder to `World of Warcraft/_forever_/Interface/AddOns/AHDeals` and restart the game.
+
+## Use
+
+- Open the auction house: the **AHDeals** button sits above its window. `/ahdeals` opens it too, `/ahdeals log` gives a
+  summary in the chat.
+- **Deals:** pick a suffix in the menu (a click searches it) or press **Sweep** to search the ticked ones in turn.
+  Each deal has a **Buy** button that buys exactly the auction shown, at the price shown. **Min profit** is the least
+  profit a deal must make.
+- **Scan** (bottom right) reads the whole auction house, at most once per 15 minutes (the game's limit). The scans are
+  the price data: the more you scan, the better the prices.
+- **Sell:** your bags' gear with a suggested price and duration; post one by one.
+
+The addon learns from what it sees: scans, item searches and your auction house mail (sold, expired, bought). All of it
+is kept in `WTF/Account/<account>/SavedVariables/AHDeals.lua`.
+
+## Files
+
+- `AHDeals.lua` the price list, the Deals page, the scan; `Search.lua` suffix searches and buying; `Sell.lua` the Sell
+  page; `Record.lua` keeps every item search; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
+- `Market.lua`, `Prices.lua`, `Wanted.lua` are made by the tools below and are not in git. Without them the addon uses
+  its built-in defaults.
+- `tools/` (Python 3, optional): `archive.py --watch` copies the saved variables out of the game after every save into
+  `_forever_/AHDealsArchive` and builds a database there (`ahdata.py`); `market.py`, `turnover.py`, `backtest.py`,
+  `ideas.py` and `report.py` analyse it; `params.py` holds the model's parameters.

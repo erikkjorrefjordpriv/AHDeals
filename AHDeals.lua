@@ -1,0 +1,3113 @@
+local ADDON, NS = ...
+
+-- AHDeals: finds deals in searches of the auction house for a suffix ("of the Beast" ...: Search.lua) against a price
+-- list - what each item sells for by the model below. The model learns from Blizzard's full auction house scan
+-- (C_AuctionHouse.ReplicateItems, once every 15 minutes for all addons together - a scan started by another addon is
+-- read along): the scan is price data only, its own deals (analyze) are not listed any more.
+--
+-- The model, per item (random bonuses like "of the Tiger" each on their own). Auctions sorted by buyout per unit:
+-- p1 <= p2 <= ... with quantities q. A flip = buying the k cheapest auctions (Q units for the cost C) and listing
+-- them again just under the next price s = p[k+1] - the only price that sells at once, as everything cheaper is gone.
+--   profit(k) = Q * s * 0.95 - C          (5 % auction house cut)        ROI(k) = profit / C
+-- A cut k counts when
+--   * profit(k) >= "Min profit" (the box under the list) and ROI(k) >= db.minRoi (100 % = the money doubles; a saved
+--     setting without a box since 3.12.2026)
+--   * the price s is carried by a market: within s .. 2s there are at least 3 auctions, of more than one seller,
+--     with at least 3 x the units bought (so the flip is a small part of what is listed around the sell price)
+--   * s is at most 1.25 x the usual price of earlier scans, when there is one (a market listed high as bait)
+-- Without such a market (a single auction of an item) the usual price of earlier scans is the sell price: the up to
+-- 3 cheapest auctions count when they are that far below it. Not when that price came from one
+-- or two auctions and is still asked now: an auction that is still there has not sold at its price.
+-- Items with a random suffix ("of the Tiger") are measured against the base price of their kind (cloth, leather,
+-- cloak ...) and required level with a plain suffix; the suffix index says how many times that a suffix goes for.
+-- Suffixes below db.minSuffix (1.2, no box) are left out. What an item is worth comes from the sales seen between two scans
+-- (auctions gone before their time was up), else from the asking prices; sell prices are cut at 1.25 x that, and a
+-- wanted suffix priced like a plain one counts as a deal even as a single auction.
+-- Of the cuts that count, the one with the highest profit is taken: a thin step in between (1 auction at 60s
+-- between deals at 20s and a market at 1g) is bought too when that pays more.
+
+-- LOAD_MAX: seconds to wait for item data while reading a scan (6 s lost a fifth of the items, 1.12.2026)
+local AH_CUT, COOLDOWN, BATCH, WAIT, LOAD_MAX = 0.05, 900, 1000, 60, 12
+local HIST_EVERY, HIST_KEEP, HIST_MAX_AGE, TARGET_AGE = 4 * 3600, 7, 30, 86400
+-- suffixes: base prices, indexes and what they are worth (see the analysis below)
+local SFX_ITEMS, PLAIN_MAX = 8, 1.15
+local BASE_WINDOWS, BASE_MIN, ITEM_F = { 2, 5 }, 6, { 0.7, 1.4 }
+-- sales: followed between scans up to 12 hours apart, for items with up to 60 auctions; used for 14 days
+local TRACK_MAX, TRACK_N, MIN_LEFT_UNKNOWN, SOLD_KEEP, SOLD_DAYS, SOLD_MIN = 12 * 3600, 60, 1800, 40, 14, 4
+-- every scan goes to the archive outside the game (tools/archive.py): kept until it has been on disk this long, at
+-- most this many waiting
+local ARCHIVE_GRACE, PENDING_MAX = 120, 8
+-- how fast things sell (see "how fast things sell" below): auctions of 8 hours (the game offers 2, 8 and 24), the
+-- chance within 24 hours; the top list: the 20 best by expected profit with a chance of 25 % and more.
+-- SELL_Q: a price of earlier scans is sold at 90 % of it (30.11.2026: own auctions under the usual price sold 73-78 %,
+-- those up to 25 % over it 22 %); HIST_CAP and WORTH_CAP 1: never more than that usual price / what it is worth
+local RATE_HALF, POST_HOURS, SELL_HOURS = 7 * 86400, 8, 24
+-- cheap substitutes (see below); STALE_AFTER: a cheap auction still there after 2 hours is no deal
+-- LIKE / EQ_K: another item competes when it is worth 80 % of ours or more; the sell price is cut when 5 of them are
+-- cheaper for what they are (with 2 almost no deal was left, 1.12.2026: in 8 levels there are nearly always two cheap
+-- ones - mostly deals themselves, soon bought)
+-- SUB_DOWN: an item up to 5 levels lower is worn by the same buyers too
+-- EQ_K 10: our own buys (1.12.2026) - with 4, 10 of 36 that sold were left out and 16 of 24 that did not sell caught;
+-- with 10, 6 and the same 16 (a few cheaper ones do not stop a sale, a flood does)
+-- VENDOR_X: an item is only worth the auction house when it brings 1.5 x what a vendor pays (after the cut);
+-- PROFILE: an alternative must have about the same stats as ours (their mix alike from 0.8 on, 1 = the same mix):
+-- players look for a kind of item - a Tiger next to a Bear of the same worth is no competition (1.12.2026: without
+-- this, 57 of 96 deals were left out, most of them the dearer suffixes)
+-- PROFILE_BETTER, BETTER: a less alike mix (from 0.6) competes too when it is worth 1.1 x ours or more to our buyers
+-- VENDOR_ROI: a vendor deal must bring half its price again or more (1.12.2026: 1s 31c on 45s was not worth it)
+-- PRM: the algorithm's parameters (the comments above tell what each does and why it has its value). These are the
+-- defaults; the model overrides them (AHDealsMarket.params in Market.lua, written by tools/market.py from
+-- tools/params.py), so what changes them is decided outside the game, from the backtests (2.12.2026)
+local PRM = {
+  MIN_NORMAL = 3, BAND = 2, DEPTH = 3, HIST_CAP = 1, HIST_STILL = 0.8, HIST_LISTINGS = 3, -- finding deals
+  SFX_POP = 1.5, SFX_SAFE = 0.7, SFX_SAFE_SOLD = 0.85, WORTH_CAP = 1, SELL_Q = 0.9, -- what they sell for
+  SUB_LEVELS = 2, SUB_MAX = 5, STALE_AFTER = 2 * 3600, LIKE = 0.8, EQ_K = 10, SUB_DOWN = 5, -- the rules
+  OUTLIER = 0.7, PROFILE = 0.8, PROFILE_BETTER = 0.6, BETTER = 1.1, VENDOR_X = 1.5, VENDOR_ROI = 0.5,
+  SELL_GUARD = 0.7, TOP_N = 20, MIN_SELL = 0.25, -- selling, the top list
+  -- the price list's sources and how sure it is (valueOf, 3.12.2026)
+  W_OWN = 1, W_OWNE = 0.5, F_OWNE = 0.85, W_API = 0.5, F_API = 0.95, W_SOLD = 0.3, W_HIST = 0.2, W_PRIOR = 0.5,
+  W_UNSOLD = 0.3, F_UNSOLD = 0.85, W_ALT = 0.5, F_ALT = 1.5, QTY_PER_SALE = 1,
+  HALF_OWN = 14, HALF_API = 7, HALF_SOLD = 7, HALF_HIST = 3,
+  LOW_ROI = 1.5,
+  -- the sell model (the private sellmodel.py): the chance an auction sells before it runs out, by the sales seen, the other
+  -- copies out, the API's spread, the price against the value and against the cheapest other, the duration and the
+  -- market's pace in its hours (3.12.2026: fit on 34 549 single suffix items after a cut, its DEFAULT;
+  -- AHDealsPrices.sell, fit again by the private pricing.py as the data grows, comes first)
+  SELL_B = { 0.10, 0.82, -0.53, 0.07, -2.22, 0.79, -0.58, -0.02, -1.4, 0.8, 1.0 },
+  -- the Sell page's price and duration (NS.BestPost): the most expected - 95 % of the price, less the deposits of the
+  -- posts that run out (posted again each time) and SELL_TEMPO of the price per day until it sells (a little lower
+  -- for a faster sale); one that ran out goes up again at the next round of posting, SELL_GAP hours on at the soonest
+  SELL_TEMPO = 0.1, SELL_GAP = 8,
+}
+do
+  local M = type(AHDealsMarket) == "table" and type(AHDealsMarket.params) == "table" and AHDealsMarket.params or {}
+  for k, v in pairs(M) do
+    if type(PRM[k]) == "number" and type(v) == "number" then PRM[k] = v end
+  end
+end
+NS.P = PRM
+NS.VENDOR_X = PRM.VENDOR_X
+local ROWS, ROW_H, WIDTH = 16, 20, 600 -- (600: the Sell page's width; the list kept narrow, 3.12.2026)
+
+local db
+local groups, results = nil, {}
+local scanAt -- when the scan in groups was made
+local state, progress, token, lastDone = "idle", 0, 0, -100
+local ahOpen, offset = false, 0
+local win, openBtn
+local refresh, setStatus
+
+local function msg(s) print("|cff33ff99AHDeals:|r " .. s) end
+
+local function money(c)
+  c = math.floor(c + 0.5)
+  local g, s, k = math.floor(c / 10000), math.floor(c / 100) % 100, c % 100
+  if g > 0 then return string.format("|cffffd700%dg|r |cffc7c7cf%02ds|r", g, s) end
+  if s > 0 then return string.format("|cffc7c7cf%ds|r |cffeda55f%02dc|r", s, k) end
+  return string.format("|cffeda55f%dc|r", k)
+end
+
+-- money without the coin colors (the color tells something else there), and the color of how sure a price is
+local function moneyPlain(c)
+  c = math.floor(c + 0.5)
+  local g, s, k = math.floor(c / 10000), math.floor(c / 100) % 100, c % 100
+  if g > 0 then return string.format("%dg %02ds", g, s) end
+  if s > 0 then return string.format("%ds %02dc", s, k) end
+  return string.format("%dc", k)
+end
+
+local function realmKey()
+  local r = (GetNormalizedRealmName and GetNormalizedRealmName()) or (GetRealmName and GetRealmName()) or ""
+  return (r ~= "" and r or "?") .. "-" .. ((UnitFactionGroup and UnitFactionGroup("player")) or "?")
+end
+NS.RealmKey = realmKey
+
+local function cooldownLeft()
+  local last = db.lastScan or 0
+  if type(OneForAllDB) == "table" and type(OneForAllDB.ahScanLast) == "number" and OneForAllDB.ahScanLast > last then
+    last = OneForAllDB.ahScanLast
+  end
+  return math.max(0, COOLDOWN - (time() - last))
+end
+
+-- one key per variant: item ID + random suffix + bonus IDs
+-- item:ID:enchant:gem1:gem2:gem3:gem4:suffix:unique:level:spec:modifiers:context:numBonus:bonus1:...
+local function variantKey(link)
+  local s = type(link) == "string" and link:match("item:([%-%d:]+)")
+  if not s then return nil end
+  local f, n = {}, 0
+  for v in (s .. ":"):gmatch("([^:]*):") do n = n + 1; f[n] = v end
+  if not tonumber(f[1]) then return nil end
+  local key = f[1] .. ":" .. (f[7] or "")
+  for i = 1, tonumber(f[13]) or 0 do key = key .. ":" .. (f[13 + i] or "") end
+  return key
+end
+NS.VariantKey = variantKey
+
+-- analysis ----------------------------------------------------------------------------------------------------------
+-- The price history: db.hist[realm][key] = { t = day last seen, a = the most auctions seen at once, the usual price of
+-- up to 7 earlier scans }. One value per scan (at most one every 4 hours): the price of the unit a quarter up the
+-- list - the cheapest quarter (deals, a single low auction) is left out, a single auction counts with its own price.
+-- The usual price of earlier scans = the median of those values (the lower one of two), nil when older than 30 days
+-- drop: without the last price (the scan itself, when it is looked at again after /reload)
+local function histValue(h, today, drop)
+  if type(h) ~= "table" or today - (h.t or 0) > HIST_MAX_AGE then return nil end
+  local n = #h - (drop and 1 or 0)
+  if n == 0 then return nil end
+  local s = {}
+  for i = 1, n do s[i] = h[i] end
+  table.sort(s)
+  -- the lower quartile: the median was too high in a fifth of the cases, this in a tenth (30.11.2026). Seldom listed
+  -- ones too (from 3.12.2026; the median before): against how 18 961 auctions went after it, the lower quartile ranked
+  -- better - their asking prices are one seller's wish (Imposing Vest of the Monkey: 80g and 50g a day, sold at 7g70)
+  return s[math.max(1, math.floor((n + 2) / 4))], n, today - h.t
+end
+
+local function lowerMedian(t) table.sort(t); return t[math.floor((#t + 1) / 2)] end
+
+-- the random suffix of an item as text ("of the Tiger"), nil for items without one
+-- db.sfxNames[suffix ID] = "of the Bandit": learned here, for an item whose name the game has not loaded yet (taken
+-- from its link early, 2.12.2026)
+local function suffixOf(key, g)
+  local variant = key:match("^%d+:(.*)$")
+  if not variant or variant == "" or variant == "0" then return nil end
+  local sid = key:match("^%d+::(%d+)")
+  local names = type(db.sfxNames) == "table" and db.sfxNames or nil
+  if type(g.name) ~= "string" or g.name == "" then return sid and names and names[sid] or nil end
+  local base = C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(g.id)
+  local sfx
+  if type(base) == "string" and #base > 0 and #base < #g.name and g.name:sub(1, #base) == base then
+    sfx = (g.name:sub(#base + 1):gsub("^%s+", ""))
+  else sfx = g.name:match("^.+ (of .+)$") end
+  if sfx and sid and names and not names[sid] then names[sid] = sfx end
+  return sfx
+end
+
+-- What a suffix is worth depends on who can wear the item and where: "of the Bandit" on leather is not "of the Bandit"
+-- on cloth, a chest piece is not a bracer, a dagger is not a mace, and mail and plate find other buyers from level 40
+-- on. So the suffixes are measured per segment: the kind of the item (cloth, leather, mail, plate, cloak, shield,
+-- jewelry; weapons: 1h, 2h, ranged, staff, wand), its slot or weapon type (head, wrist ... ring, trinket ... dagger,
+-- mace, bow ...) and its required level in the steps below 20, 20-29, 30-39, 40-49, 50 and up.
+local ARMOR = { [1] = "cloth", [2] = "leather", [3] = "mail", [4] = "plate" }
+local ARMOR_KIND = { cloth = true, leather = true, mail = true, plate = true }
+local SLOT = {
+  INVTYPE_HEAD = "head", INVTYPE_SHOULDER = "shoulder", INVTYPE_CHEST = "chest", INVTYPE_ROBE = "chest",
+  INVTYPE_WAIST = "waist", INVTYPE_LEGS = "legs", INVTYPE_FEET = "feet", INVTYPE_WRIST = "wrist", INVTYPE_HAND = "hands",
+  INVTYPE_NECK = "neck", INVTYPE_FINGER = "ring", INVTYPE_TRINKET = "trinket", INVTYPE_HOLDABLE = "off-hand",
+  INVTYPE_BODY = "shirt",
+}
+local JEWELRY = { neck = true, ring = true, trinket = true, ["off-hand"] = true, shirt = true }
+local WEAPON = { [0] = "axe", [1] = "axe", [2] = "bow", [3] = "gun", [4] = "mace", [5] = "mace", [6] = "polearm",
+  [7] = "sword", [8] = "sword", [13] = "fist", [15] = "dagger", [16] = "thrown", [18] = "crossbow" }
+local RANGED = { INVTYPE_RANGED = true, INVTYPE_RANGEDRIGHT = true, INVTYPE_THROWN = true }
+local metaCache = {}
+-- the kind of an item, its required level, what a vendor pays for it and its slot (nil for kinds with one slot:
+-- cloak, shield, staff, wand), from the game's item data (nil while the game does not know it)
+local function itemMeta(id)
+  local m = metaCache[id]
+  if m then return m[1], m[2], m[3], m[4], m[5] end
+  local kind, level, sell, name, slot, quality
+  local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  if instant then
+    local _, _, _, loc, _, class, sub = instant(id)
+    if class == 4 then
+      if loc == "INVTYPE_CLOAK" then kind = "cloak"
+      elseif loc == "INVTYPE_SHIELD" or sub == 6 then kind = "shield"
+      else
+        slot = SLOT[loc]
+        kind = (slot and JEWELRY[slot] and "jewelry") or ARMOR[sub] or "jewelry"
+      end
+    elseif class == 2 then
+      if sub == 19 then kind = "wand"
+      elseif sub == 10 then kind = "staff"
+      elseif RANGED[loc] then kind, slot = "ranged", WEAPON[sub]
+      else kind, slot = loc == "INVTYPE_2HWEAPON" and "2h" or "1h", WEAPON[sub] end
+    end
+  end
+  local info = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+  if info then
+    local r = { info(id) }
+    name, quality, level, sell = r[1], tonumber(r[3]), tonumber(r[5]), tonumber(r[11])
+  end
+  if level and level <= 0 then level = nil end
+  if name then metaCache[id] = { kind, level, sell, slot, quality } end
+  return kind, level, sell, slot, quality
+end
+-- the type shown in the list ("Ring", "Plate Head", "1h Sword", "Trade Goods") and its place when sorted by type
+local TYPE_ORDER = { neck = 1, ring = 2, trinket = 3, cloak = 4, plate = 5, mail = 6, leather = 7, cloth = 8, shield = 9,
+  ["off-hand"] = 10, shirt = 11, ["1h"] = 12, ["2h"] = 13, ranged = 14, staff = 15, wand = 16 }
+local TYPE_NAME = { neck = "Amulet", ring = "Ring", trinket = "Trinket", ["off-hand"] = "Off-hand", shirt = "Shirt",
+  cloak = "Cloak", shield = "Shield", staff = "Staff", wand = "Wand", ranged = "Ranged" }
+local function capital(s) return s and (s:sub(1, 1):upper() .. s:sub(2)) or "" end
+local function itemType(g)
+  local kind, slot = g.kind, g.slot
+  if kind == "jewelry" then return TYPE_NAME[slot] or "Jewelry", TYPE_ORDER[slot] or 11
+  elseif ARMOR_KIND[kind] then return capital(kind) .. (slot and (" " .. capital(slot)) or ""), TYPE_ORDER[kind]
+  elseif kind == "1h" or kind == "2h" then return kind .. (slot and (" " .. capital(slot)) or ""), TYPE_ORDER[kind]
+  elseif kind == "ranged" then return slot and capital(slot) or "Ranged", TYPE_ORDER.ranged
+  elseif kind then return TYPE_NAME[kind] or capital(kind), TYPE_ORDER[kind] or 17 end
+  local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  local name = instant and select(2, instant(g.id))
+  return type(name) == "string" and name or "Other", 18
+end
+local function levelBand(level)
+  level = tonumber(level)
+  if not level or level <= 0 then return nil end
+  return level < 20 and 1 or level < 30 and 2 or level < 40 and 3 or level < 50 and 4 or 5
+end
+-- the segments of an item, the narrowest first: "suffix|kind|slot|level band", leaving out slot, then level, then
+-- kind: suffix + kind + slot + level, suffix + kind + slot, suffix + kind + level, suffix + kind, suffix + level, suffix
+local function segmentsOf(sfx, kind, slot, band)
+  local seg = {}
+  local function add(k, sl, b) seg[#seg + 1] = sfx .. "|" .. (k or "") .. "|" .. (sl or "") .. "|" .. (b or "") end
+  if kind and slot and band then add(kind, slot, band) end
+  if kind and slot then add(kind, slot, nil) end
+  if kind and band then add(kind, nil, band) end
+  if kind then add(kind, nil, nil) end
+  if band then add(nil, nil, band) end
+  add(nil, nil, nil)
+  return seg
+end
+-- what a kind of item and its slot is pooled by for the base price: kind + slot, else kind
+local function poolKeys(kind, slot)
+  kind = kind or "?"
+  if slot then return { kind .. "|" .. slot, kind } end
+  return { kind }
+end
+
+-- The base price: what an item of a kind, slot and required level goes for with a plain suffix ("of the Whale", "of
+-- Stamina" ...) - the median over the items of that kind and slot within 2 levels (5 when there are fewer than 6;
+-- the kind without the slot when there are still too few). A suffix
+-- is plain on a kind when its items of that kind are listed at less than 1.15 x the base of all suffixes.
+-- The suffix index = the price of an item against the base of its kind and level; per segment the median of that.
+-- 1 = a plain suffix, 7 = seven times what the same kind of item at that level goes for with a plain suffix.
+-- (29.11.2026: a level 37 cloak "of Healing" was to be sold for 15g because others asked that much; plain cloaks of
+-- level 35-39 go for 0.65g, Healing cloaks there are asked at 7.9 x that = 5g.)
+local function baseLookup(pool)
+  local cache = {}
+  return function(kind, level)
+    if not level then return nil end
+    local ck = kind .. "#" .. level
+    local v = cache[ck]
+    if v == nil then
+      v = false
+      local byLevel = pool[kind]
+      if byLevel then
+        for _, w in ipairs(BASE_WINDOWS) do
+          local t = {}
+          for l = level - w, level + w do
+            local refs = byLevel[l]
+            if refs then for _, r in ipairs(refs) do t[#t + 1] = r end end
+          end
+          if #t >= BASE_MIN then v = lowerMedian(t); break end
+        end
+      end
+      cache[ck] = v
+    end
+    return v or nil
+  end
+end
+
+-- sales ---------------------------------------------------------------------------------------------------------------
+-- An auction of the last scan that is gone now, although it had more time left than has passed since, was bought
+-- or taken down. The scan tells no sellers, so an auction taken down and listed again at another price cannot be
+-- told from a sale: as many of the gone auctions as there are new ones of the same item count as listed again (the
+-- dearest first - those are the ones undercut). Auctions bought by this character are left out too (db.buys, from
+-- the purchase itself or from the mail it came with).
+-- Only items sold one at a time with at most 60 auctions are followed (gear, recipes ...).
+-- db.track[realm] = { t = time, tl1 = time left counted 1-4, items = { [key] = "kind/slot/level/suffix;0:price:band,..." } }
+-- db.sales[realm] = { key = { [key] = list of prices }, seg = { [segment] = list of price / base } }
+--   lists: { v = { values }, d = { days } }, the last 40, used for 14 days
+-- db.rates[realm] = { [segment] = { sold, listing-hours, time } }: how fast things sell, per family ("*|kind|slot|band")
+--   and per suffix segment; only auctions whose time left was more than the time between the scans count (the
+--   others could have run out); halved every 7 days so that it follows the market
+-- the least time left of each band, the game counting them 1-4 (short, medium, long, very long) or 0-3; auctions run
+-- 2, 8 or 24 hours, so very long = more than 8 hours. Only very long auctions count (the others are mostly taken down
+-- and listed again: 30.11.2026 the "sales" of all bands went for just what the rest asked)
+local MIN_LEFT1 = { [1] = 0, [2] = 1800, [3] = 7200, [4] = 28800 }
+local MIN_LEFT0 = { [0] = 0, [1] = 1800, [2] = 7200, [3] = 28800 }
+
+local function addSale(store, k, v, today)
+  local l = store[k]
+  if not l then l = { v = {}, d = {} }; store[k] = l end
+  l.v[#l.v + 1], l.d[#l.d + 1] = v, today
+  while #l.v > SOLD_KEEP do table.remove(l.v, 1); table.remove(l.d, 1) end
+end
+local function saleValues(l, today)
+  if type(l) ~= "table" or type(l.v) ~= "table" then return nil end
+  local out = {}
+  for i = 1, #l.v do
+    if today - (l.d[i] or 0) <= SOLD_DAYS then out[#out + 1] = l.v[i] end
+  end
+  return #out > 0 and out or nil
+end
+local function rateAdd(store, k, sold, hours, now)
+  local r = store[k]
+  if not r then r = { 0, 0, now }; store[k] = r end
+  local f = 0.5 ^ ((now - r[3]) / RATE_HALF)
+  r[1], r[2], r[3] = r[1] * f + sold, r[2] * f + hours, now
+end
+
+-- the purchases of this character between the two scans: { [key] = { [price] = count } }
+-- my own auctions still running, from the log (the scan tells no sellers - 1.12.2026: my own 70s auctions were read as
+-- the market price): { [key] = { [price each, rounded] = count } }; one counts until its time is up (24 hours at most)
+-- or its sold / expired mail came
+local function myAuctions(rk, now)
+  local open, out = {}, {}
+  for _, e in ipairs(db.log[rk] or {}) do
+    local kind, name = e[1], e[4]
+    if kind == "P" and name then
+      open[name] = open[name] or {}
+      table.insert(open[name], e)
+    elseif (kind == "S" or kind == "E" or kind == "C") and name and open[name] and #open[name] > 0 then
+      table.remove(open[name], 1)
+    end
+  end
+  for _, list in pairs(open) do
+    for _, e in ipairs(list) do
+      local hours = math.min(24, tonumber(e[7]) or 24)
+      if e[3] and (tonumber(e[2]) or 0) + hours * 3600 > now then
+        local m = out[e[3]] or {}
+        out[e[3]] = m
+        local pr = math.floor((tonumber(e[6]) or 0) + 0.5)
+        m[pr] = (m[pr] or 0) + 1
+      end
+    end
+  end
+  return out
+end
+
+-- the same from the auction house itself (db.owned, read while it is open - see "own auctions" below), when it is
+-- fresh: exact where the log only guesses (a post made outside AHDeals, two of a kind)
+local function ownedAuctions(rk, now)
+  local o = type(db.owned) == "table" and db.owned[rk]
+  if not (o and type(o.list) == "table" and now - (o.t or 0) <= 1800) then return nil end -- read in the last 30 minutes
+  local out = {}
+  for _, v in pairs(o.list) do
+    local key, qty, each, status = tostring(v):match("^([^|]*)|[^|]*|(%d+)|(%d+)|(%d+)|")
+    if key and status == "0" then
+      local m = out[key] or {}
+      out[key] = m
+      local pr = math.floor(tonumber(each) + 0.5)
+      m[pr] = (m[pr] or 0) + tonumber(qty)
+    end
+  end
+  return out
+end
+
+local function myBuys(rk, from, to)
+  local out, fromMail = {}, {}
+  local function add(t, key, price)
+    t[key] = t[key] or {}
+    t[key][price] = (t[key][price] or 0) + 1
+  end
+  for _, b in ipairs(db.buys[rk] or {}) do
+    if b[3] >= from - 300 and b[3] <= to + 60 then add(out, b[1], math.floor(b[2] + 0.5)) end
+  end
+  -- a won auction comes by mail with 30 days to run; the mail log tells the price of all of it
+  for _, e in ipairs(db.log[rk] or {}) do
+    if e[1] == "B" and e[3] and e[9] and (e[5] or 1) == 1 then
+      local at = e[9] - 30 * 86400
+      if at >= from - 3600 and at <= to + 3600 then add(fromMail, e[3], math.floor((e[6] or 0) + 0.5)) end
+    end
+  end
+  for key, prices in pairs(fromMail) do
+    for price, n in pairs(prices) do
+      out[key] = out[key] or {}
+      out[key][price] = math.max(out[key][price] or 0, n)
+    end
+  end
+  return out
+end
+
+-- compares the scan with the one before it: what was bought, and how long the auctions could be watched.
+-- base(kind, slot, level) for the price ratios
+local function detectSales(rk, base, now, today)
+  local prev = db.track[rk]
+  if type(prev) ~= "table" or type(prev.items) ~= "table" or not prev.t then return nil end
+  local gap = now - prev.t
+  if gap <= 0 or gap > TRACK_MAX then return nil end
+  local minLeft = prev.tl1 == false and MIN_LEFT0 or MIN_LEFT1
+  local veryLong = prev.tl1 == false and 3 or 4
+  local buys = myBuys(rk, prev.t, now)
+  db.sales[rk] = db.sales[rk] or { key = {}, seg = {} }
+  db.rates[rk] = db.rates[rk] or {}
+  local sales, rates, found = db.sales[rk], db.rates[rk], 0
+  for key, str in pairs(prev.items) do
+    local head, list = str:match("^([^;]*);(.*)$")
+    if head then
+      local g = groups[key]
+      local now_, new = {}, 0
+      if g then
+        for i = 1, #g.p do
+          local k = math.floor(g.p[i] + 0.5)
+          now_[k] = (now_[k] or 0) + 1
+        end
+      end
+      local gone, watched = {}, 0
+      for _, price, band in list:gmatch("(%d+):(%d+):(%-?%d*)") do
+        price, band = tonumber(price), tonumber(band)
+        local seen = band == veryLong and gap < minLeft[band]
+        if seen then watched = watched + 1 end
+        if (now_[price] or 0) > 0 then now_[price] = now_[price] - 1
+        else gone[#gone + 1] = { price, seen } end
+      end
+      for _, n in pairs(now_) do new = new + n end
+      local mine, sold = buys[key], {}
+      for _, a in ipairs(gone) do
+        if mine and (mine[a[1]] or 0) > 0 then mine[a[1]] = mine[a[1]] - 1 -- bought by me
+        elseif a[2] then sold[#sold + 1] = a[1] end
+      end
+      table.sort(sold, function(x, y) return x > y end)
+      for _ = 1, math.min(new, #sold) do table.remove(sold, 1) end -- listed again
+      local kind, slot, level, sfx = head:match("^([^/]*)/([^/]*)/([^/]*)/(.*)$")
+      kind, slot, level = kind ~= "" and kind or nil, slot ~= "" and slot or nil, tonumber(level)
+      if sfx == "" then sfx = nil end
+      local band = levelBand(level)
+      local b = sfx and base(kind, slot, level)
+      for _, price in ipairs(sold) do
+        found = found + 1
+        addSale(sales.key, key, price, today)
+        if b then
+          for _, seg in ipairs(segmentsOf(sfx, kind, slot, band)) do addSale(sales.seg, seg, price / b, today) end
+        end
+      end
+      if kind and watched > 0 then
+        local hours = watched * gap / 3600
+        for _, seg in ipairs(segmentsOf("*", kind, slot, band)) do rateAdd(rates, seg, #sold, hours, now) end
+        if sfx then
+          for _, seg in ipairs(segmentsOf(sfx, kind, slot, band)) do rateAdd(rates, seg, #sold, hours, now) end
+        end
+      end
+    end
+  end
+  return found, gap
+end
+
+-- the auctions of this scan, for the next one
+local function saveTrack(rk, now)
+  local items, sawZero = {}, false
+  for key, g in pairs(groups) do
+    local n, single = #g.p, true
+    if n <= TRACK_N then
+      for i = 1, n do if g.c[i] ~= 1 then single = false; break end end
+      if single then
+        local parts = {}
+        for i = 1, n do
+          local tl = g.tl and g.tl[i]
+          if tl == 0 then sawZero = true end
+          parts[i] = "0:" .. math.floor(g.p[i] + 0.5) .. ":" .. (tl or "")
+        end
+        items[key] = (g.kind or "") .. "/" .. (g.slot or "") .. "/" .. (g.reqLevel or "") .. "/" .. (g.sfx or "") .. ";" .. table.concat(parts, ",")
+      end
+    end
+  end
+  db.track[rk] = { t = now, tl1 = not sawZero, items = items }
+end
+
+-- how fast things sell ------------------------------------------------------------------------------------------------
+-- The chance that a deal sells within 24 hours, posted 8 hours at a time:
+--   1. per 8 hour auction from its price against the cheapest other auction of the item: at or under it, up to 25 %
+--      over it, more, or no other auction - learned from the own auctions posted from the Sell page (the log keeps
+--      that ratio, field 11), on top of a start worth 10 auctions per bin (CURVE_PRIOR)
+--   2. the odds of that times the demand of the item (Demand.lua, shared over the auctions of its family)
+--   3. three auctions of 8 hours: 1 - (1 - chance)^3; an item posted by me that ran out twice since its last sale: half
+-- (30.11.2026: the chance from the sales seen between scans told nothing - 35-47 % of the own auctions sold whatever it
+-- said - and the price against the market told a lot.) Several units: the expected number sold.
+
+-- the item as Demand.lua sees it
+local function demandItem(kind, slot, level, quality, sfx)
+  if not kind then return nil end
+  local weapon = kind == "1h" or kind == "2h" or kind == "ranged" or kind == "staff" or kind == "wand"
+  return { kind = kind, slot = slot, level = level or 30, quality = quality or 2, sfx = sfx,
+    melee = sfx and NS.Demand.MELEE[sfx] or false, weapon = weapon }
+end
+local function familyKey(item) return item.kind .. "|" .. (item.slot or "") .. "|" .. (levelBand(item.level) or "") end
+-- the buyers of the item's family shared out over its auctions by how much each is wanted: buyers x users of this
+-- one / users of all of them, against what an average auction gets; times the rules
+local function demandOf(item, rk)
+  local users = NS.Demand.Users(item)
+  local fam, norm, f = db.family[rk] and db.family[rk][familyKey(item)], db.demandNorm[rk], nil
+  if fam and fam[2] > 0 and norm and norm > 0 then f = fam[1] * users / fam[2] / norm
+  else
+    local mean = db.meanUsers[rk]
+    f = (mean and mean > 0) and users / mean or 1
+  end
+  local rf, why = NS.Demand.Rules(item)
+  return math.max(0.05, math.min(5, f * rf)), why, f
+end
+
+local CURVE_PRIOR, CURVE_WEIGHT = { under = 0.5, near = 0.22, over = 0.12, none = 0.35 }, 10
+local BINS = { "under", "near", "over", "none" }
+local BIN_TEXT = { under = "at or under the cheapest other auction", near = "up to 25% over the cheapest other auction",
+  over = "more than 25% over the cheapest other auction", none = "with no other auction of it" }
+local function ratioBin(ratio)
+  if not ratio or ratio <= 0 then return "none" end
+  return ratio <= 1.0001 and "under" or ratio <= 1.25 and "near" or "over"
+end
+
+-- the share sold per 8 hour auction in each bin: { [bin] = chance }, { [bin] = { auctions, sold, 8-hour auctions } }
+-- (an auction is matched with the first sold or expired mail of the same item after it)
+local curveCache
+local function sellCurve(rk)
+  local log = db.log[rk] or {}
+  local c = curveCache
+  if c and c.rk == rk and c.n == #log and c.last == log[#log] then return c.curve, c.stats end
+  local open, stats, curve = {}, {}, {}
+  for _, b in ipairs(BINS) do stats[b] = { 0, 0, 0 } end
+  for _, e in ipairs(log) do
+    local kind, name = e[1], e[4]
+    if kind == "P" and name then
+      open[name] = open[name] or {}
+      table.insert(open[name], e)
+    elseif (kind == "S" or kind == "E") and name and open[name] and #open[name] > 0 then
+      local pe = table.remove(open[name], 1)
+      if type(pe[11]) == "number" then
+        local st = stats[ratioBin(pe[11])]
+        st[1], st[3] = st[1] + 1, st[3] + math.max(0.25, (tonumber(pe[7]) or POST_HOURS) / POST_HOURS)
+        if kind == "S" then st[2] = st[2] + 1 end
+      end
+    end
+  end
+  for _, b in ipairs(BINS) do
+    local st = stats[b]
+    curve[b] = math.max(0.02, math.min(0.95, (st[2] + CURVE_PRIOR[b] * CURVE_WEIGHT) / (st[3] + CURVE_WEIGHT)))
+  end
+  curveCache = { rk = rk, n = #log, last = log[#log], curve = curve, stats = stats }
+  return curve, stats
+end
+
+-- what the own auctions of each item (by name) did: { P = posted, S = sold, E = expired, since = expired since the last
+-- sale, lastPrice = the price each of the last one posted }
+local postCache
+local function postIndex(rk)
+  local log = db.log[rk] or {}
+  local c = postCache
+  if c and c.rk == rk and c.n == #log and c.last == log[#log] then return c.map end
+  local map = {}
+  for _, e in ipairs(log) do
+    local k, name = e[1], e[4]
+    if name and (k == "P" or k == "S" or k == "E") then
+      local h = map[name]
+      if not h then h = { P = 0, S = 0, E = 0, since = 0 }; map[name] = h end
+      h[k] = h[k] + 1
+      if k == "P" then h.lastPrice = tonumber(e[6]) elseif k == "S" then h.since = 0 else h.since = h.since + 1 end
+    end
+  end
+  postCache = { rk = rk, n = #log, last = log[#log], map = map }
+  return map
+end
+
+-- our own sales and returns by key, for the price list (valueOf): { [key] = { { price each, time, "S" sold / "E" came
+-- back unsold }, ... } } - each mail matched with the first open post of the same name (FIFO), a return at the post's
+-- price
+local ownCache
+local function ownSales(rk)
+  local log = db.log[rk] or {}
+  local c = ownCache
+  if c and c.rk == rk and c.n == #log and c.last == log[#log] then return c.map end
+  local open, map = {}, {}
+  for _, e in ipairs(log) do
+    local kind, name = e[1], e[4]
+    if kind == "P" and name then
+      open[name] = open[name] or {}
+      table.insert(open[name], e)
+    elseif (kind == "S" or kind == "E") and name and open[name] and #open[name] > 0 then
+      local pe = table.remove(open[name], 1)
+      local key = e[3] or pe[3]
+      local qty = math.max(1, tonumber(e[5]) or 1)
+      local price = kind == "S" and (tonumber(e[6]) or 0) / qty or tonumber(pe[6]) or 0
+      if key and price > 0 then
+        map[key] = map[key] or {}
+        table.insert(map[key], { price, tonumber(e[2]) or 0, kind })
+      end
+    end
+  end
+  ownCache = { rk = rk, n = #log, last = log[#log], map = map }
+  return map
+end
+local SRC_LETTER = { own = "o", api = "a", sold = "s", hist = "h", prior = "x", unsold = "u", alt = "c" }
+
+-- item: as Demand.lua sees it (nil: not gear, no demand known); ratio: the price against the cheapest other auction.
+-- The market's pace when Market.lua has it (NS.MarketRate: the item's or its segment's, scaled to our sales - 1.12.2026:
+-- on our posts it said 74 % where 74 % sold, 87 % where 84 %); else the curve of our own posts x demand. how = "item",
+-- "its segment" or nil (our curve).
+local function sellChance(item, rk, hours, ratio, curve, key)
+  local demand, why = 1, nil
+  if item then demand, why = demandOf(item, rk) end
+  -- (NS.MarketRate is in Turnover.lua: a file new in the .toc loads only after the game is restarted, not on /reload)
+  local lam, how
+  if NS.MarketRate then lam, how = NS.MarketRate(key, item, ratio) end
+  if lam then
+    return 1 - math.exp(-lam * (hours or SELL_HOURS)), lam * (hours or SELL_HOURS), demand, why or {}, ratioBin(ratio), how
+  end
+  curve = curve or sellCurve(rk)
+  local bin = ratioBin(ratio)
+  local p8 = curve[bin]
+  local odds = p8 / (1 - p8) * math.max(0.25, math.min(4, demand))
+  p8 = odds / (1 + odds)
+  local p = 1 - (1 - p8) ^ ((hours or SELL_HOURS) / POST_HOURS)
+  return p, -math.log(math.max(1e-6, 1 - p)), demand, why or {}, bin
+end
+
+-- the expected units sold of q, buyers coming at lambda: E[min(N, q)] with N Poisson
+local function expectedSold(lambda, q)
+  q = math.max(1, math.floor(q))
+  local pk, cdf, e = math.exp(-lambda), 0, 0
+  for k = 1, q do
+    cdf = cdf + pk
+    e = e + (1 - cdf)
+    if 1 - cdf < 1e-4 then break end
+    pk = pk * lambda / k
+  end
+  return e
+end
+
+-- cheap substitutes ---------------------------------------------------------------------------------------------------
+-- Items without a random suffix sold cheap by the hundred (often crafted: 300 Barbaric Shoulders at 26s, 345 Hillman's
+-- Shoulders at 12s) pull down what the suffix items of the same kind and slot within 2 levels go for. 30.11.2026, one
+-- scan: good suffixes hardly (Tiger, Agility, Power, Monkey, Bear, Strength: x0.97-1.1), middling ones by a sixth, poor
+-- ones by a third (60-70 % of them were listed under 3 x the cheap item); leather does it to mail below 40 too (x0.7-0.8:
+-- hunters and shamans wear leather), mail not to leather. 3 levels and more away: nothing.
+-- For a deal sold at P, the substitutes are the units at P / c or less: c = 2 for a poor suffix (index 1.2 and less), 6
+-- for a middling one, leather for mail x 1.5; good suffixes (index 2 and up) are left alone.
+--   none: nothing changes;   1-5 units: buy them too when they cost no more than the profit (then the deal sells at its
+--   price), else only a warning;   more: sell at c x the 6th cheapest unit at most - the deal is dropped when the profit
+--   is then too small.
+-- subIndex["kind|slot|level"] = the groups of this scan without a suffix, green and better (made in learnScan)
+local subIndex = {}
+-- altIndex["kind|slot|level"] = the gear groups of this scan, green and better, each with g.users (Demand.lua)
+local altIndex = {}
+-- what the game says an item gives, in budget points (Demand.lua D.Points); false: nothing known
+local getStats = (C_Item and C_Item.GetItemStats) or GetItemStats
+local ARMORISH = { cloth = true, leather = true, mail = true, plate = true, cloak = true, jewelry = true, shield = true }
+local itemInfo = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+local statMiss = 0 -- items without stats because the game did not know them yet (since the last scan)
+local function pointsOf(g)
+  if g.points == nil then
+    -- saved before: the game knows only part of the items after /reload (1.12.2026: Gaea's Slippers of Magic bought
+    -- at 5g88 next to 101 Black Mageweave Boots at 1g99 - the boots had no stats yet)
+    local saved = g.key and db.stats and db.stats[g.key]
+    if saved then
+      local pts = {}
+      for k, v in saved:gmatch("(%w+)=([%d.]+)") do pts[k] = tonumber(v) end
+      g.points = next(pts) and pts or false
+      return g.points or nil
+    end
+    local ok, t = false, nil
+    if getStats and g.link then ok, t = pcall(getStats, g.link) end
+    -- not known yet: asked for, tried again the next time (else it would count as an item without stats)
+    if ok and t == nil and itemInfo and g.link and not itemInfo(g.link) then
+      statMiss = statMiss + 1
+      if g.id and C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(g.id) end
+      return nil
+    end
+    g.points = ok and NS.Demand.Points(t) or false
+    if g.key and db.stats and not db.stats[g.key] and ARMORISH[g.kind] then
+      local parts = {}
+      for k, v in pairs(g.points or {}) do parts[#parts + 1] = k .. "=" .. string.format("%.2f", v) end
+      table.sort(parts)
+      db.stats[g.key] = #parts > 0 and table.concat(parts, ",") or "-"
+    end
+  end
+  return g.points or nil
+end
+
+-- the stats of an item we posted or bought, kept right away (it may not be in a scan while we have it)
+function NS.SaveStats(key, link)
+  if not (key and link and db and type(db.stats) == "table") or db.stats[key] then return end
+  local id = tonumber(tostring(key):match("^(%d+)"))
+  local kind = id and itemMeta(id)
+  if ARMORISH[kind] then pointsOf({ key = key, link = link, kind = kind, id = id }) end
+end
+
+-- The stats of the gear in queue, 400 items a tenth of a second; the ones the game did not know yet are asked for and
+-- tried again (3 times, 3 s apart) - then the deals are worked out again, as those items were no alternatives till then
+-- (1.12.2026: after /reload 4256 of 18193 gear items had no stats)
+local statTicker, statList
+local function statQueue(queue)
+  if #queue == 0 or not (C_Timer and C_Timer.NewTicker) then return end
+  if statTicker then -- one running: these join it
+    for _, g in ipairs(queue) do statList[#statList + 1] = g end
+    return
+  end
+  statList = queue
+  local i, retry, idle, rounds, wait, found, lastAgain = 1, {}, 0, 0, 0, 0, GetTime()
+  statTicker = C_Timer.NewTicker(0.1, function()
+    if wait > 0 then wait = wait - 1; return end
+    local queue = statList
+    local last = math.min(#queue, i + 399)
+    for k = i, last do
+      local g = queue[k]
+      if pointsOf(g) or g.points ~= nil then
+        if not g.wanted then found = found + 1 end -- (the wanted list: not in the scan, the deals stay as they are)
+      else retry[#retry + 1] = g end
+    end
+    i = last + 1
+    if i <= #queue then return end
+    rounds = rounds + 1
+    idle = #retry < #queue and 0 or idle + 1
+    local stop = #retry == 0 or idle >= 3 or rounds >= 30
+    NS.statState = { rounds = rounds, left = #retry, done = stop or nil }
+    if found > 0 and NS.analyzeAgain and (stop or GetTime() - lastAgain >= 15) then
+      NS.analyzeAgain()
+      found, lastAgain = 0, GetTime()
+    end
+    if stop then statTicker:Cancel(); statTicker = nil; return end
+    statList, retry, i, wait = retry, {}, 1, 50
+  end)
+end
+-- AHDealsWanted["key"] = "name|kind|item:..." (Wanted.lua): gear of earlier scans without saved stats - asked for a
+-- while after login, so the database has the stats of everything we bought and of the scans before stats were kept
+local function loadWanted()
+  if type(AHDealsWanted) ~= "table" or type(db.stats) ~= "table" then return end
+  local queue = {}
+  for key, v in pairs(AHDealsWanted) do
+    local name, kind, payload = tostring(v):match("^(.-)|([^|]*)|(item:.*)$")
+    if payload and not db.stats[key] and ARMORISH[kind] then
+      queue[#queue + 1] = { key = key, kind = kind, id = tonumber(key:match("^(%d+)")), wanted = true,
+        link = "|cff1eff00|H" .. payload .. "|h[" .. name .. "]|h|r" }
+    end
+  end
+  statQueue(queue)
+end
+NS.LoadWanted = function() loadWanted() end
+
+-- the game's item data for the gear of the last scan, asked for after login: a scan then finds it loaded instead of
+-- waiting for it (2.12.2026: after every login and /reload 61k gear auctions waited 11.6 s; their links are not there
+-- before the item is). 300 items every 0.2 s.
+NS.WarmItems = function()
+  local s = db and db.snapshot
+  local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  if type(s) ~= "table" or type(s.items) ~= "table" or not (C_Item and C_Item.RequestLoadItemDataByID and C_Timer) then return end
+  local ids, seen = {}, {}
+  for key in pairs(s.items) do
+    local id = tonumber(tostring(key):match("^(%d+)"))
+    if id and not seen[id] then
+      seen[id] = true
+      local classID = instant and select(6, instant(id))
+      if classID == 2 or classID == 4 then ids[#ids + 1] = id end
+    end
+  end
+  local i, cached = 0, C_Item.IsItemDataCachedByID
+  local ticker
+  ticker = C_Timer.NewTicker(0.2, function()
+    for _ = 1, 300 do
+      i = i + 1
+      local id = ids[i]
+      if not id then ticker:Cancel(); return end
+      if not (cached and cached(id)) then C_Item.RequestLoadItemDataByID(id) end
+    end
+  end)
+end
+local function subUnits(kind, slot, level, quality, limit, mult, out)
+  for l = level - PRM.SUB_LEVELS, level + PRM.SUB_LEVELS do
+    for _, g in ipairs(subIndex[kind .. "|" .. (slot or "") .. "|" .. l] or {}) do
+      if (g.quality or 2) >= quality then
+        for i = 1, #g.p do
+          if g.p[i] * mult <= limit then out[#out + 1] = { g.p[i] * mult, g.c[i], g, g.p[i] } end
+        end
+      end
+    end
+  end
+end
+-- r.subs = { n = units, cost = what the first 5 cost, buy = worth buying them, cap = the highest sell price, from = the
+-- sell price before it was lowered, list }; false: the deal is no deal any more
+-- Other items of the same kind and slot that give as much for the money: buyers take those first. Each is worth a
+-- share of ours - its stats (the game's, with or without a suffix) to the classes that would buy ours (each by its
+-- share, how much it wears it and what ours is worth to it); from 80 % on it competes, at its price / that share (13
+-- Glyphed Mitts at 23s worth 87 % of Sentinel Gloves of the Bandit: as 26s for ours). From 5 levels lower (worn by the
+-- same players) to 2 higher. Without stats: a suffix about as wanted (Demand.lua), within 2 levels.
+-- (1.12.2026: Sentinel Gloves of the Bandit bought for 22s, posted at 79s, expired - 13 Glyphed Mitts, +8 strength
+-- +7 agility, at 23s, 13 Archer's Gloves of the Bandit at 46s around it; Fortified Spaulders of Agility, level 21,
+-- posted at 40s next to 17 Rough Bronze Shoulders, level 17, at 15s and 9 Battleforge of Agility at 30s - both went
+-- to a vendor.) With EQ_K or more under the sell price: sell at the EQ_K-th cheapest of them at most, and drop the
+-- deal when the profit is then too small. r.alts = { n, cap, from, list = { { price for ours, group, price } } }
+-- how alike two stat mixes are: 1 = the same mix (whatever the size), 0 = nothing in common (cosine of the points)
+local function profileLike(x, y)
+  local xy, xx, yy = 0, 0, 0
+  for k, v in pairs(x) do xx = xx + v * v; if y[k] then xy = xy + v * y[k] end end
+  for _, v in pairs(y) do yy = yy + v * v end
+  return (xx > 0 and yy > 0) and xy / math.sqrt(xx * yy) or 0
+end
+
+local function equivalents(r, minProfit, minRoi)
+  local g = r.g
+  if not (g.kind and g.reqLevel) or r.kind == "vendor" then return true end
+  local P, q, L = r.sell, g.quality or 2, g.reqLevel
+  local D = NS.Demand
+  local mine = ARMORISH[g.kind] and pointsOf(g)
+  r.unknown = ARMORISH[g.kind] and g.points == nil or nil
+  local item = demandItem(g.kind, g.slot, L, q, g.sfx)
+  local wts, base = {}, 0
+  if mine and item then
+    for class, share in pairs(D.CLASSES) do
+      local w = share * D.Wears(class, item)
+      if w > 0 then
+        local v = D.Value(class, mine, L)
+        wts[class] = w * v
+        base = base + w * v * v
+      end
+    end
+  end
+  local units = {}
+  for l = L - PRM.SUB_DOWN, L + PRM.SUB_LEVELS do
+    for _, a in ipairs(altIndex[g.kind .. "|" .. (g.slot or "") .. "|" .. l] or {}) do
+      -- only an item with 3 auctions and more out: one or two cheap ones are deals of their own, bought soon - a cheap
+      -- Bandit and a cheap Beast do not stop each other, both are worth buying (1.12.2026)
+      if a ~= g and (a.quality or 2) >= q and (a.total or #a.p) >= PRM.MIN_NORMAL then
+        local share = 0
+        local theirs = base > 0 and pointsOf(a)
+        local like = theirs and profileLike(mine, theirs) or 0
+        if theirs and like >= PRM.PROFILE_BETTER then
+          local v = 0
+          for class, w in pairs(wts) do v = v + w * D.Value(class, theirs, L) end
+          share = v / base
+          -- a different mix competes only when it is clearly better for our buyers (1.12.2026: Chromite Girdle, +9
+          -- strength +9 stamina, 7 at 41s, worth 1.2 x Gothic Plate Girdle of Strength to warriors and paladins - mix 0.71)
+          if like < PRM.PROFILE and share < PRM.BETTER then share = 0 end
+        elseif not theirs and base == 0 and l >= L - PRM.SUB_LEVELS and g.sfx and a.sfx == g.sfx and (g.users or 0) > 0 then
+          share = (a.users or 0) / g.users
+        end
+        if share >= PRM.LIKE then
+          share = math.min(share, 1.5)
+          -- only an auction at that item's own normal price: one far under it is a deal itself, soon bought (1.12.2026:
+          -- counting those too left out 61 of 101 deals)
+          local normal = math.max(a.ref or 0, a.h or 0) * PRM.OUTLIER
+          for i = 1, #a.p do
+            local asOurs = a.p[i] >= normal and a.p[i] / share or math.huge
+            if asOurs < P then units[#units + 1] = { asOurs, a, a.p[i] } end
+          end
+        end
+      end
+    end
+  end
+  if #units < PRM.EQ_K then return true end
+  table.sort(units, function(x, y) return x[1] < y[1] end)
+  local cap = units[PRM.EQ_K][1]
+  r.alts = { n = #units, cap = cap, list = units }
+  local profit = r.qty * cap * (1 - AH_CUT) - r.cost
+  if profit < minProfit or profit < minRoi * r.cost then return false end
+  r.alts.from = P
+  r.sell, r.profit, r.roi = cap, profit, profit / r.cost
+  return true
+end
+
+local function substitutes(r, minProfit, minRoi)
+  local g = r.g
+  -- gear: compared by its stats in equivalents (1.12.2026: Hillman's Shoulders, +5 stamina +3 spirit, stopped Superior
+  -- Shoulders of the Bandit here - to its buyers they are worth 0.55 of it)
+  if not (g.sfx and g.kind and g.reqLevel) or r.kind == "vendor" or ARMORISH[g.kind] then return true end
+  local ix = g.ix or 1.5
+  if ix >= 2 then return true end
+  local c = ix <= 1.2 and 2 or 6
+  local P, units = r.sell, {}
+  subUnits(g.kind, g.slot, g.reqLevel, g.quality or 2, P / c, 1, units)
+  if g.kind == "mail" and g.reqLevel <= 39 then subUnits("leather", g.slot, g.reqLevel, g.quality or 2, P / c, 1.5, units) end
+  if #units == 0 then return true end
+  table.sort(units, function(a, b) return a[1] < b[1] end)
+  local n, cost, sixth = 0, 0, nil
+  for _, u in ipairs(units) do
+    for _ = 1, u[2] do
+      n = n + 1
+      if n <= PRM.SUB_MAX then cost = cost + u[4] elseif not sixth then sixth = u[1] end
+    end
+  end
+  if n <= PRM.SUB_MAX then
+    r.subs = { n = n, cost = cost, buy = cost <= r.profit, list = units }
+    return true
+  end
+  local cap = c * sixth
+  r.subs = { n = n, cap = cap, list = units }
+  if cap >= P then return true end
+  local profit = r.qty * cap * (1 - AH_CUT) - r.cost
+  if profit < minProfit or profit < minRoi * r.cost then return false end
+  r.subs.from = P
+  r.sell, r.profit, r.roi = cap, profit, profit / r.cost
+  return true
+end
+
+-- learning from a scan ------------------------------------------------------------------------------------------------
+-- Once after every scan: sorts each item's auctions, adds the scan to the price history, works out the base prices
+-- and suffix indexes, finds what was bought since the last scan and keeps this scan for the next one.
+-- db.suffix[realm]["of the Bandit|leather|3"] = the index of a segment with at least 8 items, evened out over scans.
+-- restore: the scan saved before /reload, looked at again - nothing is learned from it a second time; drop: the
+-- history has it already
+local lastSales, lastGap, lastDrops, allCount, lastBase
+local function learnScan(rk, learnHist, today, restore, drop)
+  local hist = db.hist[rk]
+  local now = time()
+  local function push(t, k, v)
+    local l = t[k]
+    if not l then l = {}; t[k] = l end
+    l[#l + 1] = v
+  end
+  local withSfx, subs = {}, {}
+  -- the short band (under 30 minutes left): 1, or 0 when the client counts the bands from 0 (as the tracking does)
+  local short = 1
+  for _, g in pairs(groups) do
+    local tl = g.tl
+    if tl then for i = 1, #g.p do if tl[i] == 0 then short = 0; break end end end
+    if short == 0 then break end
+  end
+  for key, g in pairs(groups) do
+    g.key = key
+    local p, c = g.p, g.c
+    local n = #p
+    local idx, total = {}, 0
+    for i = 1, n do idx[i] = i; total = total + c[i] end
+    if n > 1 then table.sort(idx, function(a, b) return p[a] < p[b] end) end
+    g.idx, g.total = idx, total
+    -- the price a quarter up - not counting the auctions with under 30 minutes left (unless that leaves none): those
+    -- were mostly asked too much (3.12.2026: 1.32 x what the same key sold for, the API's auctions)
+    local tl, long = g.tl, 0
+    if tl then for i = 1, n do if tl[i] ~= short then long = long + c[i] end end end
+    local skip = long > 0 and long < total
+    local at, acc, ref = math.floor((skip and long or total) / 4) + 1, 0, p[idx[n]]
+    for k = 1, n do
+      local i = idx[k]
+      if not (skip and tl[i] == short) then
+        acc = acc + c[i]
+        if acc >= at then ref = p[i]; break end
+      end
+    end
+    g.ref = ref
+    g.h, g.hn, g.hAge = histValue(hist[key], today, drop)
+    -- thin: the earlier scans never saw 3 auctions of it - the "usual price" is one or two asking prices
+    g.hThin = not (type(hist[key]) == "table" and (hist[key].a or 0) >= PRM.MIN_NORMAL)
+    if learnHist then
+      local h = hist[key]
+      if type(h) ~= "table" or today - (h.t or 0) > HIST_MAX_AGE then h = {}; hist[key] = h end
+      h[#h + 1] = math.max(1, math.floor(ref + 0.5))
+      if #h > HIST_KEEP then table.remove(h, 1) end
+      h.t, h.a = today, math.max(h.a or 0, n)
+    end
+    local kind, level, vendor, slot = itemMeta(g.id)
+    -- the game does not know the item yet: the level the scan tells, and the item data asked for (next scan)
+    if not level then
+      local l = tonumber(g.level)
+      level = l and l > 0 and l or nil
+      if C_Item and C_Item.RequestLoadItemDataByID then C_Item.RequestLoadItemDataByID(g.id) end
+    end
+    g.kind, g.slot, g.reqLevel, g.vendor = kind, slot, level, vendor
+    g.sfx = suffixOf(key, g)
+    if not g.sfx and kind and level and (g.quality or 0) >= 2 then
+      local sk = kind .. "|" .. (slot or "") .. "|" .. level
+      subs[sk] = subs[sk] or {}
+      table.insert(subs[sk], g)
+    end
+    g.base, g.ratio, g.itemF, g.segments, g.band = nil, nil, nil, nil, nil
+    if g.sfx then
+      g.band = levelBand(level)
+      g.segments = segmentsOf(g.sfx, kind, slot, g.band)
+      withSfx[#withSfx + 1] = g
+    end
+  end
+
+  subIndex = subs
+  local alts = {}
+  for _, g in pairs(groups) do
+    if g.kind and g.reqLevel and (g.quality or 0) >= 2 then
+      local ak = g.kind .. "|" .. (g.slot or "") .. "|" .. g.reqLevel
+      alts[ak] = alts[ak] or {}
+      table.insert(alts[ak], g)
+    end
+  end
+  altIndex = alts
+
+  -- the cheapest auction of items listed far below their usual price: since when it is there at that price (a deal
+  -- still there after STALE_AFTER is none - 30.11.2026: deals were gone by the next scan 92 % of the time)
+  db.low[rk] = db.low[rk] or {}
+  local low, fresh = db.low[rk], {}
+  for key, g in pairs(groups) do
+    local lp = math.floor(g.p[g.idx[1]] + 0.5)
+    local usual = g.h or (#g.p >= PRM.MIN_NORMAL and g.ref) or nil
+    if usual and lp <= usual * 0.6 then
+      local o = low[key]
+      g.lowPrice, g.lowSince = lp, (type(o) == "table" and o[1] == lp) and o[2] or now
+      fresh[key] = { lp, g.lowSince }
+    else g.lowPrice, g.lowSince = nil, nil end
+  end
+  if not restore then db.low[rk] = fresh end
+
+  -- the families of this scan for the demand (kind, slot, level band): the buyers of the family and the users of
+  -- all its auctions together; and what an average auction gets (see demandOf)
+  local fam, sum, cnt, auctions = {}, 0, 0, 0
+  for _, g in pairs(groups) do
+    local item = demandItem(g.kind, g.slot, g.reqLevel, g.quality, g.sfx)
+    if item then
+      local n, users = #g.p, NS.Demand.Users(item)
+      g.users = users
+      local f = familyKey(item)
+      local t = fam[f]
+      if not t then t = { NS.Demand.Users(item, true), 0 }; fam[f] = t end
+      t[2] = t[2] + users * n
+      sum, cnt, auctions = sum + users, cnt + 1, auctions + n
+    end
+  end
+  if cnt > 0 then
+    local buyers = 0
+    for _, t in pairs(fam) do buyers = buyers + t[1] end
+    db.meanUsers[rk], db.family[rk], db.demandNorm[rk] = sum / cnt, fam, buyers / auctions
+  end
+
+  -- base prices: first of all suffixes, then of the plain ones only
+  local function addTo(t, g)
+    if not g.reqLevel then return end
+    for _, k in ipairs(poolKeys(g.kind, g.slot)) do
+      t[k] = t[k] or {}
+      push(t[k], g.reqLevel, g.ref)
+    end
+  end
+  local function lookup(t)
+    local look = baseLookup(t)
+    return function(kind, slot, level)
+      for _, k in ipairs(poolKeys(kind, slot)) do
+        local v = look(k, level)
+        if v then return v end
+      end
+    end
+  end
+  local pool = {}
+  for _, g in ipairs(withSfx) do addTo(pool, g) end
+  local base0 = lookup(pool)
+  local bySfxKind = {}
+  for _, g in ipairs(withSfx) do
+    local b = base0(g.kind, g.slot, g.reqLevel)
+    if b then push(bySfxKind, g.sfx .. "|" .. (g.kind or "?"), g.ref / b); push(bySfxKind, g.sfx, g.ref / b) end
+  end
+  local function plain(g)
+    local l = bySfxKind[g.sfx .. "|" .. (g.kind or "?")]
+    if not (l and #l >= SFX_ITEMS) then l = bySfxKind[g.sfx] end
+    return l and #l >= SFX_ITEMS and lowerMedian(l) < PLAIN_MAX
+  end
+  local plainPool = {}
+  for _, g in ipairs(withSfx) do
+    g.plain = plain(g)
+    if g.plain then addTo(plainPool, g) end
+  end
+  local basePlain = lookup(plainPool)
+  local function base(kind, slot, level) return basePlain(kind, slot, level) or base0(kind, slot, level) end
+  lastBase = base
+
+  -- the index per segment; per base item how it goes against its kind (a better item of the same level)
+  local cur, plainByItem = {}, {}
+  for _, g in ipairs(withSfx) do
+    g.base = base(g.kind, g.slot, g.reqLevel)
+    if g.base then
+      g.ratio = g.ref / g.base
+      for _, k in ipairs(g.segments) do push(cur, k, g.ratio) end
+      if g.plain then push(plainByItem, g.id, g.ratio) end
+    end
+  end
+  for _, g in ipairs(withSfx) do
+    local l = plainByItem[g.id]
+    if l and #l >= 2 then g.itemF = math.max(ITEM_F[1], math.min(ITEM_F[2], math.sqrt(lowerMedian(l)))) end
+  end
+  -- db.stats[key] = "str=9,sta=9" (Demand.lua D.Points), "-": none - each gear item once, to run the rules outside the game
+  statMiss = 0
+  local queue = {}
+  for key, g in pairs(groups) do
+    if not db.stats[key] and g.kind and ARMORISH[g.kind] and (g.quality or 0) >= 2 then queue[#queue + 1] = g end
+  end
+  statQueue(queue)
+  if restore then return end
+  db.suffix[rk] = db.suffix[rk] or {}
+  local store = db.suffix[rk]
+  for k, l in pairs(cur) do
+    if #l >= SFX_ITEMS and (learnHist or not store[k]) then
+      local v = lowerMedian(l)
+      store[k] = store[k] and (store[k] + v) / 2 or v
+    end
+  end
+
+  -- the stats of each suffix as the game tells them, one item per suffix, kind and slot (to check Demand.lua's D.SFX_STATS
+  -- outside the game): db.sfxStats["of the Tiger|leather|head"] = "required level:STRENGTH=5,AGILITY=5,..."
+  local getStats = (C_Item and C_Item.GetItemStats) or GetItemStats
+  if getStats then
+    local known, asked = db.sfxStats, 0
+    for _, g in ipairs(withSfx) do
+      local k = g.sfx .. "|" .. (g.kind or "?") .. "|" .. (g.slot or "")
+      if not known[k] and g.link and asked < 300 then
+        asked = asked + 1
+        local ok, t = pcall(getStats, g.link)
+        if ok and type(t) == "table" and next(t) then
+          local parts = {}
+          for stat, val in pairs(t) do
+            local name = tostring(stat):gsub("^ITEM_MOD_", "")
+            parts[#parts + 1] = name:gsub("_SHORT$", "") .. "=" .. tostring(val)
+          end
+          table.sort(parts)
+          known[k] = (g.reqLevel or "") .. ":" .. table.concat(parts, ",")
+        end
+      end
+    end
+  end
+
+  -- what was bought since the last scan, then this scan for the next one
+  lastSales, lastGap = detectSales(rk, base, now, today)
+  saveTrack(rk, now)
+  local buys = db.buys[rk]
+  if buys then
+    for i = #buys, 1, -1 do
+      if now - buys[i][3] > 3 * 86400 then table.remove(buys, i) end
+    end
+  end
+end
+
+-- learn = true right after a scan: compares with the history before this scan, then adds the scan to it;
+-- restore = true / "drop": a scan read again (not the history's new one)
+-- the best deal among the auctions of one key (nil: none) - analyze, for every key of a scan
+-- ctx: the settings and the stores of the realm (minRoi, minProfit, minSfx, suffixes, sales, today)
+-- the base price of a kind, slot and level (what a plain item of it goes for): the last scan's, else the one saved
+-- after the last analysis (db.bases[realm]["kind|slot|level"]) - no scan is loaded at the start any more
+local function baseOf(kind, slot, level)
+  local b = lastBase and lastBase(kind, slot, level)
+  if b then return b end
+  local t = type(db.bases) == "table" and db.bases[realmKey()]
+  return t and t[kind .. "|" .. (slot or "") .. "|" .. level] or nil
+end
+
+-- what an item is worth by the model - sets g.ix, g.ixBy, g.expected, g.worth, g.worthBy, g.soldN, g.soldBy
+-- ctx: suffixes (db.suffix of the realm), sales, today
+local function worthOf(key, g, ctx)
+  local suffixes, sales, today = ctx.suffixes, ctx.sales, ctx.today
+  -- ix = the index of the narrowest segment that has one; expected = base x index (x how this item goes against
+  -- others of its kind) - what it is asked for
+  local ix, ixBy
+  if g.segments then
+    for i = 1, #g.segments do
+      local v = suffixes[g.segments[i]]
+      if v then ix, ixBy = v, g.segments[i]; break end
+    end
+  end
+  local expected = ix and g.base and g.base * ix * (g.itemF or 1) or nil
+  -- worth = what it is bought for: the sales of this item (2 and more), else of its segment (4 and more, as
+  -- price / base), else the asking prices (expected)
+  local worth, worthBy, soldN, soldBy
+  local v = saleValues(sales.key[key], today)
+  if v and #v >= 2 then worth, worthBy, soldN, soldBy = lowerMedian(v), "sold", #v, "item" end
+  if not worth and g.segments and g.base then
+    for _, seg in ipairs(g.segments) do
+      v = saleValues(sales.seg[seg], today)
+      if v and #v >= SOLD_MIN then worth, worthBy, soldN, soldBy = g.base * lowerMedian(v) * (g.itemF or 1), "sold", #v, seg; break end
+    end
+  end
+  if not worth and expected then worth, worthBy = expected, "asks" end
+  g.ix, g.ixBy, g.expected, g.worth, g.worthBy, g.soldN, g.soldBy = ix, ixBy, expected, worth, worthBy, soldN, soldBy
+end
+
+-- The price list: what an item sells for within one posting, from every source there is, weighed (the private PLAN.md "Säljpris
+-- och säkerhet", 3.12.2026). Each source says a price, times a factor that makes it what the item goes for (asking
+-- prices are over it - the factors are the old safety margins), with a weight per observation that halves every HALF
+-- days; the value is the weighted mean in log scale:
+--   own   our own sales (the mail): just what we got                            W_OWN 1, HALF_OWN 14 days
+--         our own that came back unsold: the price was too high                x F_OWNE 0.85, W_OWNE 0.5
+--   api   the market's sales in Blizzard's snapshots (Prices.lua, the private pricing.py)  x F_API 0.95 (gone is not sold),
+--         W_API 0.5 per sale, HALF_API 7
+--   sold  the market's sales seen in our scans - only from before the API's first snapshot (the same sales after it)
+--         x SFX_SAFE_SOLD, W_SOLD 0.3, HALF_SOLD 7
+--   hist  the usual price of earlier scans (asks)                              x SELL_Q, W_HIST 0.2 per scan (7 at
+--         most), HALF_HIST 3
+--   unsold the market's lowest auction that ran out or had under 30 minutes left (Prices.lua) - a price it did not
+--         sell at (the scans' asks count up to it, no more):
+--         x F_UNSOLD 0.85 (3.12.2026: those were asked 1.16-1.25 x what the same key sold for), W_UNSOLD 0.3 each;
+--         only pulls it down (or stands alone when nothing else knows the key)
+--   prior the suffix model: base x index (x SFX_SAFE), or the sales of its segment (x SFX_SAFE_SOLD) - W_PRIOR 0.5, not
+--         counted as evidence
+--   alt   what other gear of its kind sells it down to (Prices.lua cap: the private pricing.py, the alternatives rule on today's
+--         market, crafted gear too) x F_ALT 1.5 (3.12.2026: 10 539 suffix keys sold for a median 1.48 x it, p25 1.02,
+--         p75 2.29 - a pull, not a ceiling), W_ALT 0.5, not counted as evidence, only pulls it down (3.12.2026: with
+--         it in, auctions at the value sold as often far over the alternatives as near them)
+-- How sure: by the sales seen (ours, the API's, the scans' before it): "high" 2 and more, "mid" 1, "low" none (the
+-- search asks LOW_ROI x Min ROI of those, and buys at most 1 + QTY_PER_SALE x sales copies). n = the weight of the
+-- evidence (the prior left out) and spread = its weighted mean distance from the value are shown, not used. Without a sale of any kind: at most what the model says it is worth (WORTH_CAP), and
+-- not known for a suffix item or a thin history without one (as before).
+-- Returns the value, how (the source that weighs the most: o own, a api, s sold, h hist, u unsold, x prior, c alt)
+-- and the info "how|index|conf|n|spread|own sold/own unsold/api/sold/scans/api unsold|latest|cap|alternatives|cap by|
+-- api spread" (latest: the time of the newest evidence; api spread: how far the API's sales were from their median).
+local function valueOf(g, key)
+  local rk, now = realmKey(), time()
+  local sw, slw, obs, by = 0, 0, {}, {}
+  local cnt, latest = { 0, 0, 0, 0, 0, 0 }, 0
+  local function add(src, price, w)
+    if not price or price <= 0 or not w or w <= 0 then return end
+    local lp = math.log(price)
+    obs[#obs + 1] = { lp, w, src }
+    sw, slw, by[src] = sw + w, slw + w * lp, (by[src] or 0) + w
+  end
+  local function decay(age, half) return 0.5 ^ (math.max(0, age) / (half * 86400)) end
+  for _, o in ipairs(key and ownSales(rk)[key] or {}) do
+    local d = decay(now - o[2], PRM.HALF_OWN)
+    if o[3] == "S" then add("own", o[1], PRM.W_OWN * d); cnt[1] = cnt[1] + 1
+    else add("own", o[1] * PRM.F_OWNE, PRM.W_OWNE * d); cnt[2] = cnt[2] + 1 end
+    if o[2] > latest then latest = o[2] end
+  end
+  local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
+  local apiSpread, apiW, cap, capN, capBy, unsoldP, unsoldW, unsoldLo
+  local a = P and key and P.keys[key]
+  if a then
+    -- "sold price|weight|spread|count|newest|lowest unsold|weight|count|cap|alternatives|cap set by" (the private pricing.py)
+    local f = {}
+    for x in (tostring(a) .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+    local age = decay(now - (P.t or now), PRM.HALF_API)
+    local price, w = tonumber(f[1]), tonumber(f[2])
+    if price and w then
+      apiW = PRM.W_API * w * age
+      apiSpread = tonumber(f[3])
+      add("api", price * PRM.F_API, apiW)
+      cnt[3] = tonumber(f[4]) or 0
+      if (tonumber(f[5]) or 0) > latest then latest = tonumber(f[5]) end
+    end
+    local up, uw = tonumber(f[6]), tonumber(f[7])
+    if up and uw then
+      unsoldLo, unsoldP, unsoldW = up, up * PRM.F_UNSOLD, PRM.W_UNSOLD * uw * age
+      cnt[6] = tonumber(f[8]) or 0
+    end
+    cap, capN, capBy = tonumber(f[9]), tonumber(f[10]), f[11] ~= "" and f[11] or nil
+  end
+  local sales = key and db.sales[rk] and db.sales[rk].key and db.sales[rk].key[key]
+  if type(sales) == "table" and type(sales.v) == "table" then
+    local since = P and P.since and math.floor(P.since / 86400) or math.huge
+    for i = 1, #sales.v do
+      local d = tonumber(sales.d[i]) or 0
+      if d < since then
+        add("sold", sales.v[i] * PRM.SFX_SAFE_SOLD, PRM.W_SOLD * decay(now - d * 86400, PRM.HALF_SOLD))
+        cnt[4] = cnt[4] + 1
+        if d * 86400 > latest then latest = d * 86400 end
+      end
+    end
+  end
+  local histSpread, histW
+  if g.h then
+    local n = math.min(7, g.hn or 1)
+    histW = PRM.W_HIST * n * decay((g.hAge or 0) * 86400, PRM.HALF_HIST)
+    -- asking more than it went unsold at is no sign of what it sells for: no more than that
+    add("hist", math.min(g.h, unsoldLo or g.h) * PRM.SELL_Q, histW)
+    cnt[5] = n
+    -- how far the scans' prices were from their usual one (one source alone has no spread against the value)
+    local hl = key and db.hist[rk] and db.hist[rk][key]
+    if type(hl) == "table" and #hl > 1 then
+      local d = 0
+      for i = 1, #hl do d = d + math.abs(math.log(math.max(1, hl[i]) / g.h)) end
+      histSpread = d / #hl
+    end
+    local t = now - (g.hAge or 0) * 86400
+    if t > latest then latest = t end
+  end
+  local prior
+  if g.worth and g.worthBy == "sold" and g.soldBy ~= "item" then prior = g.worth * PRM.SFX_SAFE_SOLD
+  elseif g.expected then prior = g.expected * PRM.SFX_SAFE end
+  if prior then add("prior", prior, PRM.W_PRIOR) end
+  -- the unsold and the alternatives only pull it down (a price it did not sell at, a cheaper choice for the buyer):
+  -- weighed in when the rest says more than they do; the unsold stand in for it when nothing else knows the key
+  if unsoldP and (sw <= 0 or slw / sw > math.log(unsoldP)) then add("unsold", unsoldP, unsoldW) end
+  if cap and sw > 0 and slw / sw > math.log(cap * PRM.F_ALT) then add("alt", cap * PRM.F_ALT, PRM.W_ALT) end
+  if sw <= 0 then return nil end
+  local lv = slw / sw
+  local n = sw - (by.prior or 0) - (by.alt or 0)
+  local dev = 0
+  for _, o in ipairs(obs) do
+    if o[3] ~= "prior" and o[3] ~= "alt" then dev = dev + o[2] * math.abs(o[1] - lv) end
+  end
+  if apiSpread and apiW then dev = dev + apiW * apiSpread end
+  if histSpread and histW then dev = dev + histW * histSpread end
+  local spread = n > 0 and (math.exp(dev / n) - 1) or 1
+  -- how sure it sells at the value: by the sales seen (3.12.2026, 18 961 suffix auctions after a cut against the price
+  -- list before it - at 0.8-1.25 x the value sold: no sale seen 37 %, one 46 %, two or three 54 %, four and more 69 %;
+  -- the spread and how far over the alternatives it is said nothing: 42-47 % and 37-47 % in every band of them)
+  local sales = cnt[1] + cnt[3] + cnt[4]
+  local conf = sales >= 2 and "high" or sales == 1 and "mid" or "low"
+  -- without a sale of any kind it is asks only: no more than what it is worth by the model (the old WORTH_CAP - one
+  -- seldom listed has one asking price per scan, often one that does not sell), and never sure
+  local sold = (by.own or 0) + (by.api or 0) + (by.sold or 0) > 0
+  if not sold then
+    if g.worth and lv > math.log(g.worth * PRM.WORTH_CAP) then lv = math.log(g.worth * PRM.WORTH_CAP) end
+    if conf == "high" then conf = "mid" end
+    if (g.hThin or g.sfx) and not g.worth then return nil end -- as before: not known
+  end
+  local top, how = 0, "x"
+  for src, w in pairs(by) do
+    if w > top then top, how = w, SRC_LETTER[src] end
+  end
+  local info = string.format("%s|%s|%s|%.1f|%.2f|%d/%d/%d/%d/%d/%d|%d|%s|%s|%s|%s", how,
+    g.ix and string.format("%.2f", g.ix) or "", conf, n, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], latest,
+    cap and tostring(math.floor(cap + 0.5)) or "", capN or "", capBy or "", apiSpread and string.format("%.2f", apiSpread) or "")
+  return math.exp(lv), how, info
+end
+
+-- a group for a key the scan did not have (from a search): what the game and the history know of it, no auctions
+local function ghostGroup(key, id, name, quality, tex, today, hist)
+  local g = { id = id, key = key, name = name, quality = quality, tex = tex, p = {}, c = {}, o = {}, tl = {} }
+  local kind, level, vendor, slot = itemMeta(id)
+  g.kind, g.slot, g.reqLevel, g.vendor = kind, slot, level, vendor
+  g.sfx = suffixOf(key, g)
+  if g.sfx then
+    g.band = levelBand(level)
+    g.segments = segmentsOf(g.sfx, kind, slot, g.band)
+    g.base = kind and level and baseOf(kind, slot, level) or nil
+  end
+  g.h, g.hn, g.hAge = histValue(hist[key], today)
+  g.hThin = not (type(hist[key]) == "table" and (hist[key].a or 0) >= PRM.MIN_NORMAL)
+  return g
+end
+
+local function judgeKey(key, g, ctx)
+  local minRoi, minProfit, minSfx = ctx.minRoi, ctx.minProfit, ctx.minSfx
+  local p, c, o, idx, total = g.p, g.c, g.o, g.idx, g.total
+  local n = #p
+  local H = g.h
+  worthOf(key, g, ctx)
+  local ix, worth, worthBy = g.ix, g.worth, g.worthBy
+
+  -- "vendor": the auctions below what a vendor pays for the item - sure money without the auction house's cut, so
+  -- "Min ROI" and "Min suffix" do not count for it, only "Min profit"
+  local best, vendorDeal
+  local vp = g.vendor
+  if vp and vp > 0 and p[idx[1]] < vp then
+    local Qv, Cv, hi = 0, 0, nil
+    for k = 1, n do
+      local pk = p[idx[k]]
+      if pk >= vp then break end
+      Qv, Cv, hi = Qv + c[idx[k]], Cv + pk * c[idx[k]], pk
+    end
+    local profit = Qv * vp - Cv
+    if profit >= minProfit and profit >= PRM.VENDOR_ROI * Cv then
+      vendorDeal = { g = g, key = key, kind = "vendor", qty = Qv, cost = Cv, profit = profit, roi = profit / Cv,
+        lo = p[idx[1]], hi = hi, sell = vp, support = 0, supportN = 0 }
+    end
+  end
+
+  if not (ix and ix < minSfx) then
+    -- every cut k: Q units for C bought, sold again at the price s
+    --   "market":  s = just under the next price, when that price is carried by what is listed now.
+    --              j = the last auction within BAND x the next price, U = the units up to j (both only grow with k)
+    --   "history": s = the usual price of earlier scans (or the next price when that is lower) - for the few
+    --              cheapest auctions only, when nothing listed now carries a price
+    --   "suffix":  s = 70 % of what it is worth (85 % when that comes from sales) - a wanted suffix (index 1.5
+    --              and up) listed with fewer than 3 auctions and no history
+    -- a market price is cut at 1.25 x what it is worth, a price of earlier scans at what it is worth
+    -- A thin history whose price is still asked now is no proof: that auction has not sold since the earlier scan
+    -- (29.11.2026: Tattered Explorer's Cuffs, one old auction at 15g99s, "sell at 15g99s" - the others went for 4-9g)
+    local stillAsked = H and g.hThin and p[idx[n]] >= H * PRM.HIST_STILL
+    -- and a thin history, or one of an item with a suffix, only counts when there is a worth to cut it at
+    -- (29.11.2026: Sardonyx Knuckle of Nature Protection, a plain suffix, "sell at 9g33s" from one old asking price)
+    local useH = H and not stillAsked and (worth or not (g.hThin or g.sfx))
+    local bySuffix = worth and ix and ix >= PRM.SFX_POP and n < PRM.MIN_NORMAL and not H
+    local Q, C, j, U = 0, 0, 0, 0
+    for k = 1, n do
+      local pk, ck = p[idx[k]], c[idx[k]]
+      Q, C = Q + ck, C + pk * ck
+      local deep = Q * (1 + PRM.DEPTH) <= total
+      if not deep and (k > PRM.HIST_LISTINGS or not (useH or bySuffix)) then break end
+      local nextPrice = k < n and p[idx[k + 1]] or nil
+      if not nextPrice or nextPrice > pk then
+        local sell, kind, capped = nil, nil, nil
+        if nextPrice and deep and k <= n - PRM.MIN_NORMAL then
+          if j < k then j, U = k, Q end
+          while j < n and p[idx[j + 1]] <= nextPrice * PRM.BAND do j = j + 1; U = U + c[idx[j]] end
+          if j - k >= PRM.MIN_NORMAL and U - Q >= PRM.DEPTH * Q then
+            sell, kind = nextPrice, "market"
+            if H and sell > H * PRM.HIST_CAP then sell, capped = H * PRM.HIST_CAP, "history" end
+          end
+        end
+        if not sell and k <= PRM.HIST_LISTINGS then
+          if useH then sell, kind = H * PRM.SELL_Q, "history"
+          elseif bySuffix then sell, kind = worth * (worthBy == "sold" and PRM.SFX_SAFE_SOLD or PRM.SFX_SAFE), "suffix" end
+          if sell and nextPrice and nextPrice < sell then sell = nextPrice end
+        end
+        if sell and worth and kind ~= "suffix" then
+          local limit = kind == "market" and worth * PRM.WORTH_CAP or worth
+          if sell > limit then sell, capped = limit, "worth" end
+        end
+        if sell then
+          local profit = Q * sell * (1 - AH_CUT) - C
+          if profit >= minProfit and profit >= minRoi * C and (not best or profit > best.profit) then
+            -- market: more than one seller around the sell price (an unknown seller counts as another one)
+            local ok = kind ~= "market"
+            if not ok then
+              local first
+              for i = k + 1, j do
+                local w = o[idx[i]]
+                if not w then ok = true; break end
+                if not first then first = w elseif w ~= first then ok = true; break end
+              end
+            end
+            if ok then
+              best = { g = g, key = key, kind = kind, qty = Q, cost = C, profit = profit, roi = profit / C, lo = p[idx[1]], hi = pk,
+                sell = sell, nextPrice = nextPrice, capped = capped, support = U - Q, supportN = j - k }
+            end
+          end
+        end
+      end
+    end
+  end
+  if vendorDeal and (not best or vendorDeal.profit >= best.profit) then best = vendorDeal end
+  return best
+end
+
+-- why a deal is left out (nil: kept): it sat unsold, cheap substitutes or cheaper alternatives (those two may lower it
+-- instead), or a vendor pays nearly as much
+local function leftWhy(r, minProfit, minRoi, now0)
+  local g = r.g
+  if r.kind ~= "vendor" and g.lowSince and math.floor(r.lo + 0.5) == g.lowPrice and now0 - g.lowSince >= PRM.STALE_AFTER then
+    return "stale"
+  end
+  if not substitutes(r, minProfit, minRoi) then return "subs" end
+  if not equivalents(r, minProfit, minRoi) then return "alts" end
+  -- not worth the auction house next to what a vendor pays
+  if r.kind ~= "vendor" and g.vendor and g.vendor > 0 and r.sell * (1 - AH_CUT) < PRM.VENDOR_X * g.vendor then return "vendor" end
+end
+
+-- the deposits our posts pay against the vendor price (nil: not known yet)
+local function depositFactor(rk)
+  return NS.DepositFactor and NS.DepositFactor(db.log[rk] or {}, function(k)
+    local id = tonumber(tostring(k):match("^(%d+)"))
+    return id and select(3, itemMeta(id))
+  end, POST_HOURS)
+end
+
+-- how fast a deal sells (the chance within 24 hours, the units expected sold), the deposits it may lose, its score
+-- fin: rk, curve (sellCurve), posts (postIndex), depF (depositFactor)
+local function finishDeal(r, fin)
+  local rk, curve, posts, depF = fin.rk, fin.curve, fin.posts, fin.depF
+  local g = r.g
+  if r.kind == "vendor" then r.p, r.sold = 1, r.qty
+  else
+    local item = demandItem(g.kind, g.slot, g.reqLevel, g.quality, g.sfx)
+    local ratio = r.nextPrice and r.nextPrice > 0 and r.sell / r.nextPrice or nil
+    local p, lambda, demand, why, bin, how = sellChance(item, rk, SELL_HOURS, ratio, curve, r.key)
+    local name = (g.link and g.link:match("%[(.-)%]")) or g.name
+    if name == "" then name = g.name end
+    local ph = name and posts[name]
+    if ph and ph.since >= 2 then p = p * 0.5; lambda = -math.log(1 - p) end
+    r.p, r.demand, r.why, r.bin, r.posted, r.unknown, r.how = p, demand, why, bin, ph, not item, how
+    r.sold = expectedSold(lambda, r.qty)
+  end
+  -- the deposits of the posts that do not sell (up to 3 of 8 hours in a day, each failing at q): a cost of the slow
+  -- ones - deposit = our posts' share of the vendor price (1.12.2026: 13.3g paid in a day, 5.9g back)
+  r.depLoss = 0
+  if r.kind ~= "vendor" and depF and g.vendor and g.vendor > 0 then
+    local q = (1 - math.min(r.p or 0, 0.999)) ^ (POST_HOURS / SELL_HOURS)
+    r.depLoss = depF * g.vendor * (q + q * q + q * q * q) * r.qty
+  end
+  r.score = r.profit * r.sold / r.qty - r.depLoss
+  r.typeName, r.typeOrder = itemType(g)
+end
+
+local function analyze(learn, restore, again)
+  results = {}
+  if not groups then return end
+  local minRoi, minProfit, minSfx = db.minRoi / 100, db.minProfit, db.minSuffix
+  local rk = realmKey()
+  local today = math.floor(time() / 86400)
+  db.hist[rk] = db.hist[rk] or {}
+  if learn then
+    local learnHist = (time() - (db.histT[rk] or 0)) >= HIST_EVERY
+    if learnHist then db.histT[rk] = time() end
+    learnScan(rk, learnHist, today)
+  elseif restore then
+    learnScan(rk, false, today, true, restore == "drop")
+  end
+  local missBefore = statMiss
+  local suffixes = db.suffix[rk] or {}
+  local sales = db.sales[rk] or { key = {}, seg = {} }
+  local curve = sellCurve(rk)
+  local posts = postIndex(rk)
+
+  local ctx = { minRoi = minRoi, minProfit = minProfit, minSfx = minSfx, suffixes = suffixes, sales = sales, today = today }
+  for key, g in pairs(groups) do
+    local best = judgeKey(key, g, ctx)
+    if best then results[#results + 1] = best end
+  end
+  -- the price list of the scan's keys (others are added when a search shows them): db.values[realm][key] = copper
+  -- (false: not known), db.valueInfo[realm][key] = "how|index" - for NS.Value (the search), and to hold against the API's sales
+  db.values = type(db.values) == "table" and db.values or {}
+  db.valueInfo = type(db.valueInfo) == "table" and db.valueInfo or {}
+  local vals, vinfo = {}, {}
+  for key, g in pairs(groups) do
+    local v, _, info = valueOf(g, key)
+    if v then vals[key], vinfo[key] = math.floor(v + 0.5), info end
+  end
+  db.values[rk], db.valueInfo[rk] = vals, vinfo
+  -- the base prices of the scan's kinds, slots and levels: for keys the price list does not have yet (NS.Value)
+  if lastBase then
+    local bases = {}
+    for _, g in pairs(groups) do
+      if g.kind and g.reqLevel then
+        local k = g.kind .. "|" .. (g.slot or "") .. "|" .. g.reqLevel
+        if bases[k] == nil then bases[k] = lastBase(g.kind, g.slot, g.reqLevel) or false end
+      end
+    end
+    for k, v in pairs(bases) do bases[k] = v and math.floor(v + 0.5) or nil end
+    db.bases = type(db.bases) == "table" and db.bases or {}
+    db.bases[rk] = bases
+  end
+  NS.keyIndex = nil
+  -- cheap auctions that sat unsold, cheap substitutes, then how fast each deal sells: the chance within 24 hours, the
+  -- units expected sold, the profit expected
+  -- how many each rule left out (shown under the list; db.lastDrops for a look outside the game)
+  local kept, now0 = {}, time()
+  local drops = { found = #results, stale = 0, subs = 0, alts = 0, vendor = 0 }
+  local leftOut = {}
+  for _, r in ipairs(results) do
+    local why = leftWhy(r, minProfit, minRoi, now0)
+    if not why then kept[#kept + 1] = r else drops[why] = drops[why] + 1; r.left = why; leftOut[#leftOut + 1] = r end
+  end
+  results, lastDrops = kept, drops
+  -- priced like a sibling: another suffix of the same item at the same price (within 1 %) that is worth far less - the
+  -- seller priced the item, not the suffix: a cheap price with a reason, not a mistake of ours (1.12.2026: half the
+  -- cheap auctions; gone by the next scan 22 % of them against 16 % of the other cheap ones)
+  local byId = {}
+  for _, g in pairs(groups) do
+    if g.sfx and g.idx then byId[g.id] = byId[g.id] or {}; table.insert(byId[g.id], g) end
+  end
+  for _, r in ipairs(kept) do
+    local g = r.g
+    for _, o in ipairs(g.sfx and r.lo and byId[g.id] or {}) do
+      local lo = o.p[o.idx[1]]
+      if o ~= g and lo and math.abs(lo - r.lo) <= 0.01 * math.max(lo, r.lo) and (o.expected or 0) * 1.5 <= (g.expected or 0) then
+        r.twin = o.sfx; break
+      end
+    end
+  end
+  if learn or restore or again then
+    db.lastDrops = drops
+    -- db.leftDiag: what the rules left out or lowered - "reason|name|kind/slot|level|bought for|sell|price allowed|n|alternatives"
+    local ex = {}
+    local function line(r, why)
+      local parts, seen, allowed, n = {}, {}, nil, 0
+      local list = r.alts and r.alts.list or r.subs and r.subs.list or {}
+      for _, u in ipairs(list) do
+        if #parts >= 5 then break end
+        local ag = r.alts and u[2] or u[3]
+        if ag and not seen[ag] then
+          seen[ag] = true
+          parts[#parts + 1] = string.format("%s=%d", ag.name or "?", math.floor((r.alts and u[3] or u[4] or 0) + 0.5))
+        end
+      end
+      if r.alts then allowed, n = r.alts.cap, r.alts.n elseif r.subs then allowed, n = r.subs.cap, r.subs.n end
+      return string.format("%s|%s|%s/%s|%d|%d|%d|%s|%d|%s|%s", why .. (r.unknown and "?" or ""), r.g.name or "?", r.g.kind or "?", r.g.slot or "", r.g.reqLevel or 0,
+        math.floor(r.cost / r.qty + 0.5), math.floor((r.alts and r.alts.from or r.subs and r.subs.from or r.sell) + 0.5),
+        allowed and tostring(math.floor(allowed + 0.5)) or "-", n, table.concat(parts, ";"), r.key or "?")
+    end
+    for _, r in ipairs(leftOut) do if #ex < 80 then ex[#ex + 1] = line(r, r.left) end end
+    for _, r in ipairs(kept) do
+      if #ex < 300 then
+        ex[#ex + 1] = line(r, r.alts and r.alts.from and "lowered-alts" or r.subs and r.subs.from and "lowered-subs"
+          or r.subs and r.subs.n and "subs-warning" or "kept")
+      end
+    end
+    db.leftDiag, db.leftDiagAt = ex, scanAt
+    if type(db.snapshot) == "table" and db.snapshot.t == scanAt then db.snapshot.deals = ex end
+    local gear, none = 0, 0
+    for _, list in pairs(altIndex) do
+      for _, a in ipairs(list) do
+        if ARMORISH[a.kind] then gear = gear + 1; if a.points == false then none = none + 1 end end
+      end
+    end
+    local st = NS.statState or {}
+    db.statDiag = { gear = gear, none = none, unknown = statMiss - missBefore, saved = 0, again = again and true or nil,
+      rounds = st.rounds, left = st.left, done = st.done, at = date("%H:%M:%S") }
+    for _ in pairs(db.stats) do db.statDiag.saved = db.statDiag.saved + 1 end
+  end
+  local fin = { rk = rk, curve = curve, posts = posts, depF = depositFactor(rk) }
+  for _, r in ipairs(results) do finishDeal(r, fin) end
+
+  -- the sell prices for the Sell page, kept for a day (a deal that was bought is gone from the next scan)
+  db.targets[rk] = db.targets[rk] or {}
+  local targets, now = db.targets[rk], time()
+  if learn then
+    for key, t in pairs(targets) do
+      if now - t[2] > TARGET_AGE then targets[key] = nil end
+    end
+  end
+  for _, r in ipairs(results) do
+    if r.kind ~= "vendor" then targets[r.key] = { math.floor(r.sell), now } end -- those go to a vendor, not the AH
+  end
+  -- db.plan[key] = "when|scan|sell|path|units|cost|chance|alternatives|price they allow": what the deal promised - the
+  -- log adds it to the purchase (B) when the mail comes, to compare with what it sold for. Kept 2 days.
+  if learn or restore or again then
+    db.plan = type(db.plan) == "table" and db.plan or {}
+    for k, v in pairs(db.plan) do
+      if type(v) ~= "string" or now0 - (tonumber(v:match("^(%d+)")) or 0) > 2 * 86400 then db.plan[k] = nil end
+    end
+    for _, r in ipairs(results) do
+      if not r.left then
+        db.plan[r.key] = string.format("%d|%d|%d|%s|%d|%d|%.2f|%d|%d", now0, scanAt or 0, math.floor(r.sell + 0.5),
+          r.kind or "?", r.qty or 0, math.floor(r.cost + 0.5), r.p or 0, r.alts and r.alts.n or 0,
+          r.alts and math.floor(r.alts.cap + 0.5) or 0)
+      end
+    end
+  end
+end
+-- the deals again once the items the game did not know have their stats (statQueue)
+NS.analyzeAgain = function()
+  statMiss = 0
+  analyze(false, nil, true)
+  refresh()
+end
+
+-- The price list for the search (Search.lua): what a key sells for - db.values (the scan's keys, after each
+-- analysis), else worked out by the model now and kept (noCache: not kept - a key made up from the suffix name, to see
+-- whether a row is worth a look-up). Returns copper, how (valueOf: o own sales, a the API's, s the scans', h earlier
+-- scans, x the suffix model), how sure ("high", "mid", "low") and the info (valueOf); nil when the model does not know it.
+NS.Value = function(key, id, name, quality, tex, noCache)
+  local rk = realmKey()
+  db.values = type(db.values) == "table" and db.values or {}
+  db.valueInfo = type(db.valueInfo) == "table" and db.valueInfo or {}
+  db.values[rk], db.valueInfo[rk] = db.values[rk] or {}, db.valueInfo[rk] or {}
+  local vals, vinfo = db.values[rk], db.valueInfo[rk]
+  local v, info = vals[key], vinfo[key]
+  -- worked out (again): not known yet, or forgotten (ForgetValue: "?" before the info - a sale of ours, a new
+  -- Prices.lua); when the model cannot work it out now (no base prices before the next scan), the one there stays
+  local forgot = type(info) == "string" and info:sub(1, 1) == "?"
+  if v == nil or forgot then
+    local today = math.floor(time() / 86400)
+    local g = ghostGroup(key, id, name, quality, tex, today, db.hist[rk] or {})
+    worthOf(key, g, { suffixes = db.suffix[rk] or {}, sales = db.sales[rk] or { key = {}, seg = {} }, today = today })
+    local val, _, inf = valueOf(g, key)
+    if val then v, info = math.floor(val + 0.5), inf
+    elseif forgot and v then info = info:sub(2)
+    else v, info = false, nil end
+    if not noCache then vals[key], vinfo[key] = v, info end
+  end
+  if not v then return nil end
+  info = tostring(info or "")
+  -- before 3.12.2026 the info was "how|index": made by the old rules, which kept only what they were fairly sure of
+  return v, info:match("^(%a*)"), info:match("^%a*|[^|]*|(%a+)") or "mid", info
+end
+-- a key's value is worked out again at the next look (a sale or an expiry of ours came)
+-- (the value stays until then: the search finds keys by it - NS.KeyFor)
+NS.ForgetValue = function(key)
+  local vi = type(db.valueInfo) == "table" and db.valueInfo[realmKey()]
+  local info = vi and vi[key]
+  if vi and type(info) == "string" and info:sub(1, 1) ~= "?" then vi[key] = "?" .. info
+  elseif vi and info == nil then vi[key] = "?" end
+end
+
+-- a deal the search found: its sell price for the Sell page (db.targets) and what it promised, for the log (db.plan)
+NS.NoteDeal = function(key, sell, qty, cost)
+  local rk, now = realmKey(), time()
+  db.targets[rk] = db.targets[rk] or {}
+  db.targets[rk][key] = { math.floor(sell), now }
+  db.plan = type(db.plan) == "table" and db.plan or {}
+  db.plan[key] = string.format("%d|%d|%d|%s|%d|%d|%.2f|%d|%d", now, now, math.floor(sell + 0.5), "value", qty or 0,
+    math.floor((cost or 0) + 0.5), 0, 0, 0)
+end
+
+-- the type ("Plate Hands") and the required level of an item, for the list
+NS.ItemInfo = function(id) -- the type, the required level, the type's order (1 Amulet, 2 Ring ...)
+  local kind, level, _, slot = itemMeta(id)
+  local name, order = itemType({ id = id, kind = kind, slot = slot })
+  return name, level, order
+end
+
+-- the key of an item with a suffix, by the suffix's name ("of the Elder"), from the scan and the history: an item has
+-- one suffix number per name (2.12.2026: none of 1612 items had two), a name has up to four (of the Elder: 12746,
+-- 12907, 12908) - nil when neither has seen the item with it
+NS.KeyFor = function(id, sfx)
+  if not (id and sfx) then return nil end
+  if not NS.keyIndex then
+    local idx, names = {}, type(db.sfxNames) == "table" and db.sfxNames or {}
+    local function add(key)
+      local i, b = tostring(key):match("^(%d+)::(%d+)$")
+      if b and names[b] then idx[i .. "|" .. names[b]] = key end
+    end
+    for key in pairs(groups or {}) do add(key) end
+    for key in pairs(db.hist[realmKey()] or {}) do add(key) end
+    for key in pairs(type(db.values) == "table" and db.values[realmKey()] or {}) do add(key) end
+    NS.keyIndex = idx
+  end
+  return NS.keyIndex[id .. "|" .. sfx]
+end
+-- the suffix name of a key ("of the Elder"), and all the names known
+NS.SuffixName = function(key)
+  local b = type(key) == "string" and key:match("^%d+::(%d+)$")
+  return b and type(db.sfxNames) == "table" and db.sfxNames[b] or nil
+end
+NS.SuffixNames = function() return type(db.sfxNames) == "table" and db.sfxNames or {} end
+
+NS.SuffixIndex = function() return db.suffix[realmKey()] or {} end -- "suffix|kind|slot|band" -> index
+NS.Refresh = function() refresh() end
+
+-- the cheapest price steps of an item as the scan saw them: { price, units }
+local function ladder(g, max)
+  local p, c, idx = g.p, g.c, {}
+  for i = 1, #p do idx[i] = i end
+  table.sort(idx, function(a, b) return p[a] < p[b] end)
+  local steps = {}
+  for _, i in ipairs(idx) do
+    local s = steps[#steps]
+    if s and s[1] == p[i] then s[2] = s[2] + c[i]
+    elseif #steps >= max then break
+    else steps[#steps + 1] = { p[i], c[i] } end
+  end
+  return steps
+end
+
+-- The whole scan into the saved variables, by itself after every scan. db.snapshot = the last scan (also brought back after /reload); db.pending = the scans before it
+-- that may not be in the archive yet. The game writes the file only at /reload and logout; tools/archive.py (run by
+-- Windows in the background, seconds after each write) copies each scan into a file of its own outside the game. w = when the scan was first read
+-- back from disk; ARCHIVE_GRACE later the archive has it, and the next write leaves it out (PLAYER_LOGOUT).
+local function saveSnapshot(quiet)
+  if not groups then
+    if not quiet then msg("No scan to save yet.") end
+    return
+  end
+  local items, n = {}, 0
+  local own, bid = NS.ownScan or {}, NS.bidScan or {}
+  local function tail(key)
+    local o, b = own[key] and table.concat(own[key].p, ",") or "", bid[key] and table.concat(bid[key].p, ",") or ""
+    if b ~= "" then return "|" .. o .. "|" .. b end
+    return o ~= "" and ("|" .. o) or ""
+  end
+  -- the sellers: each auction's by its number in one list (the private lifecycle.py: a seller who takes an auction back and
+  -- posts it again cheaper is not a sale)
+  local sellerIx, sellerList = {}, {}
+  for key, g in pairs(groups) do
+    local parts, sellers, known = {}, 0, {}
+    for i = 1, #g.p do
+      local tl = g.tl and g.tl[i]
+      local w = g.o and g.o[i]
+      local sx = ""
+      if w then
+        local k = sellerIx[w]
+        if not k then k = #sellerList + 1; sellerList[k] = w; sellerIx[w] = k end
+        sx = "@" .. k
+        if not known[w] then known[w] = true; sellers = sellers + 1 end
+      end
+      parts[i] = g.p[i] .. "x" .. g.c[i] .. (tl and ("~" .. tl) or "") .. sx -- ~ time left 1-4, @ the seller
+    end
+    -- name | sellers | kind/slot/required level/level in the scan | prices | quality | link ("item:...", for /reload)
+    local kind, level, _, slot = itemMeta(g.id)
+    items[key] = (g.name or "?") .. "|" .. sellers .. "|" .. (kind or "") .. "/" .. (slot or "") .. "/" .. (level or "") .. "/" .. (g.level or "")
+      .. "|" .. table.concat(parts, ",") .. "|" .. (g.quality or "") .. "|" .. (g.link and g.link:match("|H(.-)|h") or "")
+      .. tail(key)
+    n = n + 1
+  end
+  -- items of which only we have auctions out, or only auctions worth a bid (no prices: left out on /reload)
+  for _, set in ipairs({ own, bid }) do
+    for key, o in pairs(set) do
+      if not items[key] then
+        local kind, level, _, slot = itemMeta(o.id)
+        items[key] = (o.name or "?") .. "|0|" .. (kind or "") .. "/" .. (slot or "") .. "/" .. (level or "") .. "/" .. (o.level or "")
+          .. "||" .. (o.quality or "") .. "|" .. (o.link and o.link:match("|H(.-)|h") or "") .. tail(key)
+      end
+    end
+  end
+  local t, old = scanAt or time(), db.snapshot
+  if type(old) == "table" and (old.fmt or 0) >= 4 and old.t ~= t and not (old.w and time() - old.w > ARCHIVE_GRACE) then
+    db.pending = type(db.pending) == "table" and db.pending or {}
+    table.insert(db.pending, old)
+    if #db.pending > PENDING_MAX then
+      table.remove(db.pending, 1)
+      if not NS.warnedPending then NS.warnedPending = true; msg("More than " .. PENDING_MAX .. " scans since the last /reload - the oldest is not archived. /reload writes them to disk.") end
+    end
+  end
+  db.snapshot = { t = t, realm = realmKey(), unit = true, fmt = 6, sellers = table.concat(sellerList, ","), items = items } -- unit: prices are per unit
+  -- deals: what the rules made of it (analyze, db.leftDiag) - for the archive
+  if db.leftDiagAt == t then db.snapshot.deals = db.leftDiag end
+  if not quiet then msg(n .. " items saved - /reload writes the file.") end
+end
+
+-- After /reload the last scan comes back from the snapshot (made after every scan, fmt 4 or later), up to a day old,
+-- until the next scan. Nothing is learned from it again.
+-- reading the scan --------------------------------------------------------------------------------------------------
+local itemEv = CreateFrame("Frame")
+local function stopLoading() itemEv:UnregisterEvent("GET_ITEM_INFO_RECEIVED"); itemEv:SetScript("OnEvent", nil) end
+
+-- the full scan the client holds, in short: its size and four of its auctions (item, count, buyout) - the same list
+-- read again gives the same, a new scan another
+local function fingerprint()
+  local A = C_AuctionHouse
+  local n = A and A.GetNumReplicateItems and A.GetNumReplicateItems() or 0
+  if n == 0 or not A.GetReplicateItemInfo then return "0" end
+  local parts = { n }
+  for _, i in ipairs({ 0, math.floor(n / 3), math.floor(n * 2 / 3), n - 1 }) do
+    local ok, _, _, count, _, _, _, _, _, _, buyout, _, _, _, _, _, _, id = pcall(A.GetReplicateItemInfo, i)
+    parts[#parts + 1] = ok and (tostring(id) .. "x" .. tostring(count) .. "@" .. tostring(buyout)) or "?"
+  end
+  return table.concat(parts, ",")
+end
+
+local function readScan()
+  local A = C_AuctionHouse
+  if not (A and A.GetNumReplicateItems and A.GetReplicateItemInfo and A.GetReplicateItemLink) then return end
+  db.lastPrint = fingerprint()
+  local mine = ownedAuctions(realmKey(), time()) or myAuctions(realmKey(), time())
+  token = token + 1
+  local my, total = token, A.GetNumReplicateItems() or 0
+  local data, pending, own, bids = {}, {}, {}, {}
+  local started, readDone, waited, asked, earlyKeys = nil, nil, nil, {}, 0
+  local instantInfo = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  local me = UnitName("player")
+  -- the scan gives the buyout of the whole auction (seen 28.11.2026: 2 crystals at 3s85c each came as 7s70c)
+  local perUnit = false
+  -- the time left of each auction (a band: short, medium, long, very long), for the sales between two scans
+  local timeLeft = A.GetReplicateItemTimeLeft
+  if timeLeft and not pcall(timeLeft, 0) then timeLeft = nil end
+  state, progress = "reading", 0; setStatus()
+
+  -- true = done with this auction (taken or of no use), false + item ID = its link is not loaded yet
+  local function take(i)
+    local name, tex, count, quality, _, level, _, minBid, _, buyout, bidAmount, highBidder, _, owner, _, _, id, hasAll =
+      A.GetReplicateItemInfo(i)
+    if not id then return true end
+    -- mine (when the seller's name is loaded): kept in own below, never a deal or a bid (2.12.2026: skipping them here
+    -- left 39 of 53 own auctions out of own)
+    local isMe = owner and owner == me
+    buyout, minBid, bidAmount = tonumber(buyout) or 0, tonumber(minBid) or 0, tonumber(bidAmount) or 0
+    -- worth a look for a bid (the only order that works while we are away): bid only, a minimum bid under 0.6 x the
+    -- buyout, or bid on already - kept for the archive (8th field), not for the deals
+    local bidLook = not isMe and ((minBid > 0 and (buyout <= 0 or minBid < buyout * 0.6)) or bidAmount > 0)
+    if buyout <= 0 and not bidLook then return true end
+    local key = hasAll and variantKey(A.GetReplicateItemLink(i))
+    if not key then
+      -- the link may be there before the name: taken when it carries a suffix (a link without one may not be complete
+      -- yet - that gear waits) (2.12.2026: 61k gear auctions waited 11.6 s for their links)
+      local early = variantKey(A.GetReplicateItemLink(i))
+      if early and early:find("::%d") then key = early; earlyKeys = earlyKeys + 1 end
+    end
+    if not key then
+      -- not loaded yet: what is no weapon or armor has no suffix, its key needs no link (2.12.2026: after a restart
+      -- 100k of 272k auctions waited for their links - 9.9 s)
+      local classID = instantInfo and select(6, instantInfo(id))
+      if classID and classID ~= 2 and classID ~= 4 then key = id .. ":" else return false, id end
+      name = name or (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id)) or nil
+    end
+    count = (count and count > 0) and count or 1
+    if bidLook then
+      local b = bids[key]
+      if not b then
+        b = { name = name, link = A.GetReplicateItemLink(i), quality = quality, id = id, level = level, p = {} }
+        bids[key] = b
+      end
+      local per = perUnit and 1 or count
+      local tl = timeLeft and timeLeft(i)
+      b.p[#b.p + 1] = string.format("%d:%d:%d:%s%s", math.floor(buyout / per + 0.5), math.floor(minBid / per + 0.5),
+        math.floor(bidAmount / per + 0.5), tl and tostring(tl) or "", highBidder and "*" or "")
+    end
+    if buyout <= 0 then return true end
+    local unit = perUnit and buyout or buyout / count
+    local m = mine[key]
+    if m then
+      local pr = math.floor(unit + 0.5)
+      if (m[pr] or 0) > 0 then -- my own auction: not in the analysis, kept apart for the archive (NS.ownScan)
+        m[pr] = m[pr] - 1
+        local o = own[key]
+        if not o then
+          o = { name = name, link = A.GetReplicateItemLink(i), quality = quality, id = id, level = level, p = {} }
+          own[key] = o
+        end
+        local tl = timeLeft and timeLeft(i)
+        o.p[#o.p + 1] = unit .. "x" .. count .. (tl and ("~" .. tl) or "")
+        return true
+      end
+    end
+    if isMe then return true end -- ours but not in the list of ours (posted since it was read): still no deal
+    local g = data[key]
+    if not g then
+      g = { id = id, link = A.GetReplicateItemLink(i), name = name, tex = tex, quality = quality, level = level, p = {}, c = {}, o = {}, tl = {},
+        ri = not hasAll and i or nil } -- (taken before its name was loaded: looked at again before the analysis)
+      data[key] = g
+    end
+    local n = #g.p + 1
+    g.p[n], g.c[n], g.o[n] = unit, count, owner or false
+    g.tl[n] = timeLeft and timeLeft(i) or false
+    return true
+  end
+
+  local function finish()
+    if my ~= token then return end
+    if total > 0 then
+      -- the names of the groups taken early, now that more are loaded
+      for _, g in pairs(data) do
+        if g.ri then
+          local n = A.GetReplicateItemInfo(g.ri)
+          if n and n ~= "" then g.name, g.link = n, A.GetReplicateItemLink(g.ri) or g.link end
+          g.ri = nil
+        end
+      end
+      groups, scanAt, NS.ownScan, NS.bidScan = data, time(), own, bids
+      local t0, c0 = GetTime(), debugprofilestop and debugprofilestop() or 0
+      analyze(true)
+      local c1 = debugprofilestop and debugprofilestop() or 0
+      saveSnapshot(true)
+      -- how long each part took (seconds; GetTime stays the same within a frame - ms clock for the parts inside one)
+      db.scanDiag = { at = date("%H:%M:%S"), auctions = total, read = readDone and readDone - started or nil,
+        wait = readDone and t0 - readDone or nil, waited = waited, left = #pending, early = earlyKeys, analyze = (c1 - c0) / 1000,
+        save = ((debugprofilestop and debugprofilestop() or 0) - c1) / 1000 }
+    end
+    state, lastDone = "idle", GetTime(); setStatus(); refresh()
+  end
+
+  local deadline, queued, lastNew, ticking
+  local function resolve()
+    if my ~= token or state ~= "loading" then return end
+    local left = {}
+    for _, i in ipairs(pending) do
+      if not take(i) then left[#left + 1] = i end
+    end
+    if #left < #pending then lastNew = GetTime() end
+    pending, progress = left, #left
+    -- done: all there, the time is up, or nothing new for 3 s (the rest may never come; 2.12.2026: 20 s each time)
+    if #pending == 0 or GetTime() >= deadline or GetTime() - lastNew >= 3 then stopLoading(); finish()
+    else
+      setStatus()
+      if not ticking then ticking = true; C_Timer.After(1, function() ticking = false; resolve() end) end
+    end
+  end
+  local function startLoading()
+    state, progress, deadline, lastNew = "loading", #pending, GetTime() + LOAD_MAX, GetTime()
+    setStatus()
+    itemEv:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+    itemEv:SetScript("OnEvent", function() -- comes in bursts: one look at most every 0.3 s
+      if queued then return end
+      queued = true
+      C_Timer.After(0.3, function() queued = false; resolve() end)
+    end)
+    C_Timer.After(0.5, resolve)
+    C_Timer.After(LOAD_MAX + 0.05, resolve)
+  end
+
+  -- as many auctions a frame as fit in 80 ms (2.12.2026: a fixed 1000 a frame made the reading slow - 11.7 s with 40 ms)
+  local clock = debugprofilestop
+  local function part(first)
+    if my ~= token then return end
+    local stop, i = clock and clock() + 80, first
+    while i < total do
+      local done, id = take(i)
+      if not done then
+        pending[#pending + 1] = i
+        if id and not asked[id] and C_Item and C_Item.RequestLoadItemDataByID then -- once an item, not once an auction
+          asked[id] = true
+          C_Item.RequestLoadItemDataByID(id)
+        end
+      end
+      i = i + 1
+      if stop then
+        if i % 100 == 0 and clock() >= stop then break end
+      elseif i - first >= BATCH then break end
+    end
+    local last = i - 1
+    progress = total > 0 and math.floor((last + 1) / total * 100) or 100; setStatus()
+    if last + 1 < total then C_Timer.After(0, function() part(last + 1) end)
+    else
+      readDone, waited = GetTime(), #pending
+      if #pending > 0 then startLoading() else finish() end
+    end
+  end
+  started = GetTime()
+  part(0)
+end
+
+local function startScan()
+  if state ~= "idle" or not ahOpen or cooldownLeft() > 0 then return end
+  if not (C_AuctionHouse and C_AuctionHouse.ReplicateItems) then msg("This client has no full scan."); return end
+  db.lastScan = time()
+  state = "waiting"; setStatus()
+  C_AuctionHouse.ReplicateItems()
+  local my = token
+  C_Timer.After(WAIT, function()
+    if state ~= "waiting" or my ~= token then return end
+    -- no answer: another addon's scan of the last 15 minutes may be there to read - unless it is the one read last
+    if (C_AuctionHouse.GetNumReplicateItems() or 0) > 0 and fingerprint() ~= db.lastPrint then readScan()
+    else
+      state = "idle"; setStatus()
+      msg("The auction house did not answer - another addon may have scanned in the last 15 minutes.")
+    end
+  end)
+end
+
+-- window ------------------------------------------------------------------------------------------------------------
+local COLS = { -- title, justify, x, width
+  { "Lvl", "RIGHT", 24, 22 }, { "Type", "LEFT", 52, 86 }, { "Item", "LEFT", 142, 118 }, { "Price", "RIGHT", 262, 76 },
+  { "Sell price", "RIGHT", 340, 76 }, { "ROI", "RIGHT", 420, 46 },
+}
+local BUY_X, BUY_W = 474, 112 -- the Buy button of a row (the Sweep button stands above it)
+
+local function dealName(r)
+  local id = r.g.id
+  local n = r.g.link and r.g.link:match("%[(.-)%]")
+  if not n or n == "" then n = r.g.name or (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(r.g.id)) end
+  return n
+    or (C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id)) or (GetItemInfo and GetItemInfo(id))
+end
+
+-- the name in the list: the suffix alone ("Gorilla", "Shadow Wrath" - kind, slot and level have their own columns),
+-- the item's name without one; in the color of its quality
+local function listName(r)
+  local sfx = NS.SuffixName and NS.SuffixName(r.key)
+  local name = sfx and (sfx:gsub("^of the ", ""):gsub("^of ", "")) or nil
+  if not name or name == "" then name = dealName(r) or "?" end
+  local q = r.g.quality and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[r.g.quality]
+  return q and q.hex and (q.hex .. name .. "|r") or name
+end
+
+-- the name as listed, with its random bonus ("Conjurer's Hood of Frozen Wrath"); the plain item name only without one
+local lastSearch -- the deal clicked last: a purchase soon after it is of that item
+-- the purchases of this character, so that they do not count as sales of other players
+local function hookBuys()
+  local A = C_AuctionHouse
+  if not (A and A.PlaceBid and hooksecurefunc) then return end
+  hooksecurefunc(A, "PlaceBid", function(auctionID, amount)
+    if not db then return end
+    local key
+    local ok, info = pcall(A.GetAuctionInfoByID, auctionID)
+    if ok and type(info) == "table" and info.itemLink then key = variantKey(info.itemLink) end
+    if not key and lastSearch and GetTime() - lastSearch.t < 300 then key = lastSearch.key end
+    if not key then return end
+    local rk = realmKey()
+    db.buys[rk] = db.buys[rk] or {}
+    table.insert(db.buys[rk], { key, tonumber(amount) or 0, time() })
+  end)
+end
+
+-- buying from the list -------------------------------------------------------------------------------------------------
+-- The Buy button of a row shows the price of the cheapest auction the search found for the deal; a click buys that
+-- auction and no other (the game wants a click for every purchase). After each purchase the auctions are looked up
+-- again (those of this very variant at most the deal's highest price a unit, the cheapest first) before the next can
+-- be bought: an auction someone else bought first is never replaced by another one without its price being shown.
+-- Stacked goods (commodities): a click asks the price of the units under the limit, a second click buys them - only
+-- if the price is no more than the button showed.
+local buying -- { key, r, name, step, t, left, bought, list, cands, ci, found, itemKey, commodity, n, expect, total,
+--              pending, err, cheapest, why }
+local BUY_WAIT = 8 -- seconds to wait for an answer of the auction house
+local BUY_BUSY = { search = true, pricing = true, buying = true }
+-- a message of the Buy button: in the window's status line (Search.lua), else in the chat
+local function note(s) if NS.SetStatus then NS.SetStatus(s) else msg(s) end end
+
+local function moneyShort(c)
+  c = math.floor((c or 0) + 0.5)
+  local g, s, k, t = math.floor(c / 10000), math.floor(c / 100) % 100, c % 100, {}
+  if g > 0 then t[#t + 1] = g .. "g" end
+  if s > 0 then t[#t + 1] = s .. "s" end
+  if k > 0 or #t == 0 then t[#t + 1] = k .. "c" end
+  return table.concat(t, " ")
+end
+
+-- the limit as the list shows it ("Buy up to" leaves out the copper from 1 gold on - rounded up, so the deal's own
+-- auction is in it; 1.12.2026: rounded down, 1g 17s left out the 1g 17s xx c auction shown): nothing above that is bought
+local function buyLimit(r)
+  local c = math.floor(r.hi + 0.5)
+  if c >= 10000 and c % 100 > 0 then c = c - c % 100 + 100 end
+  return c
+end
+
+local function whenReady(fn, tries)
+  local f = C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady
+  if not f or f() or (tries or 0) >= 25 then fn()
+  else C_Timer.After(0.2, function() whenReady(fn, (tries or 0) + 1) end) end
+end
+
+local function waitFor(b, step)
+  b.step, b.t = step, GetTime()
+  local t = b.t
+  C_Timer.After(BUY_WAIT, function()
+    if buying == b and b.t == t and b.step == step then
+      b.step, b.why = "fail", b.pending and "no answer - look in your mail whether it was bought" or "no answer from the auction house"
+      b.pending = nil
+      note(b.why)
+      refresh()
+    end
+  end)
+end
+
+local function searchKey(b)
+  local c = b.cands and b.cands[b.ci]
+  if not c then b.step, b.why = "fail", "not found on the auction house"; refresh(); return end
+  local A = C_AuctionHouse
+  b.itemKey = c.itemKey
+  if b.commodity == nil then
+    local ok, info = pcall(A.GetItemKeyInfo, c.itemKey)
+    if ok and type(info) == "table" and info.isCommodity ~= nil then b.commodity = info.isCommodity and true or false end
+  end
+  waitFor(b, "search")
+  whenReady(function()
+    if buying ~= b or b.step ~= "search" then return end
+    local order = Enum and Enum.AuctionHouseSortOrder
+    local price, buyout = { sortOrder = order and order.Price or 0, reverseSort = false }, { sortOrder = order and order.Buyout or 4, reverseSort = false }
+    local sorts = b.commodity == true and { price } or b.commodity == false and { buyout } or { price, buyout }
+    if not pcall(A.SendSearchQuery, b.itemKey, sorts, true) then
+      b.step, b.why = "fail", "the search failed"; refresh()
+    end
+  end)
+end
+
+-- the auctions of this variant at most the limit, cheapest first; how many of the variant there are at all, the
+-- cheapest unit of it, and whether the auction just bought is still there
+local function takeItems(b)
+  local A, key = C_AuctionHouse, b.key
+  local plain = key:match("^%d+:$") ~= nil
+  local list, seen, cheapest, still = {}, 0, nil, false
+  for i = 1, A.GetNumItemSearchResults(b.itemKey) or 0 do
+    local a = A.GetItemSearchResultInfo(b.itemKey, i)
+    if a and b.pending and a.auctionID == b.pending.id then still = true end
+    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem then
+      local same
+      if a.itemLink then same = variantKey(a.itemLink) == key else same = plain end
+      if same then
+        seen = seen + 1
+        local q = (a.quantity and a.quantity > 0) and a.quantity or 1
+        local unit = a.buyoutAmount / q
+        if not cheapest or unit < cheapest then cheapest = unit end
+        if unit <= buyLimit(b.r) then list[#list + 1] = { id = a.auctionID, price = a.buyoutAmount, q = q, unit = unit } end
+      end
+    end
+  end
+  table.sort(list, function(x, y) return x.unit < y.unit end)
+  return list, seen, cheapest, still
+end
+
+local function gotItems(b)
+  local ok, list, seen, cheapest, still = pcall(takeItems, b)
+  if not ok then b.step, b.why = "fail", "could not read the auctions"; return end
+  -- another key of the same item (another suffix): try the next
+  if seen == 0 and not b.found and b.cands and b.ci < #b.cands then b.ci = b.ci + 1; searchKey(b); return end
+  b.found = b.found or seen > 0
+  if b.pending then
+    if not b.err and not still then b.bought, b.left = b.bought + b.pending.q, b.left - b.pending.q
+    else note("Not bought" .. (b.err and (": " .. b.err) or "") .. ".") end
+    b.pending, b.err = nil, nil
+  end
+  b.commodity, b.list, b.cheapest, b.why = false, list, cheapest, nil
+  if b.left <= 0 then b.step = "done"
+  elseif #list > 0 then b.step = "ready"
+  elseif b.bought > 0 then b.step = "done"
+  else
+    b.step = "none"
+    note((seen == 0 and "None of this suffix is up now" or ("None at " .. money(buyLimit(b.r)) .. " or less now"))
+      .. (cheapest and (" - the cheapest is " .. money(cheapest)) or "") .. ".")
+  end
+  -- the deal's row: what is left of it
+  b.r.list, b.r.bought, b.r.left = list, b.bought > 0 and b.bought or b.r.bought, b.left
+end
+
+-- stacked goods: the units at most the limit (as many as are still to buy) and what they cost together
+local function takeCommodity(b)
+  local A, id = C_AuctionHouse, b.r.g.id
+  local n, cost, cheapest = 0, 0, nil
+  for i = 1, A.GetNumCommoditySearchResults(id) or 0 do
+    local a = A.GetCommoditySearchResultInfo(id, i)
+    if a and a.unitPrice and a.unitPrice > 0 and not a.containsOwnerItem then
+      if not cheapest or a.unitPrice < cheapest then cheapest = a.unitPrice end
+      if a.unitPrice > buyLimit(b.r) or n >= b.left then break end
+      local q = math.min(a.quantity or 0, b.left - n)
+      n, cost = n + q, cost + q * a.unitPrice
+    end
+  end
+  return n, cost, cheapest
+end
+
+local function gotCommodity(b)
+  local ok, n, cost, cheapest = pcall(takeCommodity, b)
+  if not ok then b.step, b.why = "fail", "could not read the auctions"; return end
+  b.commodity, b.n, b.expect, b.cheapest, b.why = true, n, cost, cheapest, nil
+  if b.left <= 0 then b.step = "done"
+  elseif n > 0 then b.step = "ready"
+  elseif b.bought > 0 then b.step = "done"
+  else b.step = "none" end
+end
+
+local function startBuy(r)
+  local old = buying
+  if old and (old.step == "pricing" or old.step == "confirm") then pcall(C_AuctionHouse.CancelCommoditiesPurchase) end
+  local b = { key = r.key, r = r, name = dealName(r), left = r.left or r.qty, bought = r.bought or 0, cands = { { itemKey = r.itemKey } }, ci = 1 }
+  buying = b
+  searchKey(b)
+  refresh()
+end
+
+local function buyClick(r)
+  local A = C_AuctionHouse
+  if not (ahOpen and A and A.SendSearchQuery and A.PlaceBid) then note("Open the auction house first."); return end
+  local b = buying
+  if not b or b.key ~= r.key or not (BUY_BUSY[b.step] or b.step == "ready" or b.step == "confirm") then
+    if not (r.list and r.list[1] and (r.left or r.qty) > 0) then startBuy(r); return end
+    -- the auctions the search found: the first click buys the cheapest at once
+    if b and (b.step == "pricing" or b.step == "confirm") then pcall(A.CancelCommoditiesPurchase) end
+    b = { key = r.key, r = r, name = dealName(r), left = r.left or r.qty, bought = r.bought or 0, itemKey = r.itemKey,
+      cands = { { itemKey = r.itemKey } }, ci = 1, commodity = false, list = r.list, found = true, step = "ready" }
+    buying = b
+  end
+  if BUY_BUSY[b.step] then return end -- waiting for the auction house (the button shows "...")
+  if b.step == "ready" and b.commodity then
+    if GetMoney() < b.expect then note("Not enough gold."); return end
+    if pcall(A.StartCommoditiesPurchase, r.g.id, b.n) then waitFor(b, "pricing") else b.step, b.why = "fail", "the purchase failed" end
+  elseif b.step == "ready" then
+    local a = b.list[1]
+    if not a or a.unit > buyLimit(r) then startBuy(r); return end
+    if GetMoney() < a.price then note("Not enough gold."); return end
+    lastSearch = { key = b.key, t = GetTime() }
+    b.pending, b.err = a, nil
+    waitFor(b, "buying")
+    pcall(A.PlaceBid, a.id, a.price) -- this auction at this price, nothing else
+    -- look again before the next one can be bought: whether it was bought, and what is left
+    C_Timer.After(1.5, function() if buying == b and b.step == "buying" then searchKey(b) end end)
+  elseif b.step == "confirm" then
+    if GetMoney() < b.total then note("Not enough gold."); return end
+    waitFor(b, "buying")
+    if not pcall(A.ConfirmCommoditiesPurchase, r.g.id, b.n) then b.step, b.why = "fail", "the purchase failed" end
+  end
+  refresh()
+end
+
+local function buyLabel(r)
+  local b = buying
+  if not (b and b.key == r.key) then
+    if r.list and r.list[1] and (r.left or r.qty) > 0 then return "Buy " .. moneyShort(r.list[1].price) end
+    return (r.bought or 0) > 0 and ("|cff40ff40Bought " .. r.bought .. "|r") or "|cffff5050None|r"
+  end
+  if BUY_BUSY[b.step] then return "..." end
+  if b.step == "ready" then return "Buy " .. moneyShort(b.commodity and b.expect or b.list[1].price) end
+  if b.step == "confirm" then return "OK " .. moneyShort(b.total) end
+  if b.step == "done" then return "|cff40ff40Bought " .. b.bought .. "|r" end
+  if b.step == "none" then return "|cffff5050None|r" end
+  return "Retry"
+end
+
+local buyEv = CreateFrame("Frame")
+for _, e in ipairs({ "ITEM_SEARCH_RESULTS_UPDATED",
+  "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED",
+  "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_SHOW_ERROR", "UI_ERROR_MESSAGE", "AUCTION_HOUSE_CLOSED" }) do
+  pcall(buyEv.RegisterEvent, buyEv, e) -- an event this client does not know must not stop the rest
+end
+buyEv:SetScript("OnEvent", function(_, e, a1, a2)
+  local b = buying
+  if e == "AUCTION_HOUSE_CLOSED" then buying = nil; C_Timer.After(0, refresh); return end
+  if not b then return end
+  if e == "ITEM_SEARCH_RESULTS_UPDATED" then
+    local k = b.itemKey
+    -- by the item alone: the answer may carry another item level or suffix than asked - read under the key it has
+    if b.step ~= "search" or not k or type(a1) ~= "table" or a1.itemID ~= k.itemID then return end
+    b.itemKey = a1
+    gotItems(b); refresh()
+  elseif e == "COMMODITY_SEARCH_RESULTS_UPDATED" then
+    if b.step ~= "search" or a1 ~= b.r.g.id then return end
+    gotCommodity(b); refresh()
+  elseif e == "COMMODITY_PRICE_UPDATED" then
+    if b.step ~= "pricing" then return end
+    if a2 and a2 <= b.expect then b.total, b.step = a2, "confirm"
+    else
+      pcall(C_AuctionHouse.CancelCommoditiesPurchase)
+      note("The price went up to " .. money(a2 or 0) .. " - nothing bought.")
+      searchKey(b) -- shows the new price
+    end
+    refresh()
+  elseif e == "COMMODITY_PRICE_UNAVAILABLE" or e == "COMMODITY_PURCHASE_FAILED" then
+    if b.step == "pricing" or b.step == "buying" then b.step, b.why = "fail", "the purchase failed"; refresh() end
+  elseif e == "COMMODITY_PURCHASE_SUCCEEDED" then
+    if b.step == "buying" and b.commodity then
+      b.bought, b.left = b.bought + b.n, b.left - b.n
+      searchKey(b) -- what is left
+      refresh()
+    end
+  elseif e == "AUCTION_HOUSE_SHOW_ERROR" or e == "UI_ERROR_MESSAGE" then
+    if b.step == "buying" and b.pending then b.err = type(a2) == "string" and a2 or "the auction house said no" end
+  end
+end)
+NS.IsBuying = function() -- searching or buying now (not done, failed or waiting for a click)
+  local st = buying and buying.step
+  return st == "search" or st == "buying" or st == "pricing" or st == "confirm"
+end
+
+-- a click on a row: the auctions of that very item (and suffix) in the auction house - to see the prices around it
+local function showItem(r)
+  local ah = AuctionHouseFrame
+  -- the key of the search list's row, as a click there gives it (the key an answer comes with may carry another item
+  -- level or suffix - the auction house's page then stays empty, 3.12.2026)
+  local key = r.rowKey or r.itemKey
+  if not (ahOpen and ah and ah:IsShown() and key) then note("Open the auction house first."); return end
+  local ok = pcall(function()
+    local info = C_AuctionHouse.GetItemKeyInfo(key)
+    if info and ah.SelectBrowseResult then ah:SelectBrowseResult({ itemKey = key, minPrice = r.lo })
+    else
+      ah:SetDisplayMode(AuctionHouseFrameDisplayMode.ItemBuy)
+      ah.ItemBuyFrame:SetItemKey(key)
+    end
+  end)
+  if not ok then note("Could not show the item in the auction house."); return end
+  -- the item's page does not ask for its auctions by itself (3.12.2026: the page came, its list stayed empty)
+  whenReady(function()
+    local order = Enum and Enum.AuctionHouseSortOrder
+    pcall(C_AuctionHouse.SendSearchQuery, key, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true)
+  end)
+end
+
+-- How sure the price list is, and how fast it sells: the chance an auction sells before it runs out (the sell model,
+-- PRM.SELL_B / AHDealsPrices.sell, the private sellmodel.py). info: valueOf's (the sales seen, the API's spread); o: copies
+-- (the others out; nil: not known - taken as 2, 0: none), price and worth (none: at the worth), cheapest (the cheapest
+-- other), hours (2, 8 or 24; nil: 24), at (when posted; nil: now). Returns the chance and the sales seen.
+-- (3.12.2026: how far from the value things sold was about 20 % whatever was known of the key - the price cannot be
+-- known better than that; whether it sells can: 11 % to 90 %)
+local paceCache = {}
+local function paceTerm(hours, at)
+  local H = type(AHDealsPrices) == "table" and type(AHDealsPrices.hours) == "table" and #AHDealsPrices.hours == 24
+    and AHDealsPrices.hours or nil
+  if not H then return 0 end
+  local h0 = tonumber(date("%H", at)) or 0
+  local ck = h0 * 100 + hours
+  if paceCache.H ~= H then paceCache = { H = H } end
+  if not paceCache[ck] then
+    local s, n = 0, math.max(1, math.floor(hours))
+    for k = 0, n - 1 do s = s + (tonumber(H[(h0 + k) % 24 + 1]) or 1) end
+    paceCache[ck] = math.log(s / n)
+  end
+  return paceCache[ck]
+end
+function NS.SellOdds(info, o)
+  o = o or {}
+  local c = {}
+  for x in (tostring(info or ""):match("^[^|]*|[^|]*|[^|]*|[^|]*|[^|]*|([%d/]+)") or ""):gmatch("%d+") do c[#c + 1] = tonumber(x) end
+  if #c == 0 then return nil end
+  local sales, apiN = (c[1] or 0) + (c[3] or 0) + (c[4] or 0), c[3] or 0
+  local spread = tonumber(tostring(info):match("|([%d.]*)$") or "")
+  local P = type(AHDealsPrices) == "table" and AHDealsPrices or {}
+  local B = type(P.sell) == "table" and #P.sell == 11 and P.sell or PRM.SELL_B
+  local ratio = (o.price and o.worth and o.worth > 0 and o.price > 0) and math.log(o.price / o.worth) or 0
+  local over = (o.price and o.cheapest and o.cheapest > 0 and o.price > 0) and math.max(0, math.log(o.price / o.cheapest)) or 0
+  local hours = o.hours or 24
+  local z = B[1] + B[2] * math.log(1 + sales) + B[3] * math.log(1 + math.max(0, o.copies or 2))
+    + B[4] * ((apiN >= 2 and spread and spread > 0.3) and 1 or 0) + B[5] * ratio + B[6] * math.max(0, ratio) + B[7] * over
+    + B[8] * (o.copies == 0 and 1 or 0) + B[9] * (hours == 2 and 1 or 0) + B[10] * (hours == 24 and 1 or 0)
+    + B[11] * paceTerm(hours, o.at or time())
+  return 1 / (1 + math.exp(-z)), sales
+end
+-- The Sell page's post: of the prices (o.prices) and durations (durs, hours) the one with the most expected (PRM
+-- SELL_TEMPO): 95 % of the price - the deposits of the posts that run out (dep8: an 8 hour post's; 2 h a quarter,
+-- 24 h 3 x) - SELL_TEMPO x the price per day until it sells (each post that runs out: its hours, at least SELL_GAP -
+-- the next round of posting). o: as NS.SellOdds. Returns { price, hours, odds } or nil.
+function NS.BestPost(info, o, durs, dep8)
+  local best
+  for _, h in ipairs(durs) do
+    local dep = (dep8 or 0) * (h == 2 and 0.25 or h == 24 and 3 or 1)
+    for _, p in ipairs(o.prices or {}) do
+      local q = NS.SellOdds(info, { copies = o.copies, price = p, worth = o.worth, cheapest = o.cheapest, hours = h })
+      if q and q > 0.01 then
+        -- (in the post that sells: a quarter of its hours - sales come early, 3.12.2026: of the 24 h posts 35 % sold by
+        -- 8 h, 44 % by 12 h)
+        local days = ((1 / q - 1) * math.max(h, PRM.SELL_GAP) + h / 4) / 24
+        local e = 0.95 * p - dep * (1 - q) / q - PRM.SELL_TEMPO * p * days
+        if not best or e > best.e then best = { e = e, price = p, hours = h, odds = q } end
+      end
+    end
+  end
+  return best
+end
+-- what an 8 hour post costs: our posts' share of the vendor price x its vendor price (nil: not known)
+function NS.Deposit8(vendor)
+  local f = depositFactor(realmKey())
+  return f and vendor and vendor > 0 and f * vendor or nil
+end
+-- red (30 % and under) - yellow - green (70 % and over)
+function NS.OddsColor(p)
+  local t = math.max(0, math.min(1, ((p or 0) - 0.3) / 0.4))
+  if t < 0.5 then return 0.95, 0.25 + 1.14 * t, 0.2 end
+  return 0.95 - 1.4 * (t - 0.5), 0.82 + 0.1 * (t - 0.5), 0.2 + 0.2 * (t - 0.5)
+end
+
+-- the price list's lines of a tooltip (the Deals and the Sell page): the value, where it has it from, how sure it is,
+-- the alternatives (valueOf's info; how: the old price list's source letter)
+function NS.ValueLines(worth, info, how, o)
+  GameTooltip:AddDoubleLine("Worth (price list)", worth and money(worth) or "not known", 1, 0.82, 0, 1, 1, 1)
+  local _, _, conf, n, spread, cnt, latest, cap, capN, capBy =
+    tostring(info or ""):match("^(%a*)|([^|]*)|(%a+)|([%d.]+)|([%d.]+)|([%d/]+)|(%d+)|?(%d*)|?(%d*)|?([^|]*)")
+  if conf then
+    local c = {}
+    for x in cnt:gmatch("%d+") do c[#c + 1] = x end
+    local parts = {}
+    for i, what in ipairs({ "own sales", "own unsold", "API sales", "scan sales", "scans", "API unsold" }) do
+      local k = tonumber(c[i]) or 0
+      if k > 0 then parts[#parts + 1] = k .. " " .. (k == 1 and what:gsub("s$", "") or what) end
+    end
+    if #parts == 0 then parts[1] = "its suffix only" end
+    GameTooltip:AddDoubleLine("From", table.concat(parts, ", "), 1, 0.82, 0, 1, 1, 1)
+    local age = time() - (tonumber(latest) or 0)
+    local ago = (tonumber(latest) or 0) == 0 and "" or age < 7200 and string.format(", latest %d min ago", age / 60)
+      or age < 172800 and string.format(", latest %d h ago", age / 3600) or string.format(", latest %d days ago", age / 86400)
+    -- o: what NS.SellOdds is asked (a price, the copies, the cheapest other, the hours) - by default at the worth
+    o = o or {}
+    local odds, sales = NS.SellOdds(info, o)
+    if odds then
+      local copies = o.copies
+      GameTooltip:AddDoubleLine(string.format("Sells in one %d h post", o.hours or 24), string.format("%d%% (%d sale%s seen, %s other%s out)%s",
+        math.floor(odds * 100 + 0.5), sales, sales == 1 and "" or "s", copies and tostring(copies) or "?",
+        copies == 1 and "" or "s", ago), 1, 0.82, 0, NS.OddsColor(odds))
+    end
+    cap = tonumber(cap)
+    if cap and cap > 0 then
+      -- what other gear of its kind sells it down to: the auction (or steady price) that set it, and its name
+      local id = capBy and tonumber(capBy:match("^(%d+):"))
+      local by = id and ((C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id)) or (GetItemInfo and GetItemInfo(id)))
+      local sfx = by and NS.SuffixName(capBy)
+      if by and sfx then by = by .. " " .. sfx end
+      GameTooltip:AddDoubleLine("Alternatives", string.format("about %s (%d like it%s)", money(cap), tonumber(capN) or 0,
+        by and (", " .. by) or ""), 1, 0.82, 0, 1, 1, 1)
+    end
+  elseif how and worth then -- the price list from before 3.12.2026 (worked out again at the next scan)
+    local HOW = { h = "earlier scans", s = "scan sales", x = "its suffix" }
+    GameTooltip:AddDoubleLine("From", (HOW[how] or "?") .. " (old price list)", 1, 0.82, 0, 1, 1, 1)
+  end
+end
+
+-- what NS.SellOdds is asked of a deal: its sell price, the copies left when it is bought, the next one up, an 8 hour
+-- post (what the Sell page's Auto mostly picks)
+local function dealOdds(r)
+  return { copies = r.all and math.max(0, #r.all - (r.qty or 1)) or nil, price = r.sell, worth = r.worth, cheapest = r.next,
+    hours = 8 }
+end
+
+local function rowTooltip(self)
+  local r = self.r
+  if not r then return end
+  GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+  if r.g.link then GameTooltip:SetHyperlink(r.g.link) else GameTooltip:AddLine(dealName(r) or "?") end
+  GameTooltip:AddLine(" ")
+  NS.ValueLines(r.worth, r.info, r.how, dealOdds(r))
+  if r.next and r.sell < r.worth then
+    GameTooltip:AddDoubleLine("Sell price", "just under the next one (" .. money(r.next) .. ")", 1, 0.82, 0, 1, 1, 1)
+  end
+  GameTooltip:AddDoubleLine("To buy", string.format("%d for %s, profit %s", r.qty, money(r.cost), money(r.profit)), 1, 0.82, 0, 1, 1, 1)
+  GameTooltip:AddLine("Click: its auctions in the auction house. Shift-click: link in the chat", 0.6, 0.6, 0.6)
+  GameTooltip:Show()
+end
+
+local function place()
+  if not win or win.moved then return end
+  win:ClearAllPoints()
+  local p = type(db.pos) == "table" and db.pos
+  if p and p[1] then win:SetPoint(p[1], UIParent, p[2], p[3], p[4]); win.moved = true; return end
+  if AuctionHouseFrame and (ahOpen or AuctionHouseFrame:IsShown()) then win:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPRIGHT", 6, 0)
+  else win:SetPoint("CENTER", UIParent, "CENTER", 0, 0) end
+end
+
+local toggle
+local function buildWindow()
+  if win then return end
+  win = CreateFrame("Frame", "AHDealsFrame", UIParent)
+  win:SetSize(WIDTH, 78 + ROWS * ROW_H + 36)
+  win:SetFrameStrata("HIGH")
+  win:SetClampedToScreen(true)
+  win:EnableMouse(true); win:SetMovable(true); win:RegisterForDrag("LeftButton")
+  win:SetScript("OnDragStart", win.StartMoving)
+  win:SetScript("OnDragStop", function(self)
+    self:StopMovingOrSizing(); self.moved = true
+    local point, _, rel, x, y = self:GetPoint()
+    db.pos = { point, rel, math.floor(x + 0.5), math.floor(y + 0.5) }
+  end)
+  if UISpecialFrames then table.insert(UISpecialFrames, "AHDealsFrame") end -- Escape closes it
+  local edge = win:CreateTexture(nil, "BACKGROUND", nil, -1)
+  edge:SetColorTexture(0.45, 0.38, 0.2, 1); edge:SetPoint("TOPLEFT", -1, 1); edge:SetPoint("BOTTOMRIGHT", 1, -1)
+  local bg = win:CreateTexture(nil, "BACKGROUND", nil, 0)
+  bg:SetColorTexture(0.05, 0.05, 0.07, 0.96); bg:SetAllPoints()
+
+  local title = win:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  title:SetPoint("TOPLEFT", 10, -9); title:SetText("AHDeals")
+  local close = CreateFrame("Button", nil, win, "UIPanelCloseButton")
+  close:SetPoint("TOPRIGHT", 2, 2)
+  close:SetScript("OnClick", function() toggle(false) end)
+
+  -- two pages: Deals (here) and Sell (Sell.lua)
+  local function tab(text, x, view)
+    local b = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+    b:SetSize(64, 20); b:SetPoint("TOPLEFT", x, -5); b:SetText(text)
+    b:SetScript("OnClick", function() NS.ShowView(view) end)
+    return b
+  end
+  win.tabDeals, win.tabSell = tab("Deals", 90, "deals"), tab("Sell", 158, "sell")
+  win.tabDeals:SetEnabled(false)
+  local page = CreateFrame("Frame", nil, win)
+  page:SetAllPoints()
+  win.page, win.view = page, "deals"
+  -- the Deals page: the search on top (Search.lua), its deals under it, the rules and the scan (price data) at the bottom
+  if NS.BuildSearchBar then NS.BuildSearchBar(win, page, 4 + BUY_X, BUY_W) end -- (Sweep above the Buy buttons)
+
+  local function cells(parent, font)
+    local t = {}
+    for i, col in ipairs(COLS) do
+      local f = parent:CreateFontString(nil, "OVERLAY", font)
+      f:SetPoint("LEFT", parent, "LEFT", col[3], 0); f:SetWidth(col[4]); f:SetJustifyH(col[2]); f:SetWordWrap(false)
+      t[i] = f
+    end
+    return t
+  end
+  local head = CreateFrame("Frame", nil, page)
+  head:SetSize(WIDTH - 8, 18); head:SetPoint("TOPLEFT", 4, -60)
+  for i, f in ipairs(cells(head, "GameFontNormalSmall")) do f:SetText(COLS[i][1]) end
+
+  win.rows = {}
+  for i = 1, ROWS do
+    local row = CreateFrame("Button", nil, page)
+    row:SetSize(WIDTH - 8, ROW_H); row:SetPoint("TOPLEFT", 4, -78 - (i - 1) * ROW_H)
+    local hl = row:CreateTexture(nil, "HIGHLIGHT"); hl:SetColorTexture(1, 1, 1, 0.12); hl:SetAllPoints()
+    row.icon = row:CreateTexture(nil, "ARTWORK"); row.icon:SetSize(16, 16); row.icon:SetPoint("LEFT", 6, 0)
+    row.cell = cells(row, "GameFontHighlightSmall")
+    row.odds = row:CreateTexture(nil, "ARTWORK"); row.odds:SetSize(6, 10); row.odds:SetPoint("LEFT", COLS[5][3] + 2, 0)
+    row.cell[4]:SetFontObject(GameFontHighlight) -- the price, larger
+    local buy = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
+    buy:SetSize(BUY_W, ROW_H - 2); buy:SetPoint("LEFT", row, "LEFT", BUY_X, 0)
+    buy:SetNormalFontObject(GameFontNormalSmall); buy:SetHighlightFontObject(GameFontHighlightSmall)
+    buy:SetDisabledFontObject(GameFontDisableSmall)
+    buy:SetScript("OnClick", function(self) local r = self:GetParent().r; if r then buyClick(r) end end)
+    row.buy = buy
+    row:SetScript("OnEnter", rowTooltip)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row:SetScript("OnClick", function(self)
+      local r = self.r
+      local insert = ChatEdit_InsertLink or (ChatFrameUtil and ChatFrameUtil.InsertLink)
+      if not r then return end
+      if IsShiftKeyDown() and r.g.link and insert then insert(r.g.link) else showItem(r) end
+    end)
+    win.rows[i] = row
+  end
+  win.empty = page:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  win.empty:SetPoint("TOP", page, "TOP", 0, -140)
+
+  local function setting(label, x, width, get, set)
+    local l = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    l:SetPoint("BOTTOMLEFT", x, 14); l:SetText(label)
+    local eb = CreateFrame("EditBox", nil, page, "InputBoxTemplate")
+    eb:SetSize(width, 20); eb:SetAutoFocus(false); eb:SetPoint("LEFT", l, "RIGHT", 10, 0)
+    eb:SetText(get())
+    eb:SetScript("OnEnterPressed", function(self)
+      local v = tonumber((self:GetText():gsub(",", ".")))
+      if v then set(v) end
+      self:SetText(get()); self:ClearFocus()
+      if NS.Rejudge then NS.Rejudge() end
+      refresh()
+    end)
+    eb:SetScript("OnEscapePressed", function(self) self:SetText(get()); self:ClearFocus() end)
+  end
+  setting("Min profit (g)", 12, 44,
+    function() return tostring(db.minProfit / 10000) end,
+    function(v) db.minProfit = math.max(0, math.floor(v * 10000 + 0.5)) end)
+  win.scan = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+  win.scan:SetSize(110, 22); win.scan:SetPoint("BOTTOMRIGHT", -10, 9); win.scan:SetText("Scan")
+  win.scan:SetScript("OnClick", startScan)
+  if win.scan.SetMotionScriptsWhileDisabled then win.scan:SetMotionScriptsWhileDisabled(true) end -- (its tooltip when grey)
+  win.scan:SetScript("OnEnter", function(self)
+    local at = scanAt or (type(db.snapshot) == "table" and db.snapshot.t)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Full scan of the auction house (price data), once per 15 min.", 1, 1, 1, true)
+    if at then GameTooltip:AddLine("Last scan " .. date("%H:%M", at) .. ".", 0.7, 0.7, 0.7) end
+    GameTooltip:Show()
+  end)
+  win.scan:SetScript("OnLeave", function() GameTooltip:Hide() end)
+
+  win:EnableMouseWheel(true)
+  win:SetScript("OnMouseWheel", function(_, d)
+    if win.view == "sell" then NS.Sell.Wheel(d) else offset = offset - d * 3; refresh() end
+  end)
+  local acc = 0
+  win:SetScript("OnUpdate", function(_, el)
+    acc = acc + el
+    if acc >= 1 then acc = 0; if state == "idle" then setStatus() end end
+  end)
+  win:Hide()
+  place()
+end
+
+setStatus = function()
+  if not win then return end
+  local left = cooldownLeft()
+  local t
+  if state == "waiting" then t = "Waiting..."
+  elseif state == "reading" then t = string.format("Reading %d%%", progress)
+  elseif state == "loading" then t = string.format("Loading %d", progress)
+  elseif ahOpen and left > 0 then t = string.format("Scan in %d min", math.ceil(left / 60))
+  else t = "Scan" end
+  win.scan:SetText(t)
+  win.scan:SetEnabled(state == "idle" and ahOpen and left == 0)
+end
+
+-- the deals of the searches (Search.lua), as they were found
+refresh = function()
+  if not (win and win:IsShown()) then return end
+  local list = NS.Deals and NS.Deals() or {}
+  local n = #list
+  offset = math.max(0, math.min(offset, n - ROWS))
+  for i = 1, ROWS do
+    local row, r = win.rows[i], list[offset + i]
+    row.r = r
+    if r then
+      local c, g = row.cell, r.g
+      row.icon:SetTexture(g.tex)
+      c[1]:SetText(g.reqLevel or "")
+      c[2]:SetText((r.typeOrder or 99) <= 2 and ("|cffffd000" .. (r.typeName or "") .. "|r") or (r.typeName or "")) -- Amulet, Ring
+      c[3]:SetText(listName(r) .. (r.qty > 1 and ("  x" .. r.qty) or ""))
+      c[4]:SetText(money(r.lo))
+      c[5]:SetText(moneyPlain(r.sell))
+      -- how sure the price list is: the chance it sells at its sell price in an 8 h post, red - yellow - green
+      local odds = NS.SellOdds(r.info, dealOdds(r))
+      if odds then row.odds:SetColorTexture(NS.OddsColor(odds)); row.odds:Show() else row.odds:Hide() end
+      c[6]:SetText(string.format("%d%%", math.floor(r.roi * 100 + 0.5)))
+      row.buy:SetText(buyLabel(r)); row.buy:SetEnabled(ahOpen)
+      row:SetAlpha(r.old and 0.5 or 1)
+      row:Show()
+    else row:Hide() end
+  end
+  win.empty:SetText(n == 0 and "No deals yet - press Sweep, or pick a suffix." or "")
+end
+
+toggle = function(show)
+  buildWindow()
+  if show == nil then show = not win:IsShown() end
+  db.open = show
+  if show then place(); win:Show(); setStatus(); refresh() else win:Hide() end
+end
+
+-- own auctions ------------------------------------------------------------------------------------------------------
+-- C_AuctionHouse.QueryOwnedAuctions, while the auction house is open (when it opens, every minute, after each post):
+-- db.owned[realm] = { t = when read, list = { [auctionID] = "key|name|qty|price each|status|seconds left" } }
+-- (status 0 running, 1 sold). A sale is logged when it is first seen: "X", a = price each, b = auctionID - with its key,
+-- an hour before the money comes by mail (S). A post gets its auctionID in the log ([13]) from here, by item and price.
+local ownedTicker
+local function queryOwned()
+  local A = C_AuctionHouse
+  if not (ahOpen and A and A.QueryOwnedAuctions) or buying then return end
+  pcall(A.QueryOwnedAuctions, {})
+end
+-- an auction already logged sold ("X" with its auctionID)
+local function xLogged(rk, id)
+  local log = db.log[rk]
+  if not log then return false end
+  for i = #log, math.max(1, #log - 600), -1 do
+    if log[i][1] == "X" and log[i][13] == id then return true end
+  end
+  return false
+end
+
+local function readOwned()
+  local A = C_AuctionHouse
+  if not (db and A and A.GetNumOwnedAuctions and A.GetOwnedAuctionInfo) then return end
+  local rk = realmKey()
+  db.owned = type(db.owned) == "table" and db.owned or {}
+  local old = type(db.owned[rk]) == "table" and db.owned[rk].list or {}
+  local list, sold = {}, 0
+  for i = 1, A.GetNumOwnedAuctions() or 0 do
+    local o = A.GetOwnedAuctionInfo(i)
+    if type(o) == "table" and o.auctionID then
+      local link = o.itemLink
+      local key = link and variantKey(link) or (o.itemKey and o.itemKey.itemID and (o.itemKey.itemID .. ":")) or "?"
+      local name = link and link:match("%[(.-)%]") or "?"
+      local qty = math.max(1, tonumber(o.quantity) or 1)
+      local each = math.floor((tonumber(o.buyoutAmount) or tonumber(o.bidAmount) or 0) + 0.5)
+      local status = tonumber(o.status) or 0
+      list[o.auctionID] = string.format("%s|%s|%d|%d|%d|%d", key, name:gsub("|", "/"), qty, each, status,
+        math.floor(tonumber(o.timeLeftSeconds) or 0))
+      local was = old[o.auctionID] and tostring(old[o.auctionID]):match("|(%d+)|%d+$")
+      -- once per auction (3.12.2026: 138 auctions were logged sold more than once - the list does not always have them)
+      if status == 1 and was ~= "1" and not xLogged(rk, o.auctionID) then
+        NS.Log("X", key, name, qty, each, o.auctionID)
+        local log = db.log[rk]
+        if log and log[#log] then log[#log][13] = o.auctionID end
+        sold = sold + 1
+        if link then NS.SaveStats(key, link) end
+      end
+    end
+  end
+  -- each recent post gets its auctionID ([13]) from our own auctions: the same item and price each, not taken by another
+  -- post (2.12.2026: the "auction made" event comes before the post is logged, so giving its ID to the newest post
+  -- without one gave every post the ID of the next - seen against Blizzard's snapshots)
+  local log = db.log[rk]
+  if log then
+    local used, now = {}, time()
+    for i = math.max(1, #log - 300), #log do
+      if log[i][1] == "P" and log[i][13] then used[log[i][13]] = true end
+    end
+    for i = math.max(1, #log - 300), #log do
+      local en = log[i]
+      if en[1] == "P" and not en[13] and now - (en[2] or 0) < 1800 then
+        for id, s in pairs(list) do
+          local k, each = s:match("^(.-)|.-|%d+|(%d+)|")
+          if not used[id] and k == en[3] and math.abs((tonumber(each) or 0) - (tonumber(en[6]) or -9)) <= 1 then
+            en[13], used[id] = id, true
+            en[14] = tonumber(s:match("|(%d+)$")) -- the time it has left now: its real duration
+            break
+          end
+        end
+      end
+    end
+  end
+  db.owned[rk] = { t = time(), list = list }
+  return sold
+end
+NS.OwnedCount = function()
+  local o = db and type(db.owned) == "table" and db.owned[realmKey()]
+  local n, sold = 0, 0
+  for _, v in pairs(o and o.list or {}) do n = n + 1; if tostring(v):match("|1|%d+$") then sold = sold + 1 end end
+  return n, sold, o and o.t
+end
+
+-- events ------------------------------------------------------------------------------------------------------------
+local ev = CreateFrame("Frame")
+ev:RegisterEvent("ADDON_LOADED")
+ev:RegisterEvent("AUCTION_HOUSE_SHOW")
+ev:RegisterEvent("AUCTION_HOUSE_CLOSED")
+ev:RegisterEvent("PLAYER_LOGOUT")
+-- (pcall: a client without them must still load the addon)
+pcall(ev.RegisterEvent, ev, "OWNED_AUCTIONS_UPDATED")
+pcall(ev.RegisterEvent, ev, "AUCTION_HOUSE_AUCTION_CREATED")
+ev:SetScript("OnEvent", function(_, e, arg)
+  if e == "PLAYER_LOGOUT" then -- right before the game writes the file
+    if db and type(db.pending) == "table" then
+      local now = time()
+      for i = #db.pending, 1, -1 do
+        local sc = db.pending[i]
+        if type(sc) ~= "table" or (sc.w and now - sc.w > ARCHIVE_GRACE) then table.remove(db.pending, i) end
+      end
+      if #db.pending == 0 then db.pending = nil end
+    end
+    return
+  end
+  if e == "ADDON_LOADED" then
+    if arg ~= ADDON then return end
+    AHDealsDB = type(AHDealsDB) == "table" and AHDealsDB or {}
+    db = AHDealsDB
+    db.maxPct, db.stackPrice = nil, nil
+    if (db.v or 0) < 3 then db.hist, db.histT = nil, nil end -- the history before v3: stack prices, one number per item
+    if (db.v or 0) < 5 then db.suffix = nil end -- the suffix index before v5: not against the base of kind and level
+    if (db.v or 0) < 6 then -- before v6: no slot in the segments
+      db.suffix, db.track = nil, nil
+      if type(db.sales) == "table" then
+        for _, t in pairs(db.sales) do if type(t) == "table" then t.seg = {} end end
+      end
+    end
+    -- before v7: the same scan was read again minutes later, items missing from the later read counted as bought
+    if (db.v or 0) < 7 then db.sales, db.rates = nil, nil end
+    if (db.v or 0) < 8 and type(db.log) == "table" and type(db.hist) == "table" then
+      -- before v8 my own auctions were read as the market: their prices out of the price history
+      for rk, log in pairs(db.log) do
+        local hist = db.hist[rk]
+        if type(hist) == "table" and type(log) == "table" then
+          for _, e in ipairs(log) do
+            local h = e[1] == "P" and e[3] and hist[e[3]]
+            if type(h) == "table" then
+              local pr = math.floor((tonumber(e[6]) or 0) + 0.5)
+              for i = #h, 1, -1 do
+                if type(h[i]) == "number" and math.abs(h[i] - pr) <= 1 then table.remove(h, i) end
+              end
+            end
+          end
+        end
+      end
+    end
+    db.v = 8
+    if type(db.minRoi) ~= "number" then db.minRoi = 100 end
+    if type(db.minProfit) ~= "number" then db.minProfit = 5000 end
+    if type(db.hist) ~= "table" then db.hist = {} end
+    if type(db.histT) ~= "table" then db.histT = {} end
+    if db.open == nil then db.open = true end
+    if type(db.targets) ~= "table" then db.targets = {} end
+    if type(db.suffix) ~= "table" then db.suffix = {} end
+    if type(db.sales) ~= "table" then db.sales = {} end
+    if type(db.track) ~= "table" then db.track = {} end
+    if type(db.buys) ~= "table" then db.buys = {} end
+    db.scans = nil -- the short history of scans: now in the archive outside the game
+    -- the scans were on disk before this load (see saveSnapshot)
+    local loadedAt = time()
+    if type(db.snapshot) == "table" and not db.snapshot.w then db.snapshot.w = loadedAt end
+    if type(db.pending) == "table" then
+      for _, sc in ipairs(db.pending) do if type(sc) == "table" and not sc.w then sc.w = loadedAt end end
+    end
+    if type(db.rates) ~= "table" then db.rates = {} end
+    if type(db.low) ~= "table" then db.low = {} end
+    if type(db.sfxStats) ~= "table" then db.sfxStats = {} end
+    if type(db.sfxNames) ~= "table" then db.sfxNames = {} end
+    if type(db.stats) ~= "table" then db.stats = {} end
+    if type(db.meanUsers) ~= "table" then db.meanUsers = {} end
+    if type(db.family) ~= "table" then db.family = {} end
+    if type(db.demandNorm) ~= "table" then db.demandNorm = {} end
+    hookBuys()
+    if type(db.log) ~= "table" then db.log = {} end
+    if type(db.mailSeen) ~= "table" then db.mailSeen = {} end
+    if type(db.minSuffix) ~= "number" then db.minSuffix = 1.2 end
+    db.undercut, db.unitPrice, db.autosave = nil, nil, nil -- (3.12.2026: no controls any more - no undercut, scans always saved)
+    db.duration = 4 -- Auto: each row the duration that pays the most (Sell.lua, NS.BestPost)
+    -- a new Prices.lua (the private pricing.py: the market's sales): the price list works its keys out again
+    local AP = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
+    if AP and AP.t ~= db.pricesT then
+      for key in pairs(AP.keys) do NS.ForgetValue(key) end
+      db.pricesT = AP.t
+    end
+    -- once (3.12.2026): the keys we sold or got back before the price list weighed our own sales
+    if db.valuesV ~= 2 then
+      for key in pairs(ownSales(realmKey())) do NS.ForgetValue(key) end
+      db.valuesV = 2
+    end
+    if C_Timer and C_Timer.After then C_Timer.After(20, NS.LoadWanted); C_Timer.After(5, NS.WarmItems) end
+  elseif not db then return
+  elseif e == "AUCTION_HOUSE_SHOW" then
+    ahOpen = true
+    ev:RegisterEvent("REPLICATE_ITEM_LIST_UPDATE")
+    if not openBtn and AuctionHouseFrame then
+      openBtn = CreateFrame("Button", nil, AuctionHouseFrame, "UIPanelButtonTemplate")
+      openBtn:SetSize(80, 22); openBtn:SetText("AHDeals")
+      openBtn:SetPoint("BOTTOMRIGHT", AuctionHouseFrame, "TOPRIGHT", 0, 2)
+      openBtn:SetScript("OnClick", function() toggle() end)
+    end
+    if db.open then toggle(true) else setStatus() end
+    if C_Timer and C_Timer.After then
+      C_Timer.After(2, queryOwned)
+      if ownedTicker then ownedTicker:Cancel() end
+      ownedTicker = C_Timer.NewTicker(60, queryOwned)
+    end
+  elseif e == "OWNED_AUCTIONS_UPDATED" then
+    readOwned()
+  elseif e == "AUCTION_HOUSE_AUCTION_CREATED" then
+    -- our own auctions again: readOwned gives the new post its auctionID by item and price (the event comes before the
+    -- post is logged, so the ID cannot go to the post here)
+    if C_Timer and C_Timer.After then C_Timer.After(2, queryOwned) end
+  elseif e == "AUCTION_HOUSE_CLOSED" then
+    ahOpen = false
+    if ownedTicker then ownedTicker:Cancel(); ownedTicker = nil end
+    ev:UnregisterEvent("REPLICATE_ITEM_LIST_UPDATE")
+    stopLoading()
+    if state ~= "idle" then token = token + 1; state = "idle" end
+    if win then win:Hide() end
+  elseif e == "REPLICATE_ITEM_LIST_UPDATE" then
+    -- ours or another addon's full scan: read once. The event comes again minutes later (1.12.2026: three reads at
+    -- 00:45, 00:46 and 00:47, the later ones short of 4000 items - which then looked bought), so while the 15 minutes
+    -- since the last scan run, nothing new can come
+    -- It also comes with nothing scanned at all (1.12.2026: over and over while standing at the auction house, AHDeals
+    -- and OneForAll each reading the same list again and saying so - item data arriving, the other addon reading): a
+    -- scan nobody started counts only when the list differs from the one read last.
+    if state == "reading" or state == "loading" or (state == "idle" and GetTime() - lastDone < 10) then return end
+    if state == "idle" then
+      if time() - (db.lastScan or 0) < COOLDOWN - 60 then return end
+      local fp = fingerprint()
+      if fp == "0" or fp == db.lastPrint then return end
+      db.lastScan = time()
+    end
+    readScan()
+  end
+end)
+
+-- for Sell.lua ------------------------------------------------------------------------------------------------------
+NS.money, NS.msg, NS.variantKey = money, msg, variantKey
+function NS.DB() return db end
+-- the "Sell at" price a deal of the last day was bought for (the Sell page: such rows are checked and come first; the
+-- price itself comes from the price list, NS.Value, as on the Deals page)
+function NS.SellPrice(key)
+  local t = db.targets[realmKey()] and db.targets[realmKey()][key]
+  return t and time() - t[2] <= TARGET_AGE and t[1] or nil
+end
+-- the chance that an item of the bags sells within the hours at the price, the cheapest other auction being live
+-- (for the log: what was foreseen against what happened); and the price against that auction (-1: none)
+function NS.SellChance(key, link, hours, price, live)
+  local id = tonumber(tostring(key):match("^(%d+)"))
+  if not (db and id) then return nil end
+  local name = type(link) == "string" and link:match("%[(.-)%]")
+  local sfx = name and suffixOf(key, { id = id, name = name }) or nil
+  local kind, level, _, slot, quality = itemMeta(id)
+  local ratio = (price and live and live > 0) and price / live or nil
+  return (sellChance(demandItem(kind, slot, level, quality, sfx), realmKey(), hours, ratio, nil, key)), ratio or -1
+end
+-- what the own auctions of an item (by name) did: { P, S, E, since, lastPrice } or nil
+function NS.PostHistory(name)
+  return db and name and postIndex(realmKey())[name] or nil
+end
+-- the latest scan's listing of a key (the Sell page, before it looks up the price itself): the lowest buyout each
+-- (false: none listed), how many auctions and when the scan was made - our own left out (NS.ownScan); nil without a scan
+function NS.ScanListing(key)
+  if not (groups and scanAt) then return nil end
+  local g = groups[key]
+  if not g or #g.p == 0 then return false, 0, scanAt end
+  local low
+  for i = 1, #g.p do if not low or g.p[i] < low then low = g.p[i] end end
+  return low, #g.p, scanAt
+end
+
+function NS.ShowView(view)
+  if not win then return end
+  local sell = view == "sell"
+  win.view = sell and "sell" or "deals"
+  if sell then win.page:Hide() else win.page:Show() end
+  NS.Sell.Show(win, sell)
+  win.tabDeals:SetEnabled(sell); win.tabSell:SetEnabled(not sell)
+  if not sell then setStatus(); refresh() end
+end
+
+-- the log -------------------------------------------------------------------------------------------------------------
+-- What was posted, sold, expired and bought - the only real answer to "does it sell, and for how much".
+-- db.log[realm] = { { kind, time, key, name, qty, a, b, c, mail }, ... }, the last 3000 entries:
+--   "P" posted from the Sell page:  a = price each, b = hours, c = deposit
+--   "S" sold:                       a = the price paid (all of it), b = deposit paid back, c = the auction house's cut
+--   "E" expired, "C" cancelled:     the item came back by mail
+--   "B" bought:                     a = paid (all of it); [12] = the deal it was (db.plan), if it was one
+--   "S": [3] = the key of the item last posted under that name (the mail does not tell)
+--   "X" sold, seen in our own auctions (an hour before the mail S): a = price each, b and [13] = auctionID
+--   "P": [13] = auctionID, once the auction house made it; [14] = the seconds it had left when first seen among our
+--        own auctions (its real duration - 3.12.2026: posts logged as 24 h came back after 8 h); [15] = what the price
+--        was set against, "cheapest|usual|value|how|confidence|deposit 2h/8h/24h" (copper; empty = not known)
+-- S, E, C and B are read from the mailbox when it is open (the auction house's invoices); mail = the time the mail
+-- runs out, which tells when it arrived. A mail is logged once: db.mailSeen[realm] remembers it by what it says and
+-- when it runs out (two mails saying the same and running out together count as two).
+local LOG_MAX, MAIL_SLACK = 3000, 600
+function NS.Log(kind, key, name, qty, a, b, c, mail, chance, ratio, plan, ctx)
+  if not db then return end
+  local rk = realmKey()
+  db.log[rk] = db.log[rk] or {}
+  local log = db.log[rk]
+  -- a sale's mail does not tell the item: the one last posted under that name
+  if kind == "S" and not key and name then
+    for i = #log, 1, -1 do
+      local e = log[i]
+      if e[1] == "P" and e[4] == name and e[3] then key = e[3]; break end
+    end
+  end
+  log[#log + 1] = { kind, time(), key or false, name or false, qty or 1, a or 0, b or 0, c or 0, mail or false, chance or false,
+    ratio or false, plan or false }
+  if ctx then log[#log][15] = ctx end
+  if #log > LOG_MAX then table.remove(log, 1) end
+  -- a sale or an expiry tells the price list something new about the item (its own sales weigh the most)
+  if (kind == "S" or kind == "E") and key and NS.ForgetValue then NS.ForgetValue(key) end
+end
+
+-- "Auction expired: %s" -> a pattern for the subject of such a mail
+local function subjectPattern(fmt, fallback)
+  if type(fmt) ~= "string" or fmt == "" then return fallback end
+  return "^" .. fmt:gsub("[%^%$%(%)%.%[%]%*%+%-%?]", "%%%0"):gsub("%%s", ".+") .. "$"
+end
+local expiredPattern = subjectPattern(AUCTION_EXPIRED_MAIL_SUBJECT, "^Auction expired: .+$")
+local cancelPattern = subjectPattern(AUCTION_REMOVED_MAIL_SUBJECT, "^Auction cancelled: .+$")
+
+local mailQueued = false
+local function scanInbox()
+  mailQueued = false
+  if not (db and GetInboxNumItems and GetInboxHeaderInfo and GetInboxInvoiceInfo) then return end
+  local rk, now = realmKey(), time()
+  db.mailSeen[rk] = db.mailSeen[rk] or {}
+  local seen = db.mailSeen[rk]
+  for sig, list in pairs(seen) do -- mails that have run out
+    for i = #list, 1, -1 do
+      if list[i][1] < now then table.remove(list, i) end
+    end
+    if #list == 0 then seen[sig] = nil end
+  end
+
+  local found = {}
+  for i = 1, GetInboxNumItems() or 0 do
+    local _, _, _, subject, _, _, daysLeft, itemCount = GetInboxHeaderInfo(i)
+    local invoice, itemName, _, bid, buyout, deposit, consignment, _, _, _, count = GetInboxInvoiceInfo(i)
+    local kind, name, key, qty, a, b, c
+    if invoice == "seller" then
+      kind, name, qty, a, b, c = "S", itemName, tonumber(count), (bid and bid > 0) and bid or buyout, deposit, consignment
+    elseif invoice == "buyer" then
+      kind, name, qty, a = "B", itemName, tonumber(count), (bid and bid > 0) and bid or buyout
+    elseif not invoice and type(subject) == "string" and itemCount and itemCount > 0 then
+      if subject:match(expiredPattern) then kind = "E" elseif subject:match(cancelPattern) then kind = "C" end
+    end
+    if kind then
+      if kind ~= "S" and GetInboxItem then -- the item in the mail tells which one it was
+        local link, total = nil, 0
+        for at = 1, 16 do
+          local n, _, _, cnt = GetInboxItem(i, at)
+          if n then
+            total = total + (tonumber(cnt) or 1)
+            link = link or (GetInboxItemLink and GetInboxItemLink(i, at))
+            name = name or n
+          end
+        end
+        if link then key, name = variantKey(link), link:match("%[(.-)%]") or name; NS.SaveStats(key, link) end
+        if total > 0 then qty = total end
+      end
+      local runsOut = now + (tonumber(daysLeft) or 0) * 86400
+      local sig = kind .. "|" .. tostring(name) .. "|" .. tostring(a or 0) .. "|" .. tostring(qty or 1)
+      local list = found[sig]
+      if not list then list = {}; found[sig] = list end
+      local hit
+      for _, f in ipairs(list) do
+        if math.abs(f.runsOut - runsOut) < MAIL_SLACK then hit = f; break end
+      end
+      if hit then hit.n = hit.n + 1
+      else list[#list + 1] = { runsOut = runsOut, n = 1, kind = kind, key = key, name = name, qty = qty, a = a, b = b, c = c } end
+    end
+  end
+
+  local new = 0
+  for sig, list in pairs(found) do
+    seen[sig] = seen[sig] or {}
+    for _, f in ipairs(list) do
+      local s
+      for _, e in ipairs(seen[sig]) do
+        if math.abs(e[1] - f.runsOut) < MAIL_SLACK then s = e; break end
+      end
+      if not s then s = { f.runsOut, 0 }; table.insert(seen[sig], s) end
+      for _ = s[2] + 1, f.n do
+        local plan = f.kind == "B" and f.key and type(db.plan) == "table" and db.plan[f.key] or nil
+        NS.Log(f.kind, f.key, f.name, f.qty, f.a, f.b, f.c, math.floor(f.runsOut), nil, nil, plan)
+        new = new + 1
+      end
+      if f.n > s[2] then s[2] = f.n end
+    end
+  end
+end
+
+local mailEv = CreateFrame("Frame")
+pcall(mailEv.RegisterEvent, mailEv, "MAIL_INBOX_UPDATE")
+mailEv:SetScript("OnEvent", function()
+  if mailQueued or not db then return end
+  mailQueued = true
+  C_Timer.After(1, function()
+    local ok, err = pcall(scanInbox)
+    if not ok then mailQueued = false; msg("Reading the mailbox failed: " .. tostring(err)) end
+  end)
+end)
+
+-- "/ahdeals log": the totals. An auction posted from the Sell page is matched with the first sold / expired mail of
+-- the same item after it - that gives the share sold per duration.
+local function logSummary()
+  local log = db.log[realmKey()] or {}
+  local open, byHours = {}, {}
+  local n = { P = 0, S = 0, E = 0, C = 0, B = 0 }
+  local bought, sold, cut, lost = 0, 0, 0, 0
+  for _, e in ipairs(log) do
+    local kind, name, a, c = e[1], e[4], e[6] or 0, e[8] or 0
+    n[kind] = (n[kind] or 0) + 1
+    if kind == "P" then
+      if name then
+        open[name] = open[name] or {}
+        table.insert(open[name], e)
+      end
+    elseif kind == "B" then bought = bought + a
+    else
+      if kind == "S" then sold, cut = sold + a, cut + c end
+      local q = name and open[name]
+      local posted = q and table.remove(q, 1)
+      if posted and kind ~= "C" then
+        local h = posted[7] or 0
+        byHours[h] = byHours[h] or { S = 0, E = 0 }
+        byHours[h][kind] = byHours[h][kind] + 1
+        if kind == "E" then lost = lost + (posted[8] or 0) end
+      end
+    end
+  end
+  msg(string.format("Log: %d posted, %d sold, %d expired, %d cancelled, %d bought.", n.P, n.S, n.E, n.C, n.B))
+  msg("Bought for " .. money(bought) .. ", sold for " .. money(sold - cut) .. " after the cut, deposits lost on expired auctions " .. money(lost) .. ".")
+  local curve, stats = sellCurve(realmKey())
+  for _, b in ipairs(BINS) do
+    local st = stats[b]
+    if st[1] > 0 then
+      msg(string.format("Posted %s: %d, %d sold - now %d%% per 8 h auction.", BIN_TEXT[b], st[1], st[2], math.floor(curve[b] * 100 + 0.5)))
+    end
+  end
+  for _, h in ipairs({ 2, 8, 24 }) do
+    local t = byHours[h]
+    if t and t.S + t.E > 0 then
+      msg(string.format("%d h: %d sold, %d expired (%d%% sold).", h, t.S, t.E, math.floor(t.S / (t.S + t.E) * 100 + 0.5)))
+    end
+  end
+  local out, gone, readAt = NS.OwnedCount()
+  if readAt then msg(string.format("Own auctions: %d out, %d of them sold (read %d s ago).", out, gone, time() - readAt)) end
+  if NS.SearchCount then msg(string.format("Item searches kept since the last /reload: %d.", NS.SearchCount())) end
+end
+
+SLASH_AHDEALS1 = "/ahdeals"
+SlashCmdList["AHDEALS"] = function(s)
+  if not db then return end
+  s = (s or ""):lower():match("^%s*(.-)%s*$")
+  if s == "log" then logSummary()
+  else toggle() end
+end

@@ -1,0 +1,639 @@
+local ADDON, NS = ...
+
+-- The Sell page: the items of the bags that can be auctioned, one row per item (random bonuses apart). Checked rows
+-- get a price and are posted one per click on "Post next" (the game wants a click for every auction).
+-- The price of a row: what it is worth by the price list (NS.Value - the same value as on the Deals page), against
+-- the lowest buyout on the auction house: at first the latest scan's (NS.ScanListing, when it is at most half an hour
+-- old - every row has a price at once), looked up live for the row posted next and the one after it (again when older
+-- than a minute: "Post next" never posts at a price older than that), for rows the scan does not know and for those
+-- it holds back:
+--   1. listed: the lowest buyout, but never above the worth
+--   2. nothing listed: the worth
+--   3. held back (red) when the lowest buyout is far below the worth (SELL_GUARD) - wait for that one to go - or when
+--      a vendor pays about as much
+--   then down to 80 % of the worth when the sell model says a faster sale pays for it, and the duration
+--   that pays the most (always: 3.12.2026) (NS.BestPost: the chance it sells against the deposits and the waiting); the row
+--   shows the chance it sells in that post
+--   A price typed into the gold / silver / copper boxes for the selected row overrules all of it; "Post selected"
+--   posts that one row for the price in the boxes.
+-- Stackable goods go up as one auction with everything in the bags, other items one at a time.
+
+local S = {}
+NS.Sell = S
+
+local ROWS, ROW_H, WIDTH = 14, 20, 600
+local FRESH, TIMEOUT = 60, 5
+local SCAN_FRESH = 30 * 60 -- s: the latest scan's lowest price stands in for a look-up until it is this old
+local GUARD = NS.P and NS.P.SELL_GUARD or 0.7 -- (AHDeals.lua PRM)
+-- the game offers 2, 8 and 24 hours (1, 2, 3)
+local HOURS = { 2, 8, 24 }
+local REQUIRED = { "SendSearchQuery", "GetItemKeyFromItem", "GetItemCommodityStatus", "PostItem", "PostCommodity" }
+local COLS = { -- title, justify, x, width
+  { "Item", "LEFT", 46, 216 }, { "Qty", "RIGHT", 264, 40 }, { "Price each", "RIGHT", 306, 92 }, { "Price from", "LEFT", 410, 182 },
+}
+
+local money, msg = NS.money, NS.msg
+local page, ahOpen = nil, false
+local items, state, offset, selected = {}, {}, 0, nil
+local searching, missing
+local refresh
+
+-- bags ----------------------------------------------------------------------------------------------------------------
+local function numSlots(bag)
+  local f = (C_Container and C_Container.GetContainerNumSlots) or GetContainerNumSlots
+  return f and f(bag) or 0
+end
+-- link, count, texture, quality, item ID, bound
+local function bagInfo(bag, slot)
+  if C_Container and C_Container.GetContainerItemInfo then
+    local t = C_Container.GetContainerItemInfo(bag, slot)
+    if t then return t.hyperlink, t.stackCount, t.iconFileID, t.quality, t.itemID, t.isBound end
+  elseif GetContainerItemInfo then
+    local tex, count, _, quality, _, _, link, _, _, id = GetContainerItemInfo(bag, slot)
+    return link, count, tex, quality, id, nil
+  end
+end
+local function location(l)
+  return ItemLocation and ItemLocation.CreateFromBagAndSlot and ItemLocation:CreateFromBagAndSlot(l.bag, l.slot) or nil
+end
+local function sellable(l, bound)
+  if bound then return false end
+  local A, loc = C_AuctionHouse, location(l)
+  if ahOpen and loc and A and A.IsSellItemValid then
+    local ok, valid = pcall(A.IsSellItemValid, loc, false)
+    if ok then return valid and true or false end
+  end
+  return true
+end
+
+-- the price boxes (gold, silver, copper) of the selected row
+local function setBoxes(copper)
+  if not page then return end
+  if not copper then page.gold:SetText(""); page.silver:SetText(""); page.copper:SetText(""); return end
+  copper = math.floor(copper + 0.5)
+  page.gold:SetText(tostring(math.floor(copper / 10000)))
+  page.silver:SetText(tostring(math.floor(copper / 100) % 100))
+  page.copper:SetText(tostring(copper % 100))
+end
+local function readBoxes()
+  local v = (tonumber(page.gold:GetText()) or 0) * 10000 + (tonumber(page.silver:GetText()) or 0) * 100 + (tonumber(page.copper:GetText()) or 0)
+  return v > 0 and math.floor(v) or nil
+end
+
+-- the price of a row from what is known about it
+local function decide(key, st)
+  st.note = nil
+  st.odds, st.hours = nil, nil
+  if st.manual then st.price, st.src, st.status = st.manual, "typed in", "ready"; return end
+  -- the value of the Deals page: our sales and unsold, the API's, the scans, its suffix and the alternatives in one
+  -- (3.12.2026: before, this page had its own - the Deals page's "Sell at" for a day, the usual cheapest of Market.lua,
+  -- 10 % under our last unsold - and the two pages disagreed)
+  local worth, _, conf, info
+  if NS.Value then worth, _, conf, info = NS.Value(key, st.id, st.name, st.quality, st.tex) end
+  st.worth, st.conf, st.info = worth, conf, info
+  st.hist = NS.PostHistory and NS.PostHistory(st.name) -- (shown: how often ours ran out; the value has it already)
+  st.fair = NS.MarketFair and NS.MarketFair(key) -- (for the log only)
+  local lowest = st.liveT and "lowest on the AH" or "lowest in the scan"
+  if st.live then
+    local under = math.max(1, math.floor(st.live))
+    if worth and st.live < worth * GUARD then
+      -- far under its worth: that one is a deal, soon bought (1.12.2026: ours under 0.7 x the usual price sold no more
+      -- often) - wait for it to go
+      st.price, st.src, st.status = under, lowest, "hold"
+      st.note = "the cheapest (" .. money(st.live) .. ") is far below its worth (" .. money(worth) .. ") - wait for it to go"
+    elseif worth and under > worth then
+      st.price, st.src, st.status = math.max(1, math.floor(worth)), "worth (under the cheapest)", "ready"
+    else st.price, st.src, st.status = under, lowest, "ready" end
+  elseif not (st.liveT or st.scanT) then st.price, st.src, st.status = nil, nil, nil -- not looked up yet
+  elseif worth then st.price, st.src, st.status = math.max(1, math.floor(worth)), "worth (none listed)", "ready"
+  else st.price, st.src, st.status, st.note = nil, nil, "hold", "not known - type a price" end
+  -- the price (the one above or down to 80 % of the worth) and the duration with the most expected (NS.BestPost)
+  if worth and st.price and st.status == "ready" and NS.BestPost then
+    local top, prices, seen = st.price, {}, {}
+    for _, k in ipairs({ 1, 0.95, 0.9, 0.85, 0.8 }) do
+      local p = math.min(top, math.max(1, math.floor(worth * k)))
+      if not seen[p] then seen[p] = true; prices[#prices + 1] = p end
+    end
+    local db = NS.DB()
+    local durs = db.duration == 4 and { 2, 8, 24 } or { HOURS[db.duration or 2] }
+    local best = NS.BestPost(info, { copies = st.liveN, worth = worth, cheapest = st.live, prices = prices }, durs,
+      NS.Deposit8 and NS.Deposit8(st.vendor))
+    if best then
+      if best.price < top then
+        st.src = string.format("%d%% of its worth (sells faster)", math.floor(100 * best.price / worth + 0.5))
+      end
+      st.price, st.hours, st.odds = best.price, best.hours, best.odds
+    end
+  end
+  -- never next to what a vendor pays: the auction house must bring 1.5 x that after its cut, else the vendor
+  if st.price and st.status == "ready" and st.vendor and st.vendor > 0 and st.price * 0.95 < (NS.VENDOR_X or 1.5) * st.vendor then
+    st.status, st.note = "hold", "sell to a vendor (" .. money(st.vendor) .. ") - " .. money(st.price) .. " on the AH is too close"
+  end
+end
+
+S.Decide = decide -- (for tests)
+
+local function rebuild()
+  local byKey, list = {}, {}
+  for bag = 0, 4 do
+    for slot = 1, numSlots(bag) do
+      local link, count, tex, quality, id, bound = bagInfo(bag, slot)
+      local key = link and id and NS.variantKey(link)
+      local l = { bag = bag, slot = slot }
+      if key and sellable(l, bound) then
+        local it = byKey[key]
+        if not it then
+          local info = (C_Item and C_Item.GetItemInfo) or GetItemInfo
+          local vendor = info and select(11, info(link)) or nil
+          it = { key = key, id = id, link = link, name = link:match("%[(.-)%]") or "", tex = tex, quality = quality, count = 0, locs = {},
+            vendor = tonumber(vendor) }
+          byKey[key] = it; list[#list + 1] = it
+        end
+        it.count = it.count + (count or 1)
+        it.locs[#it.locs + 1] = l
+      end
+    end
+  end
+  -- what left the bags while "posting" was posted
+  for key, st in pairs(state) do
+    local it = byKey[key]
+    if st.status == "posting" and (not it or it.count < (st.postCount or 0)) then
+      NS.Log("P", key, st.link and st.link:match("%[(.-)%]"), st.postQty, st.postPrice, st.postHours, st.postDeposit, nil, st.postChance, st.postRatio, nil,
+        st.postCtx)
+      if NS.SaveStats then NS.SaveStats(key, st.link) end
+      st.status = nil
+      if it then decide(key, st) end
+    end
+    if not it then
+      state[key] = nil
+      if selected == key then selected = nil; setBoxes(nil) end
+    end
+  end
+  for _, it in ipairs(list) do
+    local st = state[it.key]
+    if not st then
+      local target = NS.SellPrice(it.key)
+      st = { checked = target ~= nil, deal = target ~= nil, name = it.name }
+      state[it.key] = st
+    end
+    st.id, st.quality, st.tex = it.id, it.quality, it.tex
+    it.st = st
+    st.vendor = it.vendor or st.vendor
+    -- the latest scan's lowest price until the row is looked up (a price at once for every row)
+    if not st.liveT and not st.scanT and not st.status and NS.ScanListing then
+      local low, n, t = NS.ScanListing(it.key)
+      if low ~= nil and time() - t <= SCAN_FRESH then
+        st.live, st.liveN, st.scanT = low or nil, n, t
+        decide(it.key, st)
+      end
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.st.deal ~= b.st.deal then return a.st.deal end
+    return a.name < b.name
+  end)
+  items = list
+end
+
+-- looking up the lowest price ----------------------------------------------------------------------------------------
+local function throttleReady()
+  local f = C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady
+  return not f or f()
+end
+
+local function startSearch(it)
+  local A, loc = C_AuctionHouse, location(it.locs[1])
+  if not loc then return false end
+  local ok, status = pcall(A.GetItemCommodityStatus, loc)
+  if not ok or not status or status == 0 then return false end -- 0: the game does not know the item yet
+  local ok2, itemKey = pcall(A.GetItemKeyFromItem, loc)
+  if not ok2 or not itemKey then return false end
+  it.commodity = status == 2
+  local order = Enum and Enum.AuctionHouseSortOrder
+  local sort = it.commodity and (order and order.Price or 0) or (order and order.Buyout or 4)
+  searching = { key = it.key, id = it.id, itemKey = itemKey, commodity = it.commodity, t = GetTime() }
+  it.st.status = "searching"
+  A.SendSearchQuery(itemKey, { { sortOrder = sort, reverseSort = false } }, false)
+  return true
+end
+
+-- the lowest buyout per unit in the answer (the list comes sorted, the first 50 are enough), and how many others
+-- are listed (the rows of the answer that are not ours - for gear: the copies; NS.SellOdds)
+local function lowest(s)
+  local A, low, n = C_AuctionHouse, nil, 0
+  if s.commodity then
+    for i = 1, math.min(A.GetNumCommoditySearchResults(s.id) or 0, 50) do
+      local r = A.GetCommoditySearchResultInfo(s.id, i)
+      local price = r and not r.containsOwnerItem and r.unitPrice
+      if price and price > 0 then n = n + 1; if not low or price < low then low = price end end
+    end
+  else
+    for i = 1, math.min(A.GetNumItemSearchResults(s.itemKey) or 0, 50) do
+      local r = A.GetItemSearchResultInfo(s.itemKey, i)
+      local price = r and not r.containsOwnerItem and r.buyoutAmount
+      if price and price > 0 then
+        n = n + 1
+        if r.quantity and r.quantity > 1 then price = price / r.quantity end
+        if not low or price < low then low = price end
+      end
+    end
+  end
+  return low and math.floor(low) or nil, n
+end
+
+local function searchAnswer(commodity, arg)
+  local s = searching
+  if not s or s.commodity ~= commodity then return end
+  if commodity then
+    if arg ~= s.id then return end
+  elseif type(arg) == "table" and arg.itemID and arg.itemID ~= s.id then return end
+  searching = nil
+  local st = state[s.key]
+  if st then
+    local ok, low, n = pcall(lowest, s)
+    st.live, st.liveN, st.liveT, st.tries, st.status = ok and low or nil, ok and n or nil, GetTime(), 0, nil
+    decide(s.key, st)
+  end
+  refresh()
+end
+
+-- twice a second while the page is shown: timeouts, and the next price to look up
+local function tick()
+  if not ahOpen or missing then return end
+  local now, dirty = GetTime(), false
+  if searching and now - searching.t > TIMEOUT then
+    local st = state[searching.key]
+    searching = nil
+    if st then
+      st.tries = (st.tries or 0) + 1
+      if st.tries >= 2 then st.status, st.note, st.liveT, st.live = "hold", "no answer from the auction house", now, nil
+      else st.status = nil end
+    end
+    dirty = true
+  end
+  local posting = false
+  for _, it in ipairs(items) do
+    local st = it.st
+    if st.status == "posting" then
+      if now - st.postT > TIMEOUT then st.status, st.note = "hold", "not posted - see the game's message"; dirty = true
+      else posting = true end
+    end
+  end
+  if not searching and not posting and throttleReady() then
+    -- what to look up: the row posted next and the one after it (kept fresh: the next within FRESH, the one after it
+    -- 20 s sooner - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
+    -- cheap one may be gone); the others go by the scan
+    local ahead, next2, noinfo, held = 0, nil, nil, nil
+    for _, it in ipairs(items) do
+      local st = it.st
+      if st.checked and not st.manual and st.status ~= "searching" and st.status ~= "posting" and (st.tries or 0) < 2 then
+        local age = st.liveT and now - st.liveT or math.huge
+        if st.status ~= "hold" then
+          ahead = ahead + 1
+          if ahead <= 2 and not next2 and age > (ahead == 1 and FRESH or FRESH - 20) then next2 = it end
+        end
+        if not noinfo and not st.liveT and not st.scanT then noinfo = it end
+        if not held and st.status == "hold" and not st.liveT and st.scanT then held = it end
+      end
+    end
+    local want = next2 or noinfo or held
+    if want and startSearch(want) then dirty = true end
+  end
+  if dirty then refresh() end
+end
+
+-- posting (from a click: the game wants one for every auction) ------------------------------------------------------
+local function post(it, price)
+  local A, db, st = C_AuctionHouse, NS.DB(), it.st
+  local loc = location(it.locs[1])
+  if not loc then return end
+  if it.commodity == nil then
+    local ok, status = pcall(A.GetItemCommodityStatus, loc)
+    if not ok or not status or status == 0 then msg("The game does not know this item yet - click again."); return end
+    it.commodity = status == 2
+  end
+  price = math.max(1, math.floor(price))
+  local duration = db.duration or 2
+  if duration == 4 then duration = st.hours == 2 and 1 or st.hours == 24 and 3 or 2 end -- Auto: the row's
+  local qty = it.commodity and it.count or 1
+  -- the deposit the game asks for (lost when the auction does not sell)
+  local ok, deposit
+  if it.commodity then ok, deposit = pcall(A.CalculateCommodityDeposit, it.id, duration, qty)
+  else ok, deposit = pcall(A.CalculateItemDeposit, loc, duration, 1) end
+  deposit = ok and tonumber(deposit) or 0
+  st.status, st.postT, st.postCount, st.link = "posting", GetTime(), it.count, it.link
+  st.postPrice, st.postQty, st.postHours, st.postDeposit = price, qty, HOURS[duration] or 0, deposit
+  if NS.SellChance then st.postChance, st.postRatio = NS.SellChance(it.key, it.link, HOURS[duration], price, st.live) end
+  -- what the price was set against, for the log (the private PLAN.md fas 0): the cheapest on the AH, the usual cheapest, the price
+  -- list's value, how and how sure; then the deposit of each duration (2 h / 8 h / 24 h: what a longer post costs)
+  -- (in a pcall: nothing here may stop the post)
+  local okc, ctx = pcall(function()
+    local v, how, conf
+    if NS.Value then v, how, conf = NS.Value(it.key, it.id, it.name, it.quality, it.tex) end
+    local deps = {}
+    for d = 1, 3 do
+      local okd, dep
+      if it.commodity then okd, dep = pcall(A.CalculateCommodityDeposit, it.id, d, qty)
+      else okd, dep = pcall(A.CalculateItemDeposit, loc, d, 1) end
+      deps[d] = okd and tonumber(dep) and tostring(math.floor(dep)) or ""
+    end
+    local function n(x) return x and tostring(math.floor(x + 0.5)) or "" end
+    return table.concat({ n(st.live), n(st.fair), n(v), how or "", conf or "", table.concat(deps, "/"),
+      st.odds and string.format("%.2f", st.odds) or "" }, "|")
+  end)
+  st.postCtx = okc and ctx or nil
+  if it.commodity then
+    if A.PostCommodity(loc, duration, qty, price) and A.ConfirmPostCommodity then A.ConfirmPostCommodity(loc, duration, qty, price) end
+  else
+    if A.PostItem(loc, duration, 1, nil, price) and A.ConfirmPostItem then A.ConfirmPostItem(loc, duration, 1, nil, price) end
+  end
+  refresh()
+end
+
+-- "Post next": the first checked row with a price
+local function postNext()
+  if not ahOpen or missing then return end
+  for _, it in ipairs(items) do
+    local st = it.st
+    if st.checked and st.status == "searching" then return end -- its price is being looked up again: wait for it
+    if st.checked and st.status == "ready" and st.price then
+      -- never at a price older than FRESH (the scan's, or one looked up a while ago): look it up, the next click posts
+      if not st.liveT or GetTime() - st.liveT > FRESH then
+        if not searching and throttleReady() and startSearch(it) then refresh() end
+        return
+      end
+      post(it, st.price); return
+    end
+  end
+end
+
+-- the price in the boxes becomes the price of the selected row (emptied boxes: back to the looked up price)
+local function applyBoxes()
+  local st = selected and state[selected]
+  if not st then return end
+  local v = readBoxes()
+  if v then
+    if v == math.floor((st.manual or st.price or 0) + 0.5) then return end -- nothing typed
+    st.manual = v
+  elseif st.manual then st.manual, st.liveT, st.live, st.tries = nil, nil, nil, 0
+  else return end
+  decide(selected, st)
+  setBoxes(st.manual or st.price)
+  refresh()
+end
+
+-- "Post selected": the selected row alone, for the price in the boxes - checked or not, held back or not
+local function postSelected()
+  if not ahOpen or missing or not selected then return end
+  local st = state[selected]
+  if not st or st.status == "posting" then return end
+  local v = readBoxes()
+  if not v then msg("Type a price first."); return end
+  for _, it in ipairs(items) do
+    if it.key == selected then
+      if v ~= math.floor((st.price or 0) + 0.5) then st.manual = v; decide(selected, st) end
+      post(it, v)
+      return
+    end
+  end
+end
+
+-- page ----------------------------------------------------------------------------------------------------------------
+-- what NS.SellOdds is asked of a row: its price, the others out, the cheapest of them, the duration
+local function sellAsk(st)
+  local db = NS.DB()
+  return { copies = st.liveN, price = st.price, worth = st.worth, cheapest = st.live,
+    hours = st.hours or HOURS[db.duration or 2] or 24 }
+end
+
+local function info(st)
+  if st.status == "posting" then return "posting..." end
+  if st.status == "searching" then return "|cffa0a0a0looking up the price...|r" end
+  if st.status == "hold" then return "|cffff4040" .. (st.note or "held back") .. "|r" end
+  if st.status == "ready" then
+    return (st.checked and "|cff40ff40" or "|cff808080") .. (st.src or "") .. "|r"
+      .. (st.odds and string.format(" |cffa0a0a0%d%% in %d h|r", math.floor(st.odds * 100 + 0.5), st.hours or 24) or "")
+      .. (st.hist and st.hist.since > 0 and string.format(" |cffff8040(unsold %dx)|r", st.hist.since) or "")
+  end
+  if st.checked then return ahOpen and "|cffa0a0a0waiting...|r" or "" end
+  return ""
+end
+
+local function rowTooltip(self)
+  local it = self.it
+  if not it then return end
+  local st = it.st
+  GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+  GameTooltip:SetHyperlink(it.link)
+  GameTooltip:AddLine(" ")
+  if NS.ValueLines then NS.ValueLines(st.worth, st.info, nil, sellAsk(st)) end
+  if st.liveT then GameTooltip:AddDoubleLine("Lowest on the auction house", st.live and money(st.live) or "none listed", 1, 0.82, 0, 1, 1, 1) end
+  local target = NS.SellPrice(it.key)
+  if target then GameTooltip:AddDoubleLine("Planned when bought", money(target), 1, 0.82, 0, 1, 1, 1) end
+  if st.price then GameTooltip:AddDoubleLine("Posted for (each)", money(st.price), 0.3, 1, 0.3, 1, 1, 1) end
+  if st.note then GameTooltip:AddLine(st.note, 1, 0.3, 0.3, true) end
+  local h = st.hist
+  if h then
+    GameTooltip:AddLine(string.format("Posted by you %d x: %d sold, %d expired%s.", h.P, h.S, h.E,
+      h.since > 0 and (" - " .. h.since .. " ran out since the last sale") or ""), 1, h.since > 0 and 0.5 or 0.82, 0.3, true)
+  end
+  if st.vendor and st.vendor > 0 then GameTooltip:AddDoubleLine("A vendor pays", money(st.vendor), 1, 0.82, 0, 1, 1, 1) end
+  GameTooltip:AddLine("Click: select the row to change its price or post it alone.", 0.6, 0.6, 0.6)
+  GameTooltip:Show()
+end
+
+local selectedLink
+local function select(it)
+  applyBoxes() -- a price typed for the row selected before
+  selected, selectedLink = it and it.key, it and it.link
+  local st = selected and state[selected]
+  setBoxes(st and (st.manual or st.price) or nil)
+  refresh()
+end
+
+refresh = function()
+  if not (page and page:IsShown()) then return end
+  local n = #items
+  offset = math.max(0, math.min(offset, n - ROWS))
+  local checked, ready, posting = 0, 0, false
+  for _, it in ipairs(items) do
+    local st = it.st
+    if st.checked then
+      checked = checked + 1
+      if st.status == "ready" then ready = ready + 1 end
+    end
+    if st.status == "posting" then posting = true end
+  end
+  for i = 1, ROWS do
+    local row, it = page.rows[i], items[offset + i]
+    row.it = it
+    if it then
+      local st, c = it.st, row.cell
+      row.check:SetChecked(st.checked)
+      row.icon:SetTexture(it.tex)
+      c[1]:SetText(it.link)
+      c[2]:SetText(it.count)
+      c[3]:SetText(st.price and money(st.price) or "-")
+      -- how sure the price list is: the chance it sells at its worth, red - yellow - green (NS.SellOdds)
+      local odds = st.odds or (st.info and NS.SellOdds and NS.SellOdds(st.info, sellAsk(st)))
+      if odds then row.odds:SetColorTexture(NS.OddsColor(odds)); row.odds:Show() else row.odds:Hide() end
+      c[4]:SetText(info(st))
+      row.sel:SetShown(selected == it.key)
+      row:Show()
+    else row:Hide() end
+  end
+  page.post:SetEnabled(ahOpen and not missing and ready > 0 and not posting)
+  page.postSel:SetEnabled(ahOpen and not missing and selected ~= nil and not posting)
+  if missing then page.status:SetText("|cffff4040This client lacks: " .. missing .. "|r")
+  elseif not ahOpen then page.status:SetText("Open the auction house first.")
+  else page.status:SetText(string.format("%d checked, %d ready to post", checked, ready)) end
+  page.selName:SetText(selected and selectedLink or "|cff808080click a row to change its price|r")
+  if n == 0 then page.footer:SetText("Nothing in the bags can be auctioned.")
+  else page.footer:SetText(string.format("%d-%d of %d   (mouse wheel scrolls; one click on Post next = one auction)", offset + 1, math.min(offset + ROWS, n), n)) end
+end
+
+local function build(win)
+  local db = NS.DB()
+  page = CreateFrame("Frame", nil, win)
+  page:SetAllPoints()
+  page:Hide()
+
+  local A, lacks = C_AuctionHouse, {}
+  for _, f in ipairs(REQUIRED) do if not (A and A[f]) then lacks[#lacks + 1] = f end end
+  if not (ItemLocation and ItemLocation.CreateFromBagAndSlot) then lacks[#lacks + 1] = "ItemLocation" end
+  if #lacks > 0 then missing = table.concat(lacks, ", ") end
+
+  local function button(text, width, onClick)
+    local b = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+    b:SetSize(width, 22); b:SetText(text); b:SetScript("OnClick", onClick)
+    return b
+  end
+  local function checkAll(on)
+    for _, it in ipairs(items) do it.st.checked = on end
+    refresh()
+  end
+  local all = button("All", 44, function() checkAll(true) end)
+  all:SetPoint("TOPLEFT", 8, -30)
+  local none = button("None", 50, function() checkAll(false) end)
+  none:SetPoint("LEFT", all, "RIGHT", 4, 0)
+  page.status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  page.status:SetPoint("LEFT", none, "RIGHT", 8, 0)
+
+  local function editBox(width, onEnter, onEscape)
+    local eb = CreateFrame("EditBox", nil, page, "InputBoxTemplate")
+    eb:SetSize(width, 20); eb:SetAutoFocus(false)
+    eb:SetScript("OnEnterPressed", function(self) onEnter(self); self:ClearFocus() end)
+    eb:SetScript("OnEscapePressed", function(self) onEscape(self); self:ClearFocus() end)
+    return eb
+  end
+  local function label(text, eb)
+    local l = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    l:SetPoint("RIGHT", eb, "LEFT", -8, 0); l:SetText(text)
+    return l
+  end
+
+  local function cells(parent, font)
+    local t = {}
+    for i, col in ipairs(COLS) do
+      local f = parent:CreateFontString(nil, "OVERLAY", font)
+      f:SetPoint("LEFT", parent, "LEFT", col[3], 0); f:SetWidth(col[4]); f:SetJustifyH(col[2]); f:SetWordWrap(false)
+      t[i] = f
+    end
+    return t
+  end
+  local head = CreateFrame("Frame", nil, page)
+  head:SetSize(WIDTH - 8, 18); head:SetPoint("TOPLEFT", 4, -58)
+  for i, f in ipairs(cells(head, "GameFontNormalSmall")) do f:SetText(COLS[i][1]) end
+
+  page.rows = {}
+  for i = 1, ROWS do
+    local row = CreateFrame("Button", nil, page)
+    row:SetSize(WIDTH - 8, ROW_H); row:SetPoint("TOPLEFT", 4, -78 - (i - 1) * ROW_H)
+    local hl = row:CreateTexture(nil, "HIGHLIGHT"); hl:SetColorTexture(1, 1, 1, 0.12); hl:SetAllPoints()
+    row.sel = row:CreateTexture(nil, "BACKGROUND"); row.sel:SetColorTexture(1, 0.82, 0, 0.18); row.sel:SetAllPoints(); row.sel:Hide()
+    row.check = CreateFrame("CheckButton", nil, row, "UICheckButtonTemplate")
+    row.check:SetSize(22, 22); row.check:SetPoint("LEFT", 0, 0)
+    row.check:SetScript("OnClick", function(self)
+      local it = row.it
+      if it then it.st.checked = self:GetChecked() and true or false; refresh() end
+    end)
+    row.icon = row:CreateTexture(nil, "ARTWORK"); row.icon:SetSize(16, 16); row.icon:SetPoint("LEFT", 26, 0)
+    row.cell = cells(row, "GameFontHighlightSmall")
+    row.odds = row:CreateTexture(nil, "ARTWORK"); row.odds:SetSize(6, 10); row.odds:SetPoint("LEFT", COLS[3][3] + 2, 0)
+    row:SetScript("OnEnter", rowTooltip)
+    row:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    row:SetScript("OnClick", function(self) if self.it then select(self.it) end end)
+    page.rows[i] = row
+  end
+
+  local function restoreBoxes()
+    local st = selected and state[selected]
+    setBoxes(st and (st.manual or st.price) or nil)
+  end
+  local function coinBox(width, letters, unit)
+    local eb = editBox(width, applyBoxes, restoreBoxes)
+    eb:SetNumeric(true); eb:SetMaxLetters(letters)
+    eb:SetScript("OnEditFocusLost", applyBoxes)
+    local u = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    u:SetPoint("LEFT", eb, "RIGHT", 2, 0); u:SetText(unit)
+    return eb
+  end
+  page.gold = coinBox(44, 6, "|cffffd700g|r")
+  page.gold:SetPoint("BOTTOMLEFT", 52, 31)
+  label("Price", page.gold)
+  page.silver = coinBox(24, 2, "|cffc7c7cfs|r")
+  page.silver:SetPoint("LEFT", page.gold, "RIGHT", 18, 0)
+  page.copper = coinBox(24, 2, "|cffeda55fc|r")
+  page.copper:SetPoint("LEFT", page.silver, "RIGHT", 18, 0)
+  page.gold:SetScript("OnTabPressed", function() page.silver:SetFocus() end)
+  page.silver:SetScript("OnTabPressed", function() page.copper:SetFocus() end)
+  page.copper:SetScript("OnTabPressed", function() page.gold:SetFocus() end)
+  page.postSel = button("Post selected", 110, postSelected)
+  page.postSel:SetPoint("LEFT", page.copper, "RIGHT", 20, 0)
+  page.selName = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  page.selName:SetPoint("LEFT", page.postSel, "RIGHT", 8, 0); page.selName:SetWidth(150); page.selName:SetJustifyH("LEFT"); page.selName:SetWordWrap(false)
+
+  page.post = button("Post next", 120, postNext)
+  page.post:SetHeight(26); page.post:SetPoint("BOTTOMRIGHT", -10, 28)
+
+  page.footer = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  page.footer:SetPoint("BOTTOMLEFT", 10, 8)
+
+  local acc = 0
+  page:SetScript("OnUpdate", function(_, el)
+    acc = acc + el
+    if acc >= 0.5 then acc = 0; tick() end
+  end)
+  page:SetScript("OnShow", function() rebuild(); refresh() end)
+end
+
+function S.Show(win, show)
+  if not page then
+    if not show then return end
+    build(win)
+  end
+  if show then page:Show() else page:Hide() end
+end
+function S.Wheel(d) offset = offset - d * 3; refresh() end
+
+-- events --------------------------------------------------------------------------------------------------------------
+local ev = CreateFrame("Frame")
+for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "BAG_UPDATE_DELAYED", "COMMODITY_SEARCH_RESULTS_UPDATED",
+  "ITEM_SEARCH_RESULTS_UPDATED" }) do
+  pcall(ev.RegisterEvent, ev, e) -- an event this client does not know must not stop the rest
+end
+ev:SetScript("OnEvent", function(_, e, arg)
+  if e == "AUCTION_HOUSE_SHOW" then
+    ahOpen = true
+    if page and page:IsShown() then rebuild(); refresh() end
+  elseif e == "AUCTION_HOUSE_CLOSED" then
+    ahOpen, searching = false, nil
+    for _, st in pairs(state) do
+      if st.status == "searching" or st.status == "posting" then st.status = nil end
+    end
+  elseif e == "BAG_UPDATE_DELAYED" then
+    if page and page:IsShown() then rebuild(); refresh() end
+  elseif e == "COMMODITY_SEARCH_RESULTS_UPDATED" then searchAnswer(true, arg)
+  elseif e == "ITEM_SEARCH_RESULTS_UPDATED" then searchAnswer(false, arg)
+  end
+end)

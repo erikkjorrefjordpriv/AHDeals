@@ -1,0 +1,9 @@
+# made by tools/ahdata.py from the database (gear without stats): changes all the time
+Wanted.lua
+# made by tools/market.py (the market's pace)
+Market.lua
+# made by tools/pricing.py from Blizzard's data (the market's sales): never in git, 30 days at most
+Prices.lua
+__pycache__/
+*.pyc
+*.part

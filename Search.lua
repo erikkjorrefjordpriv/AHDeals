@@ -1,0 +1,767 @@
+local ADDON, NS = ...
+
+-- The search (top of the Deals page). The Search button searches the auction house for a suffix ("of the Beast"). Its
+-- result list (one row per item and suffix, with the cheapest price) is held against the price list (NS.Value: what
+-- each key sells for by the model): a row whose cheapest price leaves Min profit and Min ROI is looked up - its
+-- auctions, one query at a time - and only then judged, with all its auctions (judge): bought are the cheapest ones
+-- that still leave the margin when sold at the price list's value, or just under the next auction left when that is
+-- lower. A deal goes in the list under the others of its search, in the order found, and stays where it is (only the
+-- Buy button changes it). A new search puts its deals on top; the deals of an earlier search of the same suffix go,
+-- those of other suffixes stay under it (greyed) until bought or gone. The status line tells what the search does.
+-- The key of a row: the suffix name (in the row's name, or db.sfxNameBy - the search's suffix number, 14303 for all
+-- "of the Gorilla" rows, to the suffix name, learned from the rows and the look-ups) and the item give the key the
+-- scan, the history or the price list had (NS.KeyFor: one number per item and name, while a name has up to four).
+-- Without a key, what the suffix is worth on the item decides whether it is looked up; without a suffix name it is
+-- looked up - and when a look-up teaches the suffix of a number, the rows of it still waiting are judged again.
+-- (3.12.2026: "of the Elder", names not loaded yet: 16 of 223 rows known, 116 looked up one by one.)
+-- The menu by the button: all suffixes known, the best first (the index of the scans, db.suffix "suffix|||"). Ticked
+-- ones (db.sfxUse[name]; by default those at SFX_MIN x plain items or more) are searched in turn: when a search of the
+-- one on the menu is done, the next ticked one is put there and in the search box. A click on a name searches that
+-- one next (db.sfxAt). The menu's order: AHDealsPrices.sweep first (the private sweep.py: per suffix, the deals a search
+-- would have found a day in Blizzard's snapshots, by ROI x the chance to sell - the number by each name; ticked by
+-- default when above 0), then the index.
+-- Sweep (the button by the menu): a search as Search does, going on to the next ticked suffix until one finds deals or
+-- each ticked one was searched once; Stop, a search of the player's own or the auction house closing ends it. Nothing
+-- is searched that a click did not start (as Auctionator: one click, several searches). Its next suffix: the ticked one
+-- with the most deals waiting by now - its score (deals a day) x the hours since it was searched (db.sfxLast, at most
+-- 24; never = 24): one searched a moment ago has nothing new.
+-- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
+-- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
+-- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
+
+local SFX_MIN = 1.3 -- 2.12.2026: 23 of 44 suffixes, from of Shadow Wrath (11.6) to of the Bandit (1.33)
+local QUEUE_MAX, TIMEOUT, SEARCH_WAIT, KEEP = 250, 3, 6, 100 -- look-ups a search, seconds to wait, deals kept
+-- (3.12.2026: twice the auction house's search found nothing - "No items found" - right after a purchase: the button
+-- stayed grey 15 s. Now the search waits for the game's throttle, and nothing back, an empty list or a failure ends it
+-- at once or after SEARCH_WAIT - search it again from the menu, the same suffix stays.)
+local POLL = 1 -- seconds after a look-up without an answer: what the game holds of the item counts (a list it had
+-- already may come without an event - 3.12.2026: "of Agility", 10 look-ups very slow)
+local CUT = 0.05 -- the auction house's cut
+local PANEL_ROWS, ENTRY_W, ENTRY_H = 22, 172, 18
+local A = C_AuctionHouse
+local ahOpen = AuctionHouseFrame and AuctionHouseFrame.IsShown and AuctionHouseFrame:IsShown() and true or false
+local queue, inflight = {}, nil
+local cur -- the search: { name, sfx, state = searching / checking / done, seen, st, deals, total, checked, at }
+local deals = {} -- the list, the newest search's deals first
+local ui -- { pick, sweep, status, page, panel } once the Deals page is built
+local note -- a message to show for a while instead of the search's state: { text, t }
+local asked -- the text of the last search sent to the auction house, not answered yet ("" without one)
+local chain -- the sweep: { left = searches it may still do, i = searches sent, found = deals, done = suffixes searched,
+-- now = the suffix searched, last, wait }
+local CHAIN_GAP = 0.3 -- seconds between two searches of the sweep
+local CAP_X = 1.2
+
+local function getDB() return NS.DB and NS.DB() end
+local function ikText(k) return string.format("%d:%d:%d", k.itemID or 0, k.itemSuffix or 0, k.itemLevel or 0) end
+local function busy() return NS.IsBuying and NS.IsBuying() end
+local function rules()
+  local d = getDB() or {}
+  return d.minProfit or 0, (d.minRoi or 0) / 100
+end
+-- a sell price the price list is unsure of asks for more margin (the private PLAN.md: LOW_ROI x Min ROI)
+local function roiFor(minRoi, conf)
+  return conf == "low" and minRoi * (NS.P and NS.P.LOW_ROI or 1.5) or minRoi
+end
+
+-- the suffix list ---------------------------------------------------------------------------------------------------
+-- { { name, index or nil }, ... }: those with an index the best first, then the others by name
+local function suffixList()
+  local list, seen = {}, {}
+  for seg, v in pairs(NS.SuffixIndex and NS.SuffixIndex() or {}) do
+    local s = type(seg) == "string" and seg:match("^(.-)|||$")
+    if s and s ~= "" and type(v) == "number" and not seen[s] then seen[s] = true; list[#list + 1] = { s, v } end
+  end
+  for _, s in pairs(NS.SuffixNames and NS.SuffixNames() or {}) do
+    if type(s) == "string" and s ~= "" and not seen[s] then seen[s] = true; list[#list + 1] = { s } end
+  end
+  -- e[3]: the sweep's score (AHDealsPrices.sweep, the private sweep.py), those with one first
+  local P, sw = AHDealsPrices, {}
+  if type(P) == "table" and type(P.sweep) == "table" then
+    for k, x in pairs(P.sweep) do if type(k) == "string" and type(x) == "number" then sw[k:lower()] = x end end
+  end
+  for _, e in ipairs(list) do e[3] = sw[e[1]:lower()] end
+  table.sort(list, function(x, y)
+    if (x[3] ~= nil) ~= (y[3] ~= nil) then return x[3] ~= nil end
+    if x[3] and x[3] ~= y[3] then return x[3] > y[3] end
+    if (x[2] ~= nil) ~= (y[2] ~= nil) then return x[2] ~= nil end
+    if x[2] and x[2] ~= y[2] then return x[2] > y[2] end
+    return x[1] < y[1]
+  end)
+  return list
+end
+
+local function isOn(d, e)
+  local u = (type(d.sfxUse) == "table" and d.sfxUse or {})[e[1]]
+  if u ~= nil then return u end
+  if e[3] ~= nil then return e[3] > 0 end -- the sweep's score: a search would have found deals
+  return (e[2] or 0) >= SFX_MIN
+end
+
+-- the suffix to search next: db.sfxAt, else the first ticked one; and the list
+local function current()
+  local list, d = suffixList(), getDB() or {}
+  for _, e in ipairs(list) do if e[1] == d.sfxAt then return e[1], list end end
+  for _, e in ipairs(list) do if isOn(d, e) then return e[1], list end end
+  return list[1] and list[1][1], list
+end
+
+-- the next ticked suffix after this one, round the list (itself when it is the only one)
+local function nextOn(name)
+  local list, d = suffixList(), getDB() or {}
+  local at = 0
+  for i, e in ipairs(list) do if e[1] == name then at = i end end
+  for j = 1, #list do
+    local e = list[(at + j - 1) % #list + 1]
+    if isOn(d, e) then return e[1] end
+  end
+end
+
+local function setBox(text)
+  local ah = AuctionHouseFrame
+  local box = ah and ah.SearchBar and ah.SearchBar.SearchBox
+  if box then pcall(box.SetText, box, text) end
+end
+
+local function boxText()
+  local ah = AuctionHouseFrame
+  local box = ah and ah.SearchBar and ah.SearchBar.SearchBox
+  local ok, text = pcall(function() return box and box:GetText() end)
+  return ok and type(text) == "string" and text:lower():match("^%s*(.-)%s*$") or nil
+end
+
+-- the status line and the buttons -----------------------------------------------------------------------------------
+local function running() return cur and (cur.state == "searching" or cur.state == "checking") end
+
+local function statusCore()
+  if not ahOpen then return "|cff909090Open the auction house to search.|r" end
+  local c = cur
+  if not c then
+    local nxt = current()
+    return nxt and "Ready." or "No suffixes yet - they come from the scans (Scan, bottom right)."
+  end
+  if c.state == "searching" then
+    return c.waiting and "|cffffd000Waiting for the auction house...|r" or ("|cffffd000Searching " .. c.name .. "...|r")
+  end
+  if c.state == "checking" then
+    return string.format("|cffffd000%s: %d items - checking %d of %d...|r", c.name, c.st.rows, math.min(c.checked + 1, c.total), c.total)
+  end
+  if c.failed == "empty" then return "|cffff5050" .. c.name .. ": the auction house found nothing - try again.|r" end
+  if c.failed then return "|cffff5050" .. c.name .. ": the auction house did not answer - try again.|r" end
+  local n = c.deals == 0 and "no deals" or c.deals == 1 and "|cff40ff401 deal|r" or ("|cff40ff40" .. c.deals .. " deals|r")
+  return string.format("%s: %s among %d items (%s, %d s%s).", c.name, n, c.st.rows, c.done or "", c.st.secs or 0,
+    c.st.timeout > 0 and string.format(", %d look-up%s unanswered", c.st.timeout, c.st.timeout == 1 and "" or "s") or "")
+end
+
+local function statusText()
+  if note and GetTime() - note.t < 10 then return note.text end
+  local ch = chain
+  return (ch and string.format("|cff80c0ffSweep %d/%d|r  ", math.max(1, ch.i), ch.i + ch.left) or "") .. statusCore()
+end
+
+local function fillPanel()
+  local p = ui and ui.panel
+  if not (p and p:IsShown()) then return end
+  local now, list = current()
+  local d = getDB() or {}
+  for i, e in ipairs(list) do
+    local en = p.entries[i]
+    if not en then
+      en = CreateFrame("Frame", nil, p)
+      en:SetSize(ENTRY_W, ENTRY_H)
+      en.check = CreateFrame("CheckButton", nil, en, "UICheckButtonTemplate")
+      en.check:SetSize(20, 20); en.check:SetPoint("LEFT", 0, 0)
+      en.check:SetScript("OnClick", function(self)
+        local db = getDB()
+        if not db then return end
+        db.sfxUse = type(db.sfxUse) == "table" and db.sfxUse or {}
+        db.sfxUse[en.name] = self:GetChecked() and true or false
+      end)
+      en.label = CreateFrame("Button", nil, en)
+      en.label:SetSize(ENTRY_W - 22, ENTRY_H); en.label:SetPoint("LEFT", en.check, "RIGHT", 0, 0)
+      en.text = en.label:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      en.text:SetPoint("LEFT", 2, 0); en.text:SetJustifyH("LEFT")
+      local hl = en.label:CreateTexture(nil, "HIGHLIGHT"); hl:SetColorTexture(1, 1, 1, 0.15); hl:SetAllPoints()
+      en.label:SetScript("OnClick", function()
+        if chain and NS.StopSweep then NS.StopSweep() end
+        NS.PickSuffix(en.name)
+        NS.SearchSuffix(en.name)
+      end)
+      p.entries[i] = en
+    end
+    local col, row = math.floor((i - 1) / PANEL_ROWS), (i - 1) % PANEL_ROWS
+    en:ClearAllPoints(); en:SetPoint("TOPLEFT", 8 + col * ENTRY_W, -24 - row * ENTRY_H)
+    en.name = e[1]
+    en.check:SetChecked(isOn(d, e))
+    en.text:SetText((e[1] == now and "|cff40ff40" or "") .. e[1] .. (e[1] == now and "|r" or ""))
+    en:Show()
+  end
+  for i = #list + 1, #p.entries do p.entries[i]:Hide() end
+  p:SetSize(16 + math.max(1, math.ceil(#list / PANEL_ROWS)) * ENTRY_W, 32 + math.min(math.max(#list, 1), PANEL_ROWS) * ENTRY_H)
+end
+
+local function updateUI()
+  if not ui then return end
+  ui.sweep:SetText(chain and "Stop" or "Sweep")
+  ui.sweep:SetEnabled(chain ~= nil or ahOpen and current() ~= nil)
+  ui.pick:SetText(current() or "-")
+  ui.status:SetText(statusText())
+  fillPanel()
+end
+
+-- a message (of the Buy button) in the status line for 10 seconds
+NS.SetStatus = function(text)
+  note = { text = text, t = GetTime() }
+  updateUI()
+  C_Timer.After(10.1, updateUI)
+end
+
+-- the suffix to search next, from the menu
+NS.PickSuffix = function(name)
+  local d = getDB()
+  if d then d.sfxAt = name end
+  setBox(name)
+  if ui and ui.panel then ui.panel:Hide() end
+  updateUI()
+end
+
+-- the keys of the rows ------------------------------------------------------------------------------------------------
+-- the suffix name at the end of an item's name ("Jet Loop of the Elder" -> "of the Elder"), the longest known
+local function suffixInName(name)
+  if type(name) ~= "string" then return nil end
+  local best
+  for _, nm in pairs(NS.SuffixNames and NS.SuffixNames() or {}) do
+    if #nm < #name and name:sub(-#nm - 1) == " " .. nm and (not best or #nm > #best) then best = nm end
+  end
+  return best
+end
+
+-- the search's suffix number -> the suffix name (false when two were seen); true when it was new
+local function learnName(byName, k, nm)
+  local s = k.itemSuffix
+  if not (s and s > 0 and nm) then return false end
+  if byName[s] == nil then byName[s] = nm; return true end
+  if byName[s] ~= nm then byName[s] = false end
+  return false
+end
+
+-- a suffix number of ours for the name (to work out what the suffix is worth on an item that never had it)
+local function numberOf(nm)
+  for b, n in pairs(NS.SuffixNames and NS.SuffixNames() or {}) do if n == nm then return b end end
+end
+
+-- not gear: a row without a suffix of an item that cannot be worn - a search for "of Agility" finds Scroll of Agility
+-- and Elixir of Agility too: stacked goods, a look-up of their item key never answers (3.12.2026: 7 of 10 look-ups
+-- waited 3 s for nothing; their names were not loaded, so the game did not say they were stacked goods yet)
+local function notGear(k)
+  if (k.itemSuffix or 0) > 0 then return false end
+  local f = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+  if not f then return false end
+  local ok, id, _, _, loc = pcall(f, k.itemID)
+  return ok and id ~= nil and (loc == nil or loc == "")
+end
+
+-- the suffix name of a row, its key (nil when neither the scan nor the history had the item with it)
+local function keyOf(d, k, info)
+  local byName = type(d.sfxNameBy) == "table" and d.sfxNameBy or {}
+  local nm = suffixInName(info.itemName) or ((k.itemSuffix or 0) > 0 and byName[k.itemSuffix]) or nil
+  if nm then return nm, NS.KeyFor and NS.KeyFor(k.itemID, nm) end
+  if (k.itemSuffix or 0) == 0 then return nil, k.itemID .. ":" end -- no suffix at all
+end
+
+-- the value a deal is judged by: at most the usual cheapest when over CAP_X x that (and whether it was cut)
+local function capValue(key, v)
+  local f = key and v and NS.MarketFair and NS.MarketFair(key)
+  if f and f > 0 and v > CAP_X * f then return f, true end
+  return v, false
+end
+
+-- whether a row is worth a look-up: what it sells for (by its key, or by its suffix on the item) leaves the margin
+-- over its cheapest price - job.rank: that price against the value, the best first; a row without a suffix name is
+-- looked up last (it teaches the suffix number)
+local function consider(d, job, st)
+  local k, info = job.itemKey, job.info
+  local nm, key = keyOf(d, k, info)
+  local v, conf, _
+  local vkey = key
+  if key then
+    v, _, conf = NS.Value(key, k.itemID, info.itemName, info.quality, info.iconFileID)
+  elseif nm then
+    local b = numberOf(nm)
+    vkey = b and (k.itemID .. "::" .. b)
+    if b then v, _, conf = NS.Value(vkey, k.itemID, info.itemName, info.quality, info.iconFileID, true) end
+  else
+    job.unknown, job.rank = true, 2
+    st.unknown = st.unknown + 1
+    return true
+  end
+  if not v then st.noValue = st.noValue + 1; return false end
+  v = capValue(vkey, v)
+  local minProfit, minRoi = rules()
+  minRoi = roiFor(minRoi, conf)
+  local net = v * (1 - CUT) - job.price
+  if net < minProfit or net < minRoi * job.price then st.dear = st.dear + 1; return false end
+  job.rank = job.price / v
+  st.cands = st.cands + 1
+  return true
+end
+
+-- judging -----------------------------------------------------------------------------------------------------------
+-- how many to buy at most: 1 + QTY_PER_SALE x the sales of the key seen (the price list's info: ours, the API's, the
+-- scans' before it) - no stack of a key that sold once (3.12.2026: 3 Imposing Vests of the Monkey at 2g70, one sale)
+local function maxCopies(info)
+  local c = {}
+  for x in (tostring(info or ""):match("^[^|]*|[^|]*|[^|]*|[^|]*|[^|]*|([%d/]+)") or ""):gmatch("%d+") do c[#c + 1] = tonumber(x) end
+  return 1 + (NS.P and NS.P.QTY_PER_SALE or 1) * ((c[1] or 0) + (c[3] or 0) + (c[4] or 0))
+end
+
+-- the auctions of a key against what it sells for: the most of the cheapest (no more than maxQty units) that each leave
+-- Min profit and Min ROI when sold at the value - or just under the next auction left, when that is lower. nil when
+-- none do.
+local function judge(all, v, minProfit, minRoi, maxQty)
+  local top, units = 0, 0
+  for k = 1, #all do
+    units = units + all[k].q
+    if k > 1 and units > (maxQty or math.huge) then break end
+    top = k
+  end
+  for k = top, 1, -1 do
+    local nxt = all[k + 1] and all[k + 1].unit
+    local sell = (nxt and nxt - 1 < v) and nxt - 1 or v
+    local u = all[k].unit
+    local net = sell * (1 - CUT) - u
+    if net >= minProfit and net >= minRoi * u then
+      local list, qty, cost = {}, 0, 0
+      for i = 1, k do list[i] = all[i]; qty, cost = qty + all[i].q, cost + all[i].price end
+      local profit = sell * (1 - CUT) * qty - cost
+      return { list = list, qty = qty, left = qty, cost = cost, sell = sell, hi = u, lo = all[1].unit, profit = profit,
+        roi = profit / cost, next = nxt }
+    end
+  end
+end
+
+-- the auctions of an item the game has, by our key (not ours; the cheapest first)
+local function readItem(itemKey)
+  local n = A.GetNumItemSearchResults and A.GetNumItemSearchResults(itemKey) or 0
+  if n == 0 then return nil end
+  local ok, info = pcall(A.GetItemKeyInfo, itemKey)
+  if not ok or type(info) ~= "table" then info = {} end
+  if info.isCommodity then return nil end
+  local fresh, any = {}, false
+  for i = 1, n do
+    local a = A.GetItemSearchResultInfo(itemKey, i)
+    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem and a.itemLink then
+      local key = NS.VariantKey(a.itemLink)
+      if key then
+        local f = fresh[key]
+        if not f then
+          f = { id = itemKey.itemID, itemKey = itemKey, link = a.itemLink, name = a.itemLink:match("%[(.-)%]"), tex = info.iconFileID,
+            quality = info.quality, all = {} }
+          fresh[key], any = f, true
+        end
+        local q = (a.quantity and a.quantity > 0) and a.quantity or 1
+        f.all[#f.all + 1] = { id = a.auctionID, price = a.buyoutAmount, q = q, unit = a.buyoutAmount / q }
+      end
+    end
+  end
+  for _, f in pairs(fresh) do table.sort(f.all, function(x, y) return x.unit < y.unit end) end
+  return any and fresh or nil
+end
+
+-- a deal into the list: under those of its search found before it; one row a key
+local function addDeal(key, f, v, how, res, conf, info)
+  local c = cur
+  local typeName, level, typeOrder = NS.ItemInfo(f.id)
+  local r = { key = key, itemKey = f.itemKey, rowKey = f.rowKey, all = f.all, worth = v, how = how, conf = conf, info = info, typeName = typeName, typeOrder = typeOrder, search = c.name:lower(),
+    at = time(), g = { id = f.id, link = f.link, name = f.name, tex = f.tex, quality = f.quality, reqLevel = level } }
+  for k, x in pairs(res) do r[k] = x end
+  for i = #deals, 1, -1 do
+    if deals[i].key == key then
+      if deals[i].search == r.search and not deals[i].old then deals[i] = r; if NS.Refresh then NS.Refresh() end; return end
+      table.remove(deals, i)
+      if i <= c.at then c.at = c.at - 1 end
+    end
+  end
+  if c.chain and chain then chain.found = chain.found + 1 end
+  c.at = c.at + 1
+  table.insert(deals, c.at, r)
+  c.deals = c.deals + 1
+  c.st.deals = c.deals
+  if NS.NoteDeal then NS.NoteDeal(key, r.sell, r.qty, r.cost) end
+  if NS.Refresh then NS.Refresh() end
+end
+
+-- the search ----------------------------------------------------------------------------------------------------------
+-- a new search: the list keeps the deals of other searches not bought or gone yet (greyed), the newest on top
+local function begin(name, sfx)
+  queue, inflight = {}, nil
+  -- a search of the player's own ends the sweep's run (not the answer to its last search, come late)
+  if chain and chain.now ~= name and chain.last ~= name then chain = nil end
+  local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0,
+    looked = 0, got = 0, timeout = 0, deals = 0, sample = {}, t0 = GetTime(), throttle = 0, busy = 0, more = 0, answers = {} }
+  cur = { name = name, sfx = sfx, state = "searching", seen = {}, st = st, deals = 0, total = 0, checked = 0, at = 0, chain = chain ~= nil }
+  local d = getDB()
+  if d then
+    d.liveDiag = st
+    if sfx then d.sfxLast = type(d.sfxLast) == "table" and d.sfxLast or {}; d.sfxLast[sfx] = time() end
+  end
+  local keep, lower = {}, name:lower()
+  for _, r in ipairs(deals) do
+    if r.search ~= lower and (r.left or r.qty) > 0 and r.list and r.list[1] and #keep < KEEP then r.old = true; keep[#keep + 1] = r end
+  end
+  deals = keep
+  if NS.Refresh then NS.Refresh() end
+end
+
+local function report()
+  local c = cur
+  if not c or c.state ~= "checking" then return end
+  c.state, c.done = "done", date("%H:%M")
+  c.st.secs = math.floor(GetTime() - (c.st.t0 or GetTime()) + 0.5)
+  -- a search of the suffix on the menu: the next ticked one goes there and in the search box
+  if c.sfx and not c.stepped and not c.failed and c.sfx == current() then
+    c.stepped = true
+    local nxt, d = nextOn(c.sfx), getDB()
+    if nxt and d then d.sfxAt = nxt; setBox(nxt) end
+  end
+  updateUI()
+end
+
+local sendNext
+sendNext = function()
+  if inflight or not ahOpen then return end
+  local c = cur
+  -- what it waits for, in db.liveDiag: busy (the Buy button searches), throttle (the game's), more (rows coming)
+  if busy() then if c then c.st.busy = c.st.busy + 1 end; C_Timer.After(1, sendNext); return end
+  if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then
+    if c then c.st.throttle = c.st.throttle + 0.2 end
+    C_Timer.After(0.2, sendNext)
+    return
+  end
+  if c and c.more and GetTime() - c.more < 5 and #queue == 0 then c.st.more = c.st.more + 0.5; C_Timer.After(0.5, sendNext); return end
+  local job = table.remove(queue, 1)
+  if not job then report(); return end
+  local order = Enum and Enum.AuctionHouseSortOrder
+  local ok = pcall(A.SendSearchQuery, job.itemKey, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true)
+  if not ok then
+    if c then c.checked = c.checked + 1 end
+    C_Timer.After(0.2, sendNext)
+    return
+  end
+  inflight, job.sent = job, GetTime()
+  if c then c.st.looked = c.st.looked + 1 end
+  C_Timer.After(POLL, function()
+    local n = inflight == job and A.GetNumItemSearchResults and A.GetNumItemSearchResults(job.itemKey) or 0
+    if n > 0 then NS.ItemAnswer(job.itemKey, "poll") end
+  end)
+  C_Timer.After(TIMEOUT, function()
+    if inflight == job then
+      inflight = nil
+      if c then
+        c.st.timeout, c.checked = c.st.timeout + 1, c.checked + 1
+        if #c.st.answers < 12 then c.st.answers[#c.st.answers + 1] = string.format("%d|-|%.1f", job.itemKey.itemID, GetTime() - job.sent) end
+      end
+      updateUI()
+      sendNext()
+    end
+  end)
+end
+
+local function searchSuffix(name)
+  name = name or current()
+  local ah = AuctionHouseFrame
+  if not name then return end
+  if not (ahOpen and ah and ah:IsShown()) then NS.SetStatus("Open the auction house first."); return end
+  if running() then return end
+  local d = getDB()
+  if d then d.sfxAt = name end
+  if ui and ui.panel then ui.panel:Hide() end
+  note = nil
+  begin(name, name)
+  local c = cur
+  -- sent when the game's throttle lets it (else the auction house may answer nothing), at most 3 s later
+  local function send(tries)
+    if cur ~= c or c.state ~= "searching" then return end
+    if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() and tries < 15 then
+      c.waiting = true
+      updateUI()
+      C_Timer.After(0.2, function() send(tries + 1) end)
+      return
+    end
+    c.waiting = nil
+    local ok = pcall(function()
+      if ah.SetDisplayMode and AuctionHouseFrameDisplayMode then ah:SetDisplayMode(AuctionHouseFrameDisplayMode.Buy) end
+      ah.SearchBar.SearchBox:SetText(name)
+      ah.SearchBar:StartSearch()
+    end)
+    if not ok then c.state, c.failed = "done", true end
+    C_Timer.After(SEARCH_WAIT, function()
+      if cur == c and c.state == "searching" then c.state, c.failed = "done", true; updateUI() end
+    end)
+    updateUI()
+  end
+  send(0)
+end
+NS.SearchSuffix = function(name) searchSuffix(name) end
+NS.StatusText = function() return statusText() end -- (for tests)
+
+-- the sweep ---------------------------------------------------------------------------------------------------------
+-- the ticked suffix not searched by this sweep yet with the most deals waiting by now: its score x the hours since it
+-- was searched
+local function nextSuffix(done)
+  local d, best, bs = getDB() or {}, nil, -1
+  local last, now = type(d.sfxLast) == "table" and d.sfxLast or {}, time()
+  for _, e in ipairs(suffixList()) do
+    if isOn(d, e) and not done[e[1]] then
+      local sc = (e[3] or 1) * (last[e[1]] and math.min(24, math.max(0, now - last[e[1]]) / 3600) or 24)
+      if sc > bs then best, bs = e[1], sc end
+    end
+  end
+  return best
+end
+
+local function endChain(text)
+  local ch = chain
+  chain = nil
+  if text then NS.SetStatus(text) else updateUI() end
+end
+
+-- the next search of the sweep, once the last is over (four times a second while it runs)
+local function chainStep()
+  local ch = chain
+  if not ch then return end
+  if not ahOpen then endChain(); return end
+  if running() or busy() then return end
+  if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
+  if ch.found > 0 then
+    endChain(string.format("|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %s.", ch.found, ch.found == 1 and "" or "s",
+      cur and cur.name or "?"))
+    return
+  end
+  if ch.left <= 0 then
+    endChain(string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
+    return
+  end
+  if GetTime() < (ch.wait or 0) then return end
+  local name = nextSuffix(ch.done)
+  if not name then
+    endChain(ch.i == 0 and "Tick the suffixes to sweep in the menu." or string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
+    return
+  end
+  ch.left, ch.i, ch.now, ch.last, ch.done[name] = ch.left - 1, ch.i + 1, name, name, true
+  searchSuffix(name)
+end
+
+-- the Sweep button
+local function startSweep()
+  if chain then return end
+  if not (ahOpen and AuctionHouseFrame and AuctionHouseFrame:IsShown()) then NS.SetStatus("Open the auction house first."); return end
+  local d, n = getDB() or {}, 0
+  for _, e in ipairs(suffixList()) do if isOn(d, e) then n = n + 1 end end
+  local ch = { left = n, i = 0, found = 0, done = {} }
+  chain = ch
+  if ui and ui.panel then ui.panel:Hide() end
+  local t
+  t = C_Timer.NewTicker(0.25, function() if chain ~= ch then t:Cancel() else chainStep() end end)
+  chainStep()
+  updateUI()
+end
+NS.Sweep = startSweep -- (for tests)
+NS.StopSweep = function() if chain then endChain("Sweep stopped.") end end
+NS.Sweeping = function() return chain end -- (for tests)
+NS.Deals = function() return deals end
+
+-- the result list of a search: the rows worth a look-up, the most promising first
+local function onBrowse(fresh)
+  local d = getDB()
+  if not d then return end
+  local ok, list = pcall(A.GetBrowseResults)
+  if not (ok and type(list) == "table") then return end
+  -- a new search (its text, from the query sent - SendBrowseQuery, hooked below): ours (the button), or one of the
+  -- player's own; a list that comes without one is the same search updated - only its new rows count
+  local text = fresh and asked or nil
+  if fresh then asked = nil end
+  if text == nil and not cur and fresh then text = boxText() end -- (no hook)
+  if text ~= nil and not (cur and cur.state == "searching" and text == cur.name:lower()) then
+    if text == "" then return end
+    local sfx
+    for _, e in ipairs(suffixList()) do if e[1]:lower() == text then sfx = e[1] end end
+    begin(sfx or text, sfx)
+  elseif not cur then return end
+  local c, st = cur, cur.st
+  local rows = {}
+  for _, res in ipairs(list) do
+    local k = res.itemKey
+    if type(k) == "table" and k.itemID and not c.seen[ikText(k)] then c.seen[ikText(k)] = true; rows[#rows + 1] = res end
+  end
+  if #rows == 0 and c.state ~= "searching" then return end
+  if #rows == 0 and #list == 0 then c.state, c.failed, c.done = "done", "empty", date("%H:%M"); updateUI(); return end
+  c.state = "checking"
+  d.sfxNameBy = type(d.sfxNameBy) == "table" and d.sfxNameBy or {}
+  local infos = {}
+  for i, res in ipairs(rows) do
+    local ok2, info = pcall(A.GetItemKeyInfo, res.itemKey)
+    infos[i] = ok2 and type(info) == "table" and info or {}
+    learnName(d.sfxNameBy, res.itemKey, suffixInName(infos[i].itemName))
+  end
+  for i, res in ipairs(rows) do
+    local k, info, price = res.itemKey, infos[i], res.minPrice or 0
+    st.rows = st.rows + 1
+    if #st.sample < 12 then
+      st.sample[#st.sample + 1] = string.format("%s|%s|%d|%d|%s", ikText(k), info.itemName or "?", price, res.totalQuantity or 0,
+        info.isCommodity and "commodity" or "")
+    end
+    if info.isCommodity or (k.battlePetSpeciesID or 0) > 0 or price <= 0 or notGear(k) then st.skip = st.skip + 1
+    else
+      local job = { itemKey = k, price = price, info = info }
+      if consider(d, job, st) then queue[#queue + 1] = job end
+    end
+  end
+  table.sort(queue, function(x, y) return x.rank < y.rank end)
+  while #queue > QUEUE_MAX do table.remove(queue) end
+  c.total = c.checked + #queue + (inflight and 1 or 0)
+  -- the rest of a long list
+  c.more = nil
+  if A.HasFullBrowseResults and A.RequestMoreBrowseResults and not A.HasFullBrowseResults() then
+    if pcall(A.RequestMoreBrowseResults) then c.more = GetTime() end
+  end
+  updateUI()
+  sendNext()
+end
+
+-- after a look-up taught a suffix: the rows still waiting without one, again
+local function resolveWaiting(d)
+  local c = cur
+  if not c then return end
+  for i = #queue, 1, -1 do
+    local job = queue[i]
+    if job.unknown then
+      job.unknown = nil
+      c.st.unknown = c.st.unknown - 1
+      if not consider(d, job, c.st) then table.remove(queue, i) end
+    end
+  end
+  table.sort(queue, function(x, y) return x.rank < y.rank end)
+  c.total = c.checked + #queue + (inflight and 1 or 0)
+end
+
+-- the auctions of the item looked up came
+local function onItem(itemKey, how)
+  if type(itemKey) ~= "table" then return end
+  local job, c, d = inflight, cur, getDB()
+  if not (job and c and job.itemKey.itemID == itemKey.itemID) then return end -- not ours
+  -- db.liveDiag.answers: item ID | how (event, added, poll; - none) | seconds
+  if #c.st.answers < 12 then c.st.answers[#c.st.answers + 1] = string.format("%d|%s|%.1f", itemKey.itemID, how or "?", GetTime() - (job.sent or GetTime())) end
+  local fresh = d and readItem(itemKey)
+  if fresh then
+    d.sfxNameBy = type(d.sfxNameBy) == "table" and d.sfxNameBy or {}
+    local taught = false
+    for key in pairs(fresh) do
+      if learnName(d.sfxNameBy, itemKey, NS.SuffixName and NS.SuffixName(key)) then taught = true end
+    end
+    local minProfit, minRoi = rules()
+    for key, f in pairs(fresh) do
+      local v, how, conf, info = NS.Value(key, f.id, f.name, f.quality, f.tex)
+      local capped
+      v, capped = capValue(key, v)
+      local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info))
+      if res then f.rowKey, res.capped = job.itemKey, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
+    end
+    if taught then resolveWaiting(d) end
+  end
+  c.st.got, c.checked = c.st.got + 1, c.checked + 1
+  inflight = nil
+  updateUI()
+  C_Timer.After(0.05, sendNext)
+end
+NS.ItemAnswer = onItem
+
+-- Min profit / Min ROI changed: the deals not bought from yet, judged again with what their search found
+NS.Rejudge = function()
+  local minProfit, minRoi = rules()
+  for i = #deals, 1, -1 do
+    local r = deals[i]
+    if not r.bought then
+      local res = r.all and judge(r.all, r.worth, minProfit, roiFor(minRoi, r.conf), maxCopies(r.info))
+      if res then
+        for k, x in pairs(res) do r[k] = x end
+      else
+        table.remove(deals, i)
+        if cur and i <= cur.at then cur.at = cur.at - 1 end
+      end
+    end
+  end
+end
+
+-- the bar: the suffix menu, the status line, Sweep
+NS.BuildSearchBar = function(win, page, buyX, buyW)
+  -- the menu on the left (a click on a suffix searches it), the status line, Sweep on the right above the Buy buttons
+  local pick = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+  pick:SetSize(134, 24); pick:SetPoint("TOPLEFT", 8, -30)
+  local sweepBtn = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+  sweepBtn:SetSize(buyW or 112, 24); sweepBtn:SetPoint("TOPLEFT", page, "TOPLEFT", buyX or 478, -30); sweepBtn:SetText("Sweep")
+  sweepBtn:SetScript("OnClick", function() if chain then NS.StopSweep() else startSweep() end end)
+  local arrow = pick:CreateTexture(nil, "OVERLAY")
+  arrow:SetSize(16, 16); arrow:SetPoint("RIGHT", -6, 0); arrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
+  local status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  status:SetPoint("LEFT", pick, "RIGHT", 10, 0); status:SetPoint("RIGHT", sweepBtn, "LEFT", -10, 0)
+  status:SetHeight(26); status:SetJustifyH("LEFT"); status:SetWordWrap(true) -- two lines at most
+  -- the menu: every suffix, ticked = searched in turn, a click on a name = search it next
+  local panel = CreateFrame("Frame", nil, page)
+  panel:SetFrameStrata("DIALOG"); panel:EnableMouse(true); panel:Hide()
+  panel:SetPoint("TOPLEFT", pick, "BOTTOMLEFT", 0, -2)
+  local edge = panel:CreateTexture(nil, "BACKGROUND", nil, -1)
+  edge:SetColorTexture(0.45, 0.38, 0.2, 1); edge:SetPoint("TOPLEFT", -1, 1); edge:SetPoint("BOTTOMRIGHT", 1, -1)
+  local bg = panel:CreateTexture(nil, "BACKGROUND", nil, 0)
+  bg:SetColorTexture(0.05, 0.05, 0.07, 0.98); bg:SetAllPoints()
+  local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+  hint:SetPoint("TOPLEFT", 10, -8)
+  hint:SetText("Click a suffix to search it now. Sweep searches the ticked ones in turn.")
+  panel.entries = {}
+  pick:SetScript("OnClick", function()
+    if panel:IsShown() then panel:Hide() else panel:Show(); fillPanel() end
+  end)
+  page:HookScript("OnHide", function() panel:Hide() end)
+  ui = { pick = pick, sweep = sweepBtn, status = status, page = page, panel = panel }
+  updateUI()
+end
+
+-- the text of every search sent (the auction house's own search box, ours): a new search starts with it
+if hooksecurefunc and A and A.SendBrowseQuery then
+  hooksecurefunc(A, "SendBrowseQuery", function(q)
+    asked = type(q) == "table" and type(q.searchString) == "string" and q.searchString:lower():match("^%s*(.-)%s*$") or ""
+  end)
+end
+
+local ev = CreateFrame("Frame")
+for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
+  "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "AUCTION_HOUSE_BROWSE_FAILURE", "ITEM_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_ADDED",
+  "PLAYER_LOGIN" }) do
+  pcall(ev.RegisterEvent, ev, e)
+end
+ev:SetScript("OnEvent", function(_, e, a1)
+  if e == "PLAYER_LOGIN" then
+    -- what earlier versions kept and nothing reads any more
+    local d = getDB()
+    if d then
+      d.sfxAdd, d.sfxDrop, d.sfxKeys, d.liveOnly, d.live, d.liveSeen, d.liveLoaded = nil, nil, nil, nil, nil, nil, nil
+      d.top, d.showLeft, d.sort = nil, nil, nil
+    end
+    return
+  end
+  A = A or C_AuctionHouse
+  if not A then return end
+  if e == "AUCTION_HOUSE_SHOW" then ahOpen = true; updateUI()
+  elseif e == "AUCTION_HOUSE_CLOSED" then
+    ahOpen, queue, inflight, chain = false, {}, nil, nil
+    if running() then cur.state, cur.done = "done", date("%H:%M") end
+    updateUI()
+  else
+    ahOpen = true -- these come only while it is open (also when it was open before a /reload)
+    if e == "AUCTION_HOUSE_BROWSE_FAILURE" then
+      asked = nil
+      if cur and cur.state == "searching" then cur.state, cur.failed, cur.done = "done", true, date("%H:%M"); updateUI() end
+    elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then onBrowse(true)
+    elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then onBrowse(false)
+    else onItem(a1, e == "ITEM_SEARCH_RESULTS_ADDED" and "added" or "event") end
+  end
+end)

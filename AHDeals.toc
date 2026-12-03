@@ -1,0 +1,15 @@
+## Interface: 16001
+## Title: AHDeals
+## Notes: Finds auctions listed far below the rest of the market (buy and resell).
+## Version: 0.1
+## SavedVariables: AHDealsDB
+
+Wanted.lua
+Market.lua
+Prices.lua
+Demand.lua
+Turnover.lua
+AHDeals.lua
+Sell.lua
+Search.lua
+Record.lua

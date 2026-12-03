@@ -1,0 +1,2 @@
+# LF in the working copy too (the files are written and patched with LF)
+* text=auto eol=lf
