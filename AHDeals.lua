@@ -10,8 +10,7 @@ local ADDON, NS = ...
 -- them again just under the next price s = p[k+1] - the only price that sells at once, as everything cheaper is gone.
 --   profit(k) = Q * s * 0.95 - C          (5 % auction house cut)        ROI(k) = profit / C
 -- A cut k counts when
---   * profit(k) >= "Min profit" (the box under the list) and ROI(k) >= db.minRoi (100 % = the money doubles; a saved
---     setting without a box since 3.12.2026)
+--   * profit(k) >= "Min profit" and ROI(k) >= "Min ROI %" (the boxes under the list; 100 % = the money doubles)
 --   * the price s is carried by a market: within s .. 2s there are at least 3 auctions, of more than one seller,
 --     with at least 3 x the units bought (so the flip is a small part of what is listed around the sell price)
 --   * s is at most 1.25 x the usual price of earlier scans, when there is one (a market listed high as bait)
@@ -2589,6 +2588,9 @@ local function buildWindow()
   setting("Min profit (g)", 12, 44,
     function() return tostring(db.minProfit / 10000) end,
     function(v) db.minProfit = math.max(0, math.floor(v * 10000 + 0.5)) end)
+  setting("Min ROI %", 160, 40,
+    function() return tostring(db.minRoi) end,
+    function(v) db.minRoi = math.max(0, math.floor(v + 0.5)) end)
   win.scan = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
   win.scan:SetSize(110, 22); win.scan:SetPoint("BOTTOMRIGHT", -10, 9); win.scan:SetText("Scan")
   win.scan:SetScript("OnClick", startScan)
