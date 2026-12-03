@@ -230,7 +230,14 @@ local function itemMeta(id)
     name, quality, level, sell = r[1], tonumber(r[3]), tonumber(r[5]), tonumber(r[11])
   end
   if level and level <= 0 then level = nil end
-  if name then metaCache[id] = { kind, level, sell, slot, quality } end
+  if name then
+    metaCache[id] = { kind, level, sell, slot, quality }
+    -- what a vendor pays, kept for the tools (db.vendor[item id] - ahdata.py: the floor under an item's price, 3.12.2026)
+    if db and sell and sell > 0 then
+      if type(db.vendor) ~= "table" then db.vendor = {} end
+      db.vendor[id] = sell
+    end
+  end
   return kind, level, sell, slot, quality
 end
 -- the type shown in the list ("Ring", "Plate Head", "1h Sword", "Trade Goods") and its place when sorted by type

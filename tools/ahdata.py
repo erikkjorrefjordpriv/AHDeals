@@ -10,16 +10,21 @@ Filled by archive.py each time the game writes its saved variables (and by hand:
   own       our own auctions in a scan (t, key, price each, time band) - from 1.12.2026 the addon keeps them in the
             scan file (7th field) instead of leaving them out; they tell whether the scans miss auctions
   items     key ("itemID:" or "itemID::suffixID"), name, sfx ("the Bandit"), kind, slot, req (required level),
-            quality, stats ("agi=9.00,str=9.00", Demand.lua D.Points - "-": none), link
+            quality, stats ("agi=9.00,str=9.00", Demand.lua D.Points - "-": none), link, vendor (what a vendor pays,
+            copper - db.vendor by item ID, from 3.12.2026; null: not seen)
   prices    an item's auctions (id, see ids) from scan t on, until its next row - a row only when they changed (2/3 of
             them stay the same from scan to scan): n (units, 0 = none left), lo, p25, med, hi (copper per unit); the
             view price has the key in place of the id; prices_at(t) gives every item as it was at scan t
   log       our own: kind (P posted, S sold, E expired, C cancelled, B bought), t, key, name, qty, a, b, c, mail (when the
-            mail runs out), chance, ratio, plan (B: what the deal promised, see below); seq tells apart entries that are
-            otherwise the same; auction = the auctionID (P once made, X). X = sold, seen in our own auctions an
-            hour before its mail (S): a = price each. P from 3.12.2026: left = the seconds it had left when first
-            seen among our own auctions (its real duration), ctx = "cheapest|usual|value|how|confidence|deposit 2h/8h/24h|
-            chance" at the post (chance: the sell model's, from 3.12.2026)
+            mail runs out: the time it was read + its days left), chance, ratio, plan (B: what the deal promised, see
+            below); seq tells apart entries that are otherwise the same; auction = the auctionID (P once made, X).
+            t is when it was logged - for S/E/B/C when the mail was read, 1-10 h after; ev = when it happened: mail -
+            30 days for those (S the sale: its mail comes an hour later, X sees it 0-59 min after; E run out, B bought,
+            C taken back), else t (generated from mail and t, 3.12.2026). X = sold, seen in our own auctions an
+            hour before its mail (S), one per auction (the earliest; a unique index): a = price each. P from
+            3.12.2026: left = the seconds it had left when first seen among our own auctions (its real duration),
+            ctx = "cheapest|usual|value|how|confidence|deposit 2h/8h/24h|chance" at the post (chance: the sell
+            model's, from 3.12.2026)
   deals    what the rules made of each scan: t (scan), key, why (kept, alts, subs, stale, vendor, lowered-...; "?" at
             the end: the item's stats were not known), name, kindslot, req, buy (each), sell, allowed (the price the
             alternatives allow), n (alternatives), alts ("name=price;..."), from the game's db.leftDiag
@@ -29,6 +34,10 @@ Filled by archive.py each time the game writes its saved variables (and by hand:
             qty, left (I: time band 0 short .. 3 very long; C: seconds), flags (m ours, a our account's), owners
             ("a/b", "+n" = that many more the game did not name)
   (Wanted.lua in the addon: the gear without stats here - the game fills them in after the next login)
+  vals      the addon's price list (db.values / db.valueInfo) at each write of the saved variables, from 3.12.2026:
+            key, t (the file's time), value (copper), info (valueOf's "how|index|..."; "?" first: to be worked out
+            again) - a row only when they changed, value null: no longer in the list; values_at(t) gives the list as
+            it was at t (the history the sell model is fit against)
   flips     made again each time from log: one row per unit bought - key, name, bought (time), cost, the plan's sell /
             path / chance / alternatives, then sold (time) and paid / net (after the cut), expired (times), outcome
             (sold, unsold = came back and not sold, open)
@@ -38,6 +47,7 @@ plan (log.plan / flips): "when|scan|sell|path|units|cost|chance|alternatives|pri
 Use:   python ahdata.py              update from the saved variables and the scan files
        python ahdata.py flips        a summary of the flips
        import ahdata; db = ahdata.connect(); ahdata.auctions(t) -> {key: [unit prices]} of one scan (from its file)
+       ahdata.prices_at(t), ahdata.values_at(t): the market, the price list as they were at t
 """
 import glob, gzip, os, re, sqlite3, statistics, sys, time
 from collections import defaultdict, deque
@@ -72,12 +82,14 @@ create index if not exists searches_item on searches (item, t);
 create table if not exists flips (key text, name text, bought integer, cost real, plan_sell integer, plan_path text,
   plan_chance real, plan_alts integer, plan_allowed integer, sold integer, paid real, net real, expired integer,
   outcome text);
+create table if not exists vals (key text, t integer, value integer, info text, primary key (key, t)) without rowid;
 '''
+MAIL_DAYS = 30  # an auction house mail runs out 30 days after the event (a sale's mail comes an hour later, the same 30)
 
 
 def connect():
     os.makedirs(dest, exist_ok=True)
-    db = sqlite3.connect(DB)
+    db = sqlite3.connect(DB, timeout=60)  # the archive may be writing
     db.executescript(SCHEMA)
     cols = [r[1] for r in db.execute('pragma table_info(log)')]
     if 'auction' not in cols:
@@ -88,6 +100,20 @@ def connect():
         db.execute('alter table log add column left integer')
     if 'ctx' not in cols:
         db.execute('alter table log add column ctx text')
+    # ev (3.12.2026): when it happened - t is when the mail was read (1-10 h later); a generated column, so that
+    # inserts without it (an archive started before) still fit
+    if 'ev' not in [r[1] for r in db.execute('pragma table_xinfo(log)')]:
+        db.execute("alter table log add column ev integer generated always as (case when kind in ('S', 'E', 'B', 'C') "
+                   "and mail > 0 then mail - %d else t end) virtual" % (MAIL_DAYS * DAY))
+    # X (3.12.2026): one per auction - it was logged again each time the sale was seen (138 rows): the earliest stays
+    if not db.execute("select 1 from sqlite_master where name = 'log_x'").fetchone():
+        with db:
+            db.execute("delete from log where kind = 'X' and auction is not null and exists (select 1 from log o where "
+                       "o.kind = 'X' and o.realm is log.realm and o.auction = log.auction and "
+                       "(o.t < log.t or (o.t = log.t and o.rowid < log.rowid)))")
+            db.execute("create unique index log_x on log (realm, auction) where kind = 'X'")
+    if 'vendor' not in [r[1] for r in db.execute('pragma table_info(items)')]:
+        db.execute('alter table items add column vendor integer')  # 3.12.2026: what a vendor pays (db.vendor)
     return db
 
 
@@ -147,9 +173,20 @@ def walk(path, wanted):
 
 def read_sv(path):
     log, stats, deals, scan_t, searches = defaultdict(dict), {}, defaultdict(list), {}, []
-    for keys, key, v in walk(path, [('log',), ('stats',), ('snapshot',), ('pending',), ('searches',)]):
+    values, info, vendor = {}, {}, {}
+    for keys, key, v in walk(path, [('log',), ('stats',), ('snapshot',), ('pending',), ('searches',), ('values',),
+                                    ('valueInfo',), ('vendor',)]):
         if keys[0] == 'searches' and len(keys) == 2 and isinstance(v, str):
             searches.append((keys[1], v))
+        elif keys[0] == 'values' and len(keys) == 2:
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:  # false: not known
+                values[key] = int(v)
+        elif keys[0] == 'valueInfo' and len(keys) == 2:
+            info[key] = v if isinstance(v, str) else None
+        elif keys == ('vendor',):
+            m = re.match(r'^(\d+)', str(key))
+            if m and isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                vendor[int(m.group(1))] = int(v)
         elif keys[0] == 'log' and len(keys) == 3:
             log[(keys[1], keys[2])][key] = v
         elif keys == ('stats',):
@@ -161,7 +198,8 @@ def read_sv(path):
         elif keys[-1:] == ('deals',):
             deals[keys[:-1]].append(v)
     by_t = {scan_t[k]: lines for k, lines in deals.items() if k in scan_t}
-    return log, stats, by_t, searches
+    vals = {k: (v, info.get(k)) for k, v in values.items()}
+    return log, stats, by_t, searches, vals, vendor
 
 
 def search_rows(realm, line):
@@ -191,9 +229,10 @@ UNIT = re.compile(r'(\d+)x(\d+)')
 AUCTION = re.compile(r'(\d+(?:\.\d+)?)x(\d+)(?:~(\d))?(?:@(\d+))?')
 
 
-def scan_auctions(path):
+def scan_auctions(path, own=False):
     """every auction of a scan file: t, {key: [(price per unit, count, time left band or 0, seller or None)]} (the field
-    of prices only, not our own or the bids)"""
+    of prices only, not the bids; own: our own auctions too, the 7th field, seller None - from 1.12.2026 they are only
+    there, 3.12.2026)"""
     out, t, sellers = {}, None, []
     with gzip.open(path, 'rt', encoding='utf-8') as f:
         for ln in f:
@@ -208,10 +247,13 @@ def scan_auctions(path):
                 continue
             key, rest = ln.rstrip('\n').split('\t', 1)
             p = rest.split('|')
-            if len(p) < 4 or not p[3]:
+            fields = [p[3]] if len(p) > 3 and p[3] else []
+            if own and len(p) > 6 and p[6]:
+                fields.append(p[6])
+            if not fields:
                 continue
             l = []
-            for m in AUCTION.finditer(p[3]):
+            for m in (m for fl in fields for m in AUCTION.finditer(fl)):
                 k = int(m.group(4)) if m.group(4) else 0
                 l.append((float(m.group(1)), int(m.group(2)), int(m.group(3) or 0),
                           sellers[k - 1] if 0 < k <= len(sellers) else None))
@@ -324,11 +366,39 @@ def add_scans(db):
     return new
 
 
+def add_vals(db, t, vals):
+    """the price list as written at t, into vals: a row per key whose value or info changed, (key, t, null, null) for
+    a key it no longer has; a write no newer than the newest kept is left out. Returns the rows added"""
+    newest = db.execute('select max(t) from vals').fetchone()[0]
+    if not vals or (newest is not None and t <= newest):
+        return 0
+    last = {k: (v, i) for k, v, i in db.execute(
+        'select key, value, info from (select *, row_number() over (partition by key order by t desc) rn from vals) '
+        'where rn = 1')}
+    rows = [(k, t, v, i) for k, (v, i) in vals.items() if last.get(k) != (v, i)]
+    rows += [(k, t, None, None) for k, (v, _) in last.items() if v is not None and k not in vals]
+    db.executemany('insert or replace into vals values (?,?,?,?)', rows)
+    return len(rows)
+
+
+def values_at(t, db=None):
+    """{key: (value, info)}: the addon's price list (db.values / db.valueInfo) as last written at or before t"""
+    db = db or connect()
+    return {k: (v, i) for k, v, i in db.execute(
+        'select key, value, info from (select *, row_number() over (partition by key order by t desc) rn '
+        'from vals where t <= ?) where rn = 1 and value is not null', (t,))}
+
+
 def add_sv(db, path):
-    log, stats, deals, searches = read_sv(path)
+    log, stats, deals, searches, vals, vendor = read_sv(path)
     db.executemany('insert or ignore into searches values (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                    [r for realm, line in searches for r in search_rows(realm, line)])
     db.executemany('update items set stats = ? where key = ?', [(v, k) for k, v in stats.items()])
+    add_vals(db, int(os.path.getmtime(path)), vals)
+    if vendor:  # by item ID, onto each of its keys
+        db.executemany('update items set vendor = ? where key = ?', [
+            (vendor[int(k.split(':')[0])], k) for k, old in db.execute('select key, vendor from items')
+            if k.split(':')[0].isdigit() and vendor.get(int(k.split(':')[0]), old) != old])
     seq = defaultdict(int)
     rows = []
     for (realm, i) in sorted(log, key=lambda x: (x[0], x[1])):
@@ -340,7 +410,7 @@ def add_sv(db, path):
                      g(14), g(15)))
     db.executemany('insert or ignore into log values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
     # an auctionID comes later than the entry (the post is logged first): fill it in
-    db.executemany('update log set auction = ? where realm = ? and kind = ? and t = ? and name is ? and a is ? and qty is ? '
+    db.executemany('update or ignore log set auction = ? where realm = ? and kind = ? and t = ? and name is ? and a is ? and qty is ? '
                    'and seq = ? and auction is null', [(r[14], r[0], r[1], r[2], r[4], r[6], r[5], r[13]) for r in rows if r[14]])
     db.executemany('update log set left = ? where realm = ? and kind = ? and t = ? and name is ? and a is ? and qty is ? '
                    'and seq = ? and left is null', [(r[15], r[0], r[1], r[2], r[4], r[6], r[5], r[13]) for r in rows if r[15]])
@@ -364,14 +434,12 @@ def add_sv(db, path):
 def make_flips(db):
     """each unit bought, matched with the next sale of that item (by key, else by name), first in first out"""
     db.execute('delete from flips')
-    log = db.execute('select kind, t, key, name, qty, a, c, mail, plan from log order by t, seq').fetchall()
-    # a mail's own time is when it came (runs out - 30 days); X has its time: sort by when it happened
-    log.sort(key=lambda e: (e[7] - 30 * DAY) if e[0] in ('S', 'B', 'E', 'C') and e[7] else e[1])
+    # sorted by when it happened (ev: a mail's event, its run-out time - 30 days; X has its time)
+    log = db.execute('select kind, t, key, name, qty, a, c, ev, plan from log order by ev, t, seq').fetchall()
     open_, seen_x = defaultdict(deque), defaultdict(deque)
     rows = []
-    for kind, t, key, name, qty, a, c, mail, plan in log:
+    for kind, t, key, name, qty, a, c, at, plan in log:
         qty = qty or 1
-        at = (mail - 30 * DAY) if mail else t  # the mail runs out 30 days after it came
         if kind == 'B':
             pl = (plan or '').split('|')
             pv = lambda i, f: f(pl[i]) if len(pl) > i and pl[i] not in ('', '?') else None
