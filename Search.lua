@@ -22,9 +22,8 @@ local ADDON, NS = ...
 -- default when above 0), then the index.
 -- Sweep (the button by the menu): a search as Search does, going on to the next ticked suffix until one finds deals or
 -- each ticked one was searched once; Stop, a search of the player's own or the auction house closing ends it. Nothing
--- is searched that a click did not start (as Auctionator: one click, several searches). Its next suffix: the ticked one
--- with the most deals waiting by now - its score (deals a day) x the hours since it was searched (db.sfxLast, at most
--- 24; never = 24): one searched a moment ago has nothing new.
+-- is searched that a click did not start (as Auctionator: one click, several searches). It searches what Search would:
+-- the suffix on the menu, then the next ticked one round the menu - the next Sweep goes on where the last one stopped.
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -402,7 +401,6 @@ local function begin(name, sfx)
   local d = getDB()
   if d then
     d.liveDiag = st
-    if sfx then d.sfxLast = type(d.sfxLast) == "table" and d.sfxLast or {}; d.sfxLast[sfx] = time() end
   end
   local keep, lower = {}, name:lower()
   for _, r in ipairs(deals) do
@@ -505,18 +503,15 @@ NS.SearchSuffix = function(name) searchSuffix(name) end
 NS.StatusText = function() return statusText() end -- (for tests)
 
 -- the sweep ---------------------------------------------------------------------------------------------------------
--- the ticked suffix not searched by this sweep yet with the most deals waiting by now: its score x the hours since it
--- was searched
+-- the suffix on the menu, or the next ticked one round the menu not searched by this sweep yet (nil: all were)
 local function nextSuffix(done)
-  local d, best, bs = getDB() or {}, nil, -1
-  local last, now = type(d.sfxLast) == "table" and d.sfxLast or {}, time()
-  for _, e in ipairs(suffixList()) do
-    if isOn(d, e) and not done[e[1]] then
-      local sc = (e[3] or 1) * (last[e[1]] and math.min(24, math.max(0, now - last[e[1]]) / 3600) or 24)
-      if sc > bs then best, bs = e[1], sc end
-    end
+  local name, list = current()
+  for _ = 0, #list do
+    if not name or not done[name] then return name end
+    local nx = nextOn(name)
+    if not nx or nx == name then return nil end
+    name = nx
   end
-  return best
 end
 
 local function endChain(text)
@@ -556,7 +551,8 @@ local function startSweep()
   if chain then return end
   if not (ahOpen and AuctionHouseFrame and AuctionHouseFrame:IsShown()) then NS.SetStatus("Open the auction house first."); return end
   local d, n = getDB() or {}, 0
-  for _, e in ipairs(suffixList()) do if isOn(d, e) then n = n + 1 end end
+  local now = current()
+  for _, e in ipairs(suffixList()) do if isOn(d, e) or e[1] == now then n = n + 1 end end
   local ch = { left = n, i = 0, found = 0, done = {} }
   chain = ch
   if ui and ui.panel then ui.panel:Hide() end
