@@ -11,18 +11,22 @@ local ADDON, NS = ...
 --   2. nothing listed: the worth
 --   3. held back (red) when the lowest buyout is far below the worth (SELL_GUARD) - wait for that one to go - or when
 --      a vendor pays about as much
+--   4. not looked up yet (unchecked rows, no fresh scan): its worth, in grey - looked up when checked, before posting
 --   then down to 80 % of the worth when the sell model says a faster sale pays for it, and the duration
 --   that pays the most (always: 3.12.2026) (NS.BestPost: the chance it sells against the deposits and the waiting); the row
 --   shows the chance it sells in that post
 --   A price typed into the gold / silver / copper boxes for the selected row overrules all of it; "Post selected"
 --   posts that one row for the price in the boxes.
 -- Stackable goods go up as one auction with everything in the bags, other items one at a time.
+-- A post the game did not take (no change in the bags within TIMEOUT - "auction house busy" and the like) stays ready:
+-- the next "Post next" tries it again, held back after POST_TRIES.
 
 local S = {}
 NS.Sell = S
 
 local ROWS, ROW_H, WIDTH = 14, 20, 600
 local FRESH, TIMEOUT = 60, 5
+local POST_TRIES = 3 -- posts the game did not take before the row is held back
 local SCAN_FRESH = 30 * 60 -- s: the latest scan's lowest price stands in for a look-up until it is this old
 local GUARD = NS.P and NS.P.SELL_GUARD or 0.7 -- (AHDeals.lua PRM)
 -- the game offers 2, 8 and 24 hours (1, 2, 3)
@@ -82,7 +86,7 @@ end
 
 -- the price of a row from what is known about it
 local function decide(key, st)
-  st.note = nil
+  st.note, st.prov = nil, nil
   st.odds, st.hours = nil, nil
   if st.manual then st.price, st.src, st.status = st.manual, "typed in", "ready"; return end
   -- the value of the Deals page: our sales and unsold, the API's, the scans, its suffix and the alternatives in one
@@ -104,7 +108,10 @@ local function decide(key, st)
     elseif worth and under > worth then
       st.price, st.src, st.status = math.max(1, math.floor(worth)), "worth (under the cheapest)", "ready"
     else st.price, st.src, st.status = under, lowest, "ready" end
-  elseif not (st.liveT or st.scanT) then st.price, st.src, st.status = nil, nil, nil -- not looked up yet
+  elseif not (st.liveT or st.scanT) then
+    -- not looked up yet: its worth for now (never posted at that - "Post next" looks it up first)
+    st.price, st.src, st.status = worth and math.max(1, math.floor(worth)) or nil, worth and "worth - not looked up yet", nil
+    st.prov = worth and true or nil
   elseif worth then st.price, st.src, st.status = math.max(1, math.floor(worth)), "worth (none listed)", "ready"
   else st.price, st.src, st.status, st.note = nil, nil, "hold", "not known - type a price" end
   -- the price (the one above or down to 80 % of the worth) and the duration with the most expected (NS.BestPost)
@@ -132,6 +139,7 @@ local function decide(key, st)
 end
 
 S.Decide = decide -- (for tests)
+S.Items = function() return items end -- (for tests)
 
 local function rebuild()
   local byKey, list = {}, {}
@@ -157,11 +165,11 @@ local function rebuild()
   -- what left the bags while "posting" was posted
   for key, st in pairs(state) do
     local it = byKey[key]
-    if st.status == "posting" and (not it or it.count < (st.postCount or 0)) then
+    if (st.status == "posting" or st.postLate) and (not it or it.count < (st.postCount or 0)) then
       NS.Log("P", key, st.link and st.link:match("%[(.-)%]"), st.postQty, st.postPrice, st.postHours, st.postDeposit, nil, st.postChance, st.postRatio, nil,
         st.postCtx)
       if NS.SaveStats then NS.SaveStats(key, st.link) end
-      st.status = nil
+      st.status, st.postLate, st.postFails = nil, nil, nil
       if it then decide(key, st) end
     end
     if not it then
@@ -187,6 +195,8 @@ local function rebuild()
         decide(it.key, st)
       end
     end
+    -- nothing to go by yet: its worth for now
+    if not st.liveT and not st.scanT and not st.status and not st.prov and not st.manual then decide(it.key, st) end
   end
   table.sort(list, function(a, b)
     if a.st.deal ~= b.st.deal then return a.st.deal end
@@ -275,7 +285,11 @@ local function tick()
   for _, it in ipairs(items) do
     local st = it.st
     if st.status == "posting" then
-      if now - st.postT > TIMEOUT then st.status, st.note = "hold", "not posted - see the game's message"; dirty = true
+      if now - st.postT > TIMEOUT then
+        -- the game did not take it (the bags did not change): the next "Post next" tries again
+        st.postFails, st.postLate, dirty = (st.postFails or 0) + 1, true, true
+        if st.postFails >= POST_TRIES then st.status, st.note = "hold", "not posted " .. st.postFails .. " times - see the game's message"
+        else st.status = "ready" end
       else posting = true end
     end
   end
@@ -411,10 +425,12 @@ local function info(st)
   if st.status == "searching" then return "|cffa0a0a0looking up the price...|r" end
   if st.status == "hold" then return "|cffff4040" .. (st.note or "held back") .. "|r" end
   if st.status == "ready" then
-    return (st.checked and "|cff40ff40" or "|cff808080") .. (st.src or "") .. "|r"
+    return (st.postFails and "|cffffa040not posted - Post next tries again|r  " or "")
+      .. (st.checked and "|cff40ff40" or "|cff808080") .. (st.src or "") .. "|r"
       .. (st.odds and string.format(" |cffa0a0a0%d%% in %d h|r", math.floor(st.odds * 100 + 0.5), st.hours or 24) or "")
       .. (st.hist and st.hist.since > 0 and string.format(" |cffff8040(unsold %dx)|r", st.hist.since) or "")
   end
+  if st.prov then return "|cff808080" .. st.src .. (st.checked and ahOpen and " - looking it up soon" or "") .. "|r" end
   if st.checked then return ahOpen and "|cffa0a0a0waiting...|r" or "" end
   return ""
 end
