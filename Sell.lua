@@ -93,7 +93,7 @@ end
 
 -- the price of a row from what is known about it
 local function decide(key, st)
-  st.note, st.prov = nil, nil
+  st.note, st.prov, st.arm = nil, nil, nil
   st.odds, st.hours = nil, nil
   if st.manual then st.price, st.src, st.status = st.manual, "typed in", "ready"; return end
   -- the value of the Deals page: our sales and unsold, the API's, the scans, its suffix and the alternatives in one
@@ -113,11 +113,12 @@ local function decide(key, st)
   end
   -- the one sell analysis, as the Buy page judged it (NS.SellPlan): the price and duration with the most expected
   local db = NS.DB()
+  -- (first: none of ours ran out since its last sale - the sell test's higher price is for a first post only)
   local plan = NS.SellPlan and NS.SellPlan(key, worth, info, st.live, st.liveN, st.vendor, st.id,
-    db.duration ~= 4 and { HOURS[db.duration or 2] } or nil)
+    db.duration ~= 4 and { HOURS[db.duration or 2] } or nil, not (st.hist and (st.hist.since or 0) > 0))
   if not plan then st.price, st.src, st.status, st.note = nil, nil, "hold", "not known - type a price"; return end
   st.worth = plan.worth
-  st.price, st.hours, st.odds, st.status = plan.price, plan.hours, plan.odds, "ready"
+  st.price, st.hours, st.odds, st.status, st.arm = plan.price, plan.hours, plan.odds, "ready", plan.arm
   if plan.status == "guard" then
     -- far under its worth: that one is a deal, soon bought (1.12.2026: ours under 0.7 x the usual price sold no more
     -- often) - wait for it to go
@@ -125,6 +126,9 @@ local function decide(key, st)
     st.note = "the cheapest (" .. money(st.live) .. ") is far below its worth (" .. money(plan.worth) .. ") - wait for it to go"
   elseif plan.src == "faster" then
     st.src = string.format("%d%% of its worth (sells faster)", math.floor(100 * plan.price / plan.worth + 0.5))
+  elseif plan.src == "test" then
+    st.src = string.format("test: %d%% of its worth, under the cheapest (%s)", math.floor(100 * plan.price / plan.worth + 0.5),
+      money(st.live))
   elseif plan.src == "worth" then st.src = "worth (under the cheapest)"
   elseif plan.src == "none" then st.src = "worth (none listed)"
   else st.src = lowest end
@@ -407,7 +411,7 @@ local function post(it, price)
     end
     local function n(x) return x and tostring(math.floor(x + 0.5)) or "" end
     return table.concat({ n(st.live), n(st.fair), n(v), how or "", conf or "", table.concat(deps, "/"),
-      st.odds and string.format("%.2f", st.odds) or "" }, "|")
+      st.odds and string.format("%.2f", st.odds) or "", st.arm or "" }, "|")
   end)
   st.postCtx = okc and ctx or nil
   if it.commodity then

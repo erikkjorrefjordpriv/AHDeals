@@ -78,6 +78,9 @@ local PRM = {
   -- posts that run out (posted again each time) and SELL_TEMPO of the price per day until it sells (a little lower
   -- for a faster sale); one that ran out goes up again at the next round of posting, SELL_GAP hours on at the soonest
   SELL_TEMPO = 0.1, SELL_GAP = 8,
+  -- the sell test (NS.SellPlan, tools/selltest.py): a first post with the cheapest other SELL_TEST_GAP x its worth and
+  -- more goes, in half of the cases (by key and day), at SELL_TEST_X x its worth (still under the cheapest); 1: off
+  SELL_TEST_X = 1.1, SELL_TEST_GAP = 1.1,
   -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
   -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
   VALUE_X = 1,
@@ -2549,14 +2552,26 @@ end
 -- { worth, capped, top (the price to start from), price, hours, odds, e (what a unit brings, expected: after the cut,
 -- the deposits of the posts that run out and the waiting), status "ready" / "guard" (the cheapest far under the worth:
 -- a deal, soon bought - wait for it to go) / "vendor" (a vendor pays about as much), src "lowest" / "worth" / "none" /
--- "faster" (under the cheapest, to sell sooner) }
+-- "faster" (under the cheapest, to sell sooner) / "test" (the sell test's higher price), arm (the sell test: "A" as
+-- before, "B" the higher price; nil: not in it) }
+-- first: the first post of it since its last sale (none of ours ran out since - the Sell page; nil: the Buy page,
+-- never in the test: a deal is judged at the plain price)
+-- The sell test (5.12.2026): our posts at the worth sold 65 % a post, at 1.1 x 45 %, 1.2 x 33 % - over the worth less
+-- each post brings; but with the cheapest other 1.1 x ours and more (42 % of our posts at the worth) 68 % sold, 21 %
+-- within 2 h, and of higher prices there it was not known (19 posts). Half of those first posts (by key and day:
+-- NS.SellArm) go at SELL_TEST_X x the worth; the log keeps the arm (ctx), tools/selltest.py compares the two.
+NS.SellArm = function(key)
+  local h = 0
+  for i = 1, #key do h = (h * 31 + key:byte(i)) % 1000003 end
+  return (h + math.floor(time() / 86400)) % 2 == 0 and "B" or "A"
+end
 NS.FAIR_CAP = 1.2
 function NS.CapWorth(key, v)
   local f = key and v and NS.MarketFair and NS.MarketFair(key)
   if f and f > 0 and v > NS.FAIR_CAP * f then return f, true end
   return v, false
 end
-function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs)
+function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first)
   if not worth or worth <= 0 then return nil end
   local r = {}
   r.worth, r.capped = NS.CapWorth(key, worth)
@@ -2586,6 +2601,15 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs)
   if vendor and vendor > 0 then
     if r.status == "ready" and r.price * 0.95 < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor" end
     r.e = math.max(r.e, vendor)
+  end
+  if first and r.status == "ready" and (PRM.SELL_TEST_X or 1) > 1 and cheapest and cheapest >= worth * PRM.SELL_TEST_GAP then
+    local p = math.max(1, math.min(math.floor(cheapest), math.floor(worth * PRM.SELL_TEST_X)))
+    r.arm = p > r.price and NS.SellArm(key) or nil
+    if r.arm == "B" then
+      local q = NS.SellOdds(info, { copies = copies, price = p, worth = worth, cheapest = cheapest, hours = r.hours,
+        x = NS.ValueX(key, id) })
+      r.price, r.src, r.odds = p, "test", q or r.odds
+    end
   end
   return r
 end

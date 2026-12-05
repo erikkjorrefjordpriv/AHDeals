@@ -23,8 +23,8 @@ Filled by archive.py each time the game writes its saved variables (and by hand:
             C taken back), else t (generated from mail and t, 3.12.2026). X = sold, seen in our own auctions an
             hour before its mail (S), one per auction (the earliest; a unique index): a = price each. P from
             3.12.2026: left = the seconds it had left when first seen among our own auctions (its real duration),
-            ctx = "cheapest|usual|value|how|confidence|deposit 2h/8h/24h|chance" at the post (chance: the sell
-            model's, from 3.12.2026)
+            ctx = "cheapest|usual|value|how|confidence|deposit 2h/8h/24h|chance|arm" at the post (chance: the sell
+            model's, from 3.12.2026; arm: the sell test's, A / B, from 5.12.2026 - tools/selltest.py)
   deals    what the rules made of each scan: t (scan), key, why (kept, alts, subs, stale, vendor, lowered-...; "?" at
             the end: the item's stats were not known), name, kindslot, req, buy (each), sell, allowed (the price the
             alternatives allow), n (alternatives), alts ("name=price;..."), from the game's db.leftDiag
