@@ -95,6 +95,13 @@ local state, progress, token, lastDone = "idle", 0, 0, -100
 local ahOpen, offset = false, 0
 local win, openBtn
 local refresh, setStatus
+-- The analysis of a scan runs a part each frame (5.12.2026: 5 s of analysis and 0.8 s of saving in one frame froze the
+-- game): a coroutine (ana.co) whose loops call step(), which hands the frame back once ana.ms of it are spent.
+-- ana.start (below analyze) runs one; outside it step() does nothing.
+local ana = { ms = 15, work = 0, frames = 0, clock = 0 }
+local function step()
+  if ana.co and debugprofilestop() - ana.clock > ana.ms and coroutine.running() == ana.co then coroutine.yield() end
+end
 
 local function msg(s) print("|cff33ff99AHDeals:|r " .. s) end
 
@@ -455,6 +462,7 @@ local function detectSales(rk, base, now, today)
   db.sales[rk] = db.sales[rk] or { key = {}, seg = {} }
   local sales, found = db.sales[rk], 0
   for key, str in pairs(prev.items) do
+    step()
     local head, list = str:match("^([^;]*);(.*)$")
     if head then
       local g = groups[key]
@@ -502,6 +510,7 @@ end
 local function saveTrack(rk, now)
   local items, sawZero = {}, false
   for key, g in pairs(groups) do
+    step()
     local n, single = #g.p, true
     if n <= TRACK_N then
       for i = 1, n do if g.c[i] ~= 1 then single = false; break end end
@@ -965,11 +974,13 @@ local function learnScan(rk, learnHist, today, restore, drop)
   -- the short band (under 30 minutes left): 1, or 0 when the client counts the bands from 0 (as the tracking does)
   local short = 1
   for _, g in pairs(groups) do
+    step()
     local tl = g.tl
     if tl then for i = 1, #g.p do if tl[i] == 0 then short = 0; break end end end
     if short == 0 then break end
   end
   for key, g in pairs(groups) do
+    step()
     g.key = key
     local p, c = g.p, g.c
     local n = #p
@@ -1026,6 +1037,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   subIndex = subs
   local alts = {}
   for _, g in pairs(groups) do
+    step()
     if g.kind and g.reqLevel and (g.quality or 0) >= 2 then
       local ak = g.kind .. "|" .. (g.slot or "") .. "|" .. g.reqLevel
       alts[ak] = alts[ak] or {}
@@ -1039,6 +1051,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   db.low[rk] = db.low[rk] or {}
   local low, fresh = db.low[rk], {}
   for key, g in pairs(groups) do
+    step()
     local lp = math.floor(g.p[g.idx[1]] + 0.5)
     local usual = g.h or (#g.p >= PRM.MIN_NORMAL and g.ref) or nil
     if usual and lp <= usual * 0.6 then
@@ -1053,6 +1066,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   -- all its auctions together; and what an average auction gets (see demandOf)
   local fam, sum, cnt, auctions = {}, 0, 0, 0
   for _, g in pairs(groups) do
+    step()
     local item = demandItem(g.kind, g.slot, g.reqLevel, g.quality, g.sfx)
     if item then
       local n, users = #g.p, NS.Demand.Users(item)
@@ -1092,6 +1106,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   local base0 = lookup(pool)
   local bySfxKind = {}
   for _, g in ipairs(withSfx) do
+    step()
     local b = base0(g.kind, g.slot, g.reqLevel)
     if b then push(bySfxKind, g.sfx .. "|" .. (g.kind or "?"), g.ref / b); push(bySfxKind, g.sfx, g.ref / b) end
   end
@@ -1102,6 +1117,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   end
   local plainPool = {}
   for _, g in ipairs(withSfx) do
+    step()
     g.plain = plain(g)
     if g.plain then addTo(plainPool, g) end
   end
@@ -1112,6 +1128,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   -- the index per segment; per base item how it goes against its kind (a better item of the same level)
   local cur, plainByItem = {}, {}
   for _, g in ipairs(withSfx) do
+    step()
     g.base = base(g.kind, g.slot, g.reqLevel)
     if g.base then
       g.ratio = g.ref / g.base
@@ -1120,6 +1137,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
     end
   end
   for _, g in ipairs(withSfx) do
+    step()
     local l = plainByItem[g.id]
     if l and #l >= 2 then g.itemF = math.max(ITEM_F[1], math.min(ITEM_F[2], math.sqrt(lowerMedian(l)))) end
   end
@@ -1127,6 +1145,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   statMiss = 0
   local queue = {}
   for key, g in pairs(groups) do
+    step()
     if not db.stats[key] and g.kind and ARMORISH[g.kind] and (g.quality or 0) >= 2 then queue[#queue + 1] = g end
   end
   statQueue(queue)
@@ -1134,6 +1153,7 @@ local function learnScan(rk, learnHist, today, restore, drop)
   db.suffix[rk] = db.suffix[rk] or {}
   local store = db.suffix[rk]
   for k, l in pairs(cur) do
+    step()
     if #l >= SFX_ITEMS and (learnHist or not store[k]) then
       local v = lowerMedian(l)
       store[k] = store[k] and (store[k] + v) / 2 or v
@@ -1536,6 +1556,7 @@ local function analyze(learn, restore, again)
 
   local ctx = { minRoi = minRoi, minProfit = minProfit, minSfx = minSfx, suffixes = suffixes, sales = sales, today = today }
   for key, g in pairs(groups) do
+    step()
     local best = judgeKey(key, g, ctx)
     if best then results[#results + 1] = best end
   end
@@ -1548,6 +1569,7 @@ local function analyze(learn, restore, again)
   if not again then
     local vals, vinfo = {}, {}
     for key, g in pairs(groups) do
+      step()
       local v, _, info = valueOf(g, key)
       if v then vals[key], vinfo[key] = math.floor(v + 0.5), info end
     end
@@ -1574,6 +1596,7 @@ local function analyze(learn, restore, again)
   local drops = { found = #results, stale = 0, subs = 0, alts = 0, vendor = 0 }
   local leftOut = {}
   for _, r in ipairs(results) do
+    step()
     local why = leftWhy(r, minProfit, minRoi, now0)
     if not why then kept[#kept + 1] = r else drops[why] = drops[why] + 1; r.left = why; leftOut[#leftOut + 1] = r end
   end
@@ -1620,7 +1643,10 @@ local function analyze(learn, restore, again)
     for _ in pairs(db.stats) do db.statDiag.saved = db.statDiag.saved + 1 end
   end
   local fin = { rk = rk, curve = curve, posts = posts, depF = depositFactor(rk) }
-  for _, r in ipairs(results) do finishDeal(r, fin) end
+  for _, r in ipairs(results) do
+    step()
+    finishDeal(r, fin)
+  end
 
   -- the sell prices for the Sell page, kept for a day (a deal that was bought is gone from the next scan)
   db.targets[rk] = db.targets[rk] or {}
@@ -1651,10 +1677,36 @@ local function analyze(learn, restore, again)
 end
 -- the deals again once the items the game did not know have their stats (statQueue)
 NS.analyzeAgain = function()
-  statMiss = 0
-  analyze(false, nil, true)
-  refresh()
+  ana.start(function() statMiss = 0; analyze(false, nil, true) end)
 end
+
+-- the analysis as a coroutine, a part each frame (step); one asked for while one runs waits for it - a scan's (first)
+-- before an again, as it does all an again does
+ana.frame = CreateFrame("Frame")
+ana.frame:Hide()
+ana.start = function(job, first)
+  if ana.co then
+    if first or not ana.queue then ana.queue = job end
+    return
+  end
+  ana.co, ana.work, ana.frames = coroutine.create(job), 0, 0
+  ana.frame:Show()
+  if setStatus then setStatus() end
+end
+ana.cpu = function() return ana.work + debugprofilestop() - ana.clock end -- ms of work so far (inside the coroutine)
+ana.frame:SetScript("OnUpdate", function(self)
+  local co = ana.co
+  ana.clock = debugprofilestop()
+  local ok, err = coroutine.resume(co)
+  ana.work, ana.frames = ana.work + debugprofilestop() - ana.clock, ana.frames + 1
+  if ok and coroutine.status(co) ~= "dead" then return end
+  ana.co = nil
+  if not ok then geterrorhandler()(err) end
+  local nxt = ana.queue
+  ana.queue = nil
+  if nxt then ana.start(nxt) else self:Hide() end
+  refresh(); setStatus()
+end)
 
 -- The price list for the search (Search.lua): what a key sells for - db.values (the scan's keys, after each
 -- analysis), else worked out by the model now and kept (noCache: not kept - a key made up from the suffix name, to see
@@ -1777,6 +1829,7 @@ local function saveSnapshot(quiet)
   -- posts it again cheaper is not a sale)
   local sellerIx, sellerList = {}, {}
   for key, g in pairs(groups) do
+    step()
     local parts, sellers, known = {}, 0, {}
     for i = 1, #g.p do
       local tl = g.tl and g.tl[i]
@@ -1941,15 +1994,19 @@ local function readScan()
           g.ri = nil
         end
       end
-      groups, scanAt, NS.ownScan, NS.bidScan = data, time(), own, bids
-      local t0, c0 = GetTime(), debugprofilestop and debugprofilestop() or 0
-      analyze(true)
-      local c1 = debugprofilestop and debugprofilestop() or 0
-      saveSnapshot(true)
-      -- how long each part took (seconds; GetTime stays the same within a frame - ms clock for the parts inside one)
-      db.scanDiag = { at = date("%H:%M:%S"), auctions = total, read = readDone and readDone - started or nil,
-        wait = readDone and t0 - readDone or nil, waited = waited, left = #pending, early = earlyKeys, analyze = (c1 - c0) / 1000,
-        save = ((debugprofilestop and debugprofilestop() or 0) - c1) / 1000 }
+      -- how long each part took (seconds); analyze and save: the work itself, over `frames` frames, in `took` seconds
+      -- (the scan becomes groups when its analysis starts: one still running goes on with the one it has)
+      local t0, at = GetTime(), time()
+      local diag = { at = date("%H:%M:%S"), auctions = total, read = readDone and readDone - started or nil,
+        wait = readDone and t0 - readDone or nil, waited = waited, left = #pending, early = earlyKeys }
+      ana.start(function()
+        groups, scanAt, NS.ownScan, NS.bidScan = data, at, own, bids
+        analyze(true)
+        local a = ana.cpu()
+        saveSnapshot(true)
+        diag.analyze, diag.save, diag.frames, diag.took = a / 1000, (ana.cpu() - a) / 1000, ana.frames + 1, GetTime() - t0
+        db.scanDiag = diag
+      end, true)
     end
     state, lastDone = "idle", GetTime(); setStatus(); refresh()
   end
@@ -2015,7 +2072,7 @@ local function readScan()
 end
 
 local function startScan()
-  if state ~= "idle" or not ahOpen or cooldownLeft() > 0 then return end
+  if state ~= "idle" or ana.co or not ahOpen or cooldownLeft() > 0 then return end
   if not (C_AuctionHouse and C_AuctionHouse.ReplicateItems) then msg("This client has no full scan."); return end
   db.lastScan = time()
   state = "waiting"; setStatus()
@@ -2633,10 +2690,11 @@ setStatus = function()
   if state == "waiting" then t = "Waiting..."
   elseif state == "reading" then t = string.format("Reading %d%%", progress)
   elseif state == "loading" then t = string.format("Loading %d", progress)
+  elseif ana.co then t = "Analyzing..."
   elseif ahOpen and left > 0 then t = string.format("Scan in %d min", math.ceil(left / 60))
   else t = "Scan" end
   win.scan:SetText(t)
-  win.scan:SetEnabled(state == "idle" and ahOpen and left == 0)
+  win.scan:SetEnabled(state == "idle" and not ana.co and ahOpen and left == 0)
 end
 
 -- the deals of the searches (Search.lua), as they were found
@@ -2837,6 +2895,12 @@ pcall(ev.RegisterEvent, ev, "OWNED_AUCTIONS_UPDATED")
 pcall(ev.RegisterEvent, ev, "AUCTION_HOUSE_AUCTION_CREATED")
 ev:SetScript("OnEvent", function(_, e, arg)
   if e == "PLAYER_LOGOUT" then -- right before the game writes the file
+    -- an analysis still running ends now, in one go (half a scan learned, and its snapshot not made, would be written)
+    if ana.co then
+      ana.ms = math.huge
+      local run = ana.frame:GetScript("OnUpdate")
+      for _ = 1, 3 do if ana.co then pcall(run, ana.frame) end end
+    end
     if db and type(db.pending) == "table" then
       local now = time()
       for i = #db.pending, 1, -1 do
