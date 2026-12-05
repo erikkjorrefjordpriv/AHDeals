@@ -64,7 +64,13 @@ end
 
 -- the suffix list ---------------------------------------------------------------------------------------------------
 -- { { name, index or nil }, ... }: those with an index the best first, then the others by name
+-- (built again only after a scan's analysis (NS.ScanGen) or a new suffix name - 5.12.2026: ~4k matches and a sort, 1-3
+-- times for each answer of a search; every caller only reads it)
+local listCache, listGen, listNames
 local function suffixList()
+  local gen, names = NS.ScanGen or 0, 0
+  for _ in pairs(NS.SuffixNames and NS.SuffixNames() or {}) do names = names + 1 end
+  if listCache and listGen == gen and listNames == names then return listCache end
   local list, seen = {}, {}
   for seg, v in pairs(NS.SuffixIndex and NS.SuffixIndex() or {}) do
     local s = type(seg) == "string" and seg:match("^(.-)|||$")
@@ -86,6 +92,7 @@ local function suffixList()
     if x[2] and x[2] ~= y[2] then return x[2] > y[2] end
     return x[1] < y[1]
   end)
+  listCache, listGen, listNames = list, gen, names
   return list
 end
 

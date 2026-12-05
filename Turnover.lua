@@ -27,7 +27,11 @@ end
 -- nil with fewer than 5 of them. vendorOf(key) = the vendor price.
 local depCache
 function NS.DepositFactor(log, vendorOf, hours)
-  if depCache and depCache.n == #log and depCache.h == hours then return depCache.f end
+  -- (the log, its length and its last entry: at its cap the length stays the same - 5.12.2026: the first factor of a
+  -- session was kept all of it)
+  if depCache and depCache.log == log and depCache.n == #log and depCache.last == log[#log] and depCache.h == hours then
+    return depCache.f
+  end
   local r = {}
   for i = #log, math.max(1, #log - 600), -1 do
     local e = log[i]
@@ -38,7 +42,7 @@ function NS.DepositFactor(log, vendorOf, hours)
   end
   table.sort(r)
   local f = #r >= 5 and r[math.floor((#r + 1) / 2)] or nil
-  depCache = { n = #log, h = hours, f = f }
+  depCache = { log = log, n = #log, last = log[#log], h = hours, f = f }
   return f
 end
 

@@ -40,7 +40,7 @@ local ARCHIVE_GRACE, PENDING_MAX = 120, 8
 -- chance within 24 hours; the top list: the 20 best by expected profit with a chance of 25 % and more.
 -- SELL_Q: a price of earlier scans is sold at 90 % of it (30.11.2026: own auctions under the usual price sold 73-78 %,
 -- those up to 25 % over it 22 %); HIST_CAP and WORTH_CAP 1: never more than that usual price / what it is worth
-local RATE_HALF, POST_HOURS, SELL_HOURS = 7 * 86400, 8, 24
+local POST_HOURS, SELL_HOURS = 8, 24
 -- cheap substitutes (see below); STALE_AFTER: a cheap auction still there after 2 hours is no deal
 -- LIKE / EQ_K: another item competes when it is worth 80 % of ours or more; the sell price is cut when 5 of them are
 -- cheaper for what they are (with 2 almost no deal was left, 1.12.2026: in 8 levels there are nearly always two cheap
@@ -131,14 +131,24 @@ end
 
 -- one key per variant: item ID + random suffix + bonus IDs
 -- item:ID:enchant:gem1:gem2:gem3:gem4:suffix:unique:level:spec:modifiers:context:numBonus:bonus1:...
+-- (the links seen last kept with their key: a scan reads 321k auctions of 30k variants, 5.12.2026)
+local vkCache, vkN = {}, 0
 local function variantKey(link)
-  local s = type(link) == "string" and link:match("item:([%-%d:]+)")
-  if not s then return nil end
-  local f, n = {}, 0
-  for v in (s .. ":"):gmatch("([^:]*):") do n = n + 1; f[n] = v end
-  if not tonumber(f[1]) then return nil end
-  local key = f[1] .. ":" .. (f[7] or "")
-  for i = 1, tonumber(f[13]) or 0 do key = key .. ":" .. (f[13 + i] or "") end
+  if type(link) ~= "string" then return nil end
+  local known = vkCache[link]
+  if known ~= nil then return known or nil end
+  local s = link:match("item:([%-%d:]+)")
+  local key
+  if s then
+    local f, n = {}, 0
+    for v in (s .. ":"):gmatch("([^:]*):") do n = n + 1; f[n] = v end
+    if tonumber(f[1]) then
+      key = f[1] .. ":" .. (f[7] or "")
+      for i = 1, tonumber(f[13]) or 0 do key = key .. ":" .. (f[13 + i] or "") end
+    end
+  end
+  if vkN >= 40000 then vkCache, vkN = {}, 0 end
+  vkCache[link], vkN = key or false, vkN + 1
   return key
 end
 NS.VariantKey = variantKey
@@ -263,8 +273,13 @@ local function levelBand(level)
 end
 -- the segments of an item, the narrowest first: "suffix|kind|slot|level band", leaving out slot, then level, then
 -- kind: suffix + kind + slot + level, suffix + kind + slot, suffix + kind + level, suffix + kind, suffix + level, suffix
+-- (one list per combination, shared: every caller only reads it - 5.12.2026, ~50k calls a scan)
+local segCache = {}
 local function segmentsOf(sfx, kind, slot, band)
-  local seg = {}
+  local ck = sfx .. "\1" .. tostring(kind) .. "\1" .. tostring(slot) .. "\1" .. tostring(band)
+  local seg = segCache[ck]
+  if seg then return seg end
+  seg = {}
   local function add(k, sl, b) seg[#seg + 1] = sfx .. "|" .. (k or "") .. "|" .. (sl or "") .. "|" .. (b or "") end
   if kind and slot and band then add(kind, slot, band) end
   if kind and slot then add(kind, slot, nil) end
@@ -272,13 +287,20 @@ local function segmentsOf(sfx, kind, slot, band)
   if kind then add(kind, nil, nil) end
   if band then add(nil, nil, band) end
   add(nil, nil, nil)
+  segCache[ck] = seg
   return seg
 end
--- what a kind of item and its slot is pooled by for the base price: kind + slot, else kind
+-- what a kind of item and its slot is pooled by for the base price: kind + slot, else kind (shared lists, read only)
+local poolCache = {}
 local function poolKeys(kind, slot)
   kind = kind or "?"
-  if slot then return { kind .. "|" .. slot, kind } end
-  return { kind }
+  local ck = slot and (kind .. "|" .. slot) or kind
+  local p = poolCache[ck]
+  if not p then
+    p = slot and { kind .. "|" .. slot, kind } or { kind }
+    poolCache[ck] = p
+  end
+  return p
 end
 
 -- The base price: what an item of a kind, slot and required level goes for with a plain suffix ("of the Whale", "of
@@ -324,9 +346,9 @@ end
 -- db.track[realm] = { t = time, tl1 = time left counted 1-4, items = { [key] = "kind/slot/level/suffix;0:price:band,..." } }
 -- db.sales[realm] = { key = { [key] = list of prices }, seg = { [segment] = list of price / base } }
 --   lists: { v = { values }, d = { days } }, the last 40, used for 14 days
--- db.rates[realm] = { [segment] = { sold, listing-hours, time } }: how fast things sell, per family ("*|kind|slot|band")
---   and per suffix segment; only auctions whose time left was more than the time between the scans count (the
---   others could have run out); halved every 7 days so that it follows the market
+--   (the price / base ratios to 4 decimals, 5.12.2026: 16 digits made a third of the saved file's sales)
+-- (db.rates, how fast each family sold, was read by nothing since the market model - 5.12.2026: no longer kept; the
+-- archived scans have what it was made of)
 -- the least time left of each band, the game counting them 1-4 (short, medium, long, very long) or 0-3; auctions run
 -- 2, 8 or 24 hours, so very long = more than 8 hours. Only very long auctions count (the others are mostly taken down
 -- and listed again: 30.11.2026 the "sales" of all bands went for just what the rest asked)
@@ -346,12 +368,6 @@ local function saleValues(l, today)
     if today - (l.d[i] or 0) <= SOLD_DAYS then out[#out + 1] = l.v[i] end
   end
   return #out > 0 and out or nil
-end
-local function rateAdd(store, k, sold, hours, now)
-  local r = store[k]
-  if not r then r = { 0, 0, now }; store[k] = r end
-  local f = 0.5 ^ ((now - r[3]) / RATE_HALF)
-  r[1], r[2], r[3] = r[1] * f + sold, r[2] * f + hours, now
 end
 
 -- the purchases of this character between the two scans: { [key] = { [price] = count } }
@@ -437,8 +453,7 @@ local function detectSales(rk, base, now, today)
   local veryLong = prev.tl1 == false and 3 or 4
   local buys = myBuys(rk, prev.t, now)
   db.sales[rk] = db.sales[rk] or { key = {}, seg = {} }
-  db.rates[rk] = db.rates[rk] or {}
-  local sales, rates, found = db.sales[rk], db.rates[rk], 0
+  local sales, found = db.sales[rk], 0
   for key, str in pairs(prev.items) do
     local head, list = str:match("^([^;]*);(.*)$")
     if head then
@@ -450,11 +465,10 @@ local function detectSales(rk, base, now, today)
           now_[k] = (now_[k] or 0) + 1
         end
       end
-      local gone, watched = {}, 0
+      local gone = {}
       for _, price, band in list:gmatch("(%d+):(%d+):(%-?%d*)") do
         price, band = tonumber(price), tonumber(band)
         local seen = band == veryLong and gap < minLeft[band]
-        if seen then watched = watched + 1 end
         if (now_[price] or 0) > 0 then now_[price] = now_[price] - 1
         else gone[#gone + 1] = { price, seen } end
       end
@@ -475,14 +489,8 @@ local function detectSales(rk, base, now, today)
         found = found + 1
         addSale(sales.key, key, price, today)
         if b then
-          for _, seg in ipairs(segmentsOf(sfx, kind, slot, band)) do addSale(sales.seg, seg, price / b, today) end
-        end
-      end
-      if kind and watched > 0 then
-        local hours = watched * gap / 3600
-        for _, seg in ipairs(segmentsOf("*", kind, slot, band)) do rateAdd(rates, seg, #sold, hours, now) end
-        if sfx then
-          for _, seg in ipairs(segmentsOf(sfx, kind, slot, band)) do rateAdd(rates, seg, #sold, hours, now) end
+          local ratio = math.floor(price / b * 10000 + 0.5) / 10000
+          for _, seg in ipairs(segmentsOf(sfx, kind, slot, band)) do addSale(sales.seg, seg, ratio, today) end
         end
       end
     end
@@ -785,9 +793,14 @@ NS.LoadWanted = function() loadWanted() end
 NS.WarmItems = function()
   local s = db and db.snapshot
   local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
-  if type(s) ~= "table" or type(s.items) ~= "table" or not (C_Item and C_Item.RequestLoadItemDataByID and C_Timer) then return end
+  if type(s) ~= "table" or not (C_Item and C_Item.RequestLoadItemDataByID and C_Timer) then return end
+  -- the scan's keys, or once it is archived its item IDs (trimForDisk)
+  local from = {}
+  if type(s.items) == "table" then for key in pairs(s.items) do from[#from + 1] = key end
+  elseif type(s.ids) == "string" then for id in s.ids:gmatch("%d+") do from[#from + 1] = id end
+  else return end
   local ids, seen = {}, {}
-  for key in pairs(s.items) do
+  for _, key in ipairs(from) do
     local id = tonumber(tostring(key):match("^(%d+)"))
     if id and not seen[id] then
       seen[id] = true
@@ -1528,16 +1541,20 @@ local function analyze(learn, restore, again)
   end
   -- the price list of the scan's keys (others are added when a search shows them): db.values[realm][key] = copper
   -- (false: not known), db.valueInfo[realm][key] = "how|index" - for NS.Value (the search), and to hold against the API's sales
+  -- Not again (analyzeAgain - 5.12.2026: a second 30k valueOf in one frame, to the same values: only the stats of
+  -- the alternatives came since, and the price list does not use them)
   db.values = type(db.values) == "table" and db.values or {}
   db.valueInfo = type(db.valueInfo) == "table" and db.valueInfo or {}
-  local vals, vinfo = {}, {}
-  for key, g in pairs(groups) do
-    local v, _, info = valueOf(g, key)
-    if v then vals[key], vinfo[key] = math.floor(v + 0.5), info end
+  if not again then
+    local vals, vinfo = {}, {}
+    for key, g in pairs(groups) do
+      local v, _, info = valueOf(g, key)
+      if v then vals[key], vinfo[key] = math.floor(v + 0.5), info end
+    end
+    db.values[rk], db.valueInfo[rk] = vals, vinfo
   end
-  db.values[rk], db.valueInfo[rk] = vals, vinfo
   -- the base prices of the scan's kinds, slots and levels: for keys the price list does not have yet (NS.Value)
-  if lastBase then
+  if lastBase and not again then
     local bases = {}
     for _, g in pairs(groups) do
       if g.kind and g.reqLevel then
@@ -1549,7 +1566,7 @@ local function analyze(learn, restore, again)
     db.bases = type(db.bases) == "table" and db.bases or {}
     db.bases[rk] = bases
   end
-  NS.keyIndex = nil
+  if not again then NS.keyIndex = nil; NS.ScanGen = (NS.ScanGen or 0) + 1 end -- (ScanGen: Search.lua's suffix menu)
   -- cheap auctions that sat unsold, cheap substitutes, then how fast each deal sells: the chance within 24 hours, the
   -- units expected sold, the profit expected
   -- how many each rule left out (shown under the list; db.lastDrops for a look outside the game)
@@ -1561,22 +1578,7 @@ local function analyze(learn, restore, again)
     if not why then kept[#kept + 1] = r else drops[why] = drops[why] + 1; r.left = why; leftOut[#leftOut + 1] = r end
   end
   results, lastDrops = kept, drops
-  -- priced like a sibling: another suffix of the same item at the same price (within 1 %) that is worth far less - the
-  -- seller priced the item, not the suffix: a cheap price with a reason, not a mistake of ours (1.12.2026: half the
-  -- cheap auctions; gone by the next scan 22 % of them against 16 % of the other cheap ones)
-  local byId = {}
-  for _, g in pairs(groups) do
-    if g.sfx and g.idx then byId[g.id] = byId[g.id] or {}; table.insert(byId[g.id], g) end
-  end
-  for _, r in ipairs(kept) do
-    local g = r.g
-    for _, o in ipairs(g.sfx and r.lo and byId[g.id] or {}) do
-      local lo = o.p[o.idx[1]]
-      if o ~= g and lo and math.abs(lo - r.lo) <= 0.01 * math.max(lo, r.lo) and (o.expected or 0) * 1.5 <= (g.expected or 0) then
-        r.twin = o.sfx; break
-      end
-    end
-  end
+  -- (the sibling tag - priced like another suffix of the same item - was read by nothing: gone 5.12.2026)
   if learn or restore or again then
     db.lastDrops = drops
     -- db.leftDiag: what the rules left out or lowered - "reason|name|kind/slot|level|bought for|sell|price allowed|n|alternatives"
@@ -1685,11 +1687,14 @@ NS.Value = function(key, id, name, quality, tex, noCache)
 end
 -- a key's value is worked out again at the next look (a sale or an expiry of ours came)
 -- (the value stays until then: the search finds keys by it - NS.KeyFor)
-NS.ForgetValue = function(key)
-  local vi = type(db.valueInfo) == "table" and db.valueInfo[realmKey()]
+-- (only a key with a value: one without is worked out at its next look anyway - 5.12.2026: 13k "?" for nothing)
+NS.ForgetValue = function(key, rk)
+  rk = rk or realmKey()
+  local vi = type(db.valueInfo) == "table" and db.valueInfo[rk]
+  local vals = type(db.values) == "table" and db.values[rk]
   local info = vi and vi[key]
   if vi and type(info) == "string" and info:sub(1, 1) ~= "?" then vi[key] = "?" .. info
-  elseif vi and info == nil then vi[key] = "?" end
+  elseif vi and info == nil and vals and vals[key] ~= nil then vi[key] = "?" end
 end
 
 -- a deal the search found: its sell price for the Sell page (db.targets) and what it promised, for the log (db.plan)
@@ -1803,7 +1808,8 @@ local function saveSnapshot(quiet)
     end
   end
   local t, old = scanAt or time(), db.snapshot
-  if type(old) == "table" and (old.fmt or 0) >= 4 and old.t ~= t and not (old.w and time() - old.w > ARCHIVE_GRACE) then
+  if type(old) == "table" and type(old.items) == "table" and (old.fmt or 0) >= 4 and old.t ~= t
+    and not (old.w and time() - old.w > ARCHIVE_GRACE) then
     db.pending = type(db.pending) == "table" and db.pending or {}
     table.insert(db.pending, old)
     if #db.pending > PENDING_MAX then
@@ -2752,6 +2758,74 @@ NS.OwnedCount = function()
   return n, sold, o and o.t
 end
 
+-- the saved file kept lean (5.12.2026: 26 MB, ~10 MB of it read by nothing) -------------------------------------------
+-- at load: what is past every reader's limit, and what nothing reads any more
+local function tidy()
+  local now = time()
+  db.rates, db.cardLog, db.cardPos, db.sfxLast = nil, nil, nil, nil -- (read by nothing)
+  -- "?" of a key without a value (NS.ForgetValue: nothing to forget)
+  if type(db.valueInfo) == "table" then
+    for rk, vi in pairs(db.valueInfo) do
+      local vals = type(db.values) == "table" and db.values[rk] or {}
+      if type(vi) == "table" then
+        for key, info in pairs(vi) do if info == "?" and vals[key] == nil then vi[key] = nil end end
+      end
+    end
+  end
+  -- sell prices older than TARGET_AGE (NS.SellPrice), plans older than 2 days (analyze), our buys older than 3 days
+  -- (learnScan) - pruned by the next scan's analysis only, before
+  for _, t in pairs(type(db.targets) == "table" and db.targets or {}) do
+    if type(t) == "table" then
+      for key, v in pairs(t) do if type(v) ~= "table" or now - (tonumber(v[2]) or 0) > TARGET_AGE then t[key] = nil end end
+    end
+  end
+  if type(db.plan) == "table" then
+    for k, v in pairs(db.plan) do
+      if type(v) ~= "string" or now - (tonumber(v:match("^(%d+)")) or 0) > 2 * 86400 then db.plan[k] = nil end
+    end
+  end
+  for _, b in pairs(type(db.buys) == "table" and db.buys or {}) do
+    if type(b) == "table" then
+      for i = #b, 1, -1 do
+        if type(b[i]) ~= "table" or now - (tonumber(b[i][3]) or 0) > 3 * 86400 then table.remove(b, i) end
+      end
+    end
+  end
+end
+
+-- at logout, right before the game writes the file: what the archive's database has already (AHDealsArchived in
+-- Wanted.lua, tools/ahdata.py) and what can no longer be used
+local function trimForDisk()
+  local A, now = type(AHDealsArchived) == "table" and AHDealsArchived or {}, time()
+  -- the last scan's auctions, once archived: the item IDs stay (NS.WarmItems), its time and deals (the database)
+  local s = db.snapshot
+  if type(s) == "table" and type(s.items) == "table" and type(A.scans) == "table" and A.scans[s.t] then
+    local ids, seen = {}, {}
+    for key in pairs(s.items) do
+      local id = tostring(key):match("^(%d+)")
+      if id and not seen[id] then seen[id] = true; ids[#ids + 1] = id end
+    end
+    s.ids, s.items, s.sellers = table.concat(ids, ","), nil, nil
+  end
+  -- the auctions kept for the next scan's sales, when older than any next scan can use (detectSales: TRACK_MAX)
+  for rk, tr in pairs(type(db.track) == "table" and db.track or {}) do
+    if type(tr) ~= "table" or not tr.t or now - tr.t > TRACK_MAX then db.track[rk] = nil end
+  end
+  -- the item searches the database has (Record.lua; it keeps the newest KEEP lines)
+  if type(db.searches) == "table" and type(A.searches) == "table" then
+    for rk, list in pairs(db.searches) do
+      local upTo = tonumber(A.searches[rk])
+      if upTo and type(list) == "table" then
+        local keep = {}
+        for _, line in ipairs(list) do
+          if (tonumber(tostring(line):match("^(%d+)")) or 0) > upTo then keep[#keep + 1] = line end
+        end
+        db.searches[rk] = keep
+      end
+    end
+  end
+end
+
 -- events ------------------------------------------------------------------------------------------------------------
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
@@ -2771,6 +2845,7 @@ ev:SetScript("OnEvent", function(_, e, arg)
       end
       if #db.pending == 0 then db.pending = nil end
     end
+    if db then pcall(trimForDisk) end -- (nothing here may stop the rest of the write)
     return
   end
   if e == "ADDON_LOADED" then
@@ -2787,7 +2862,7 @@ ev:SetScript("OnEvent", function(_, e, arg)
       end
     end
     -- before v7: the same scan was read again minutes later, items missing from the later read counted as bought
-    if (db.v or 0) < 7 then db.sales, db.rates = nil, nil end
+    if (db.v or 0) < 7 then db.sales = nil end
     if (db.v or 0) < 8 and type(db.log) == "table" and type(db.hist) == "table" then
       -- before v8 my own auctions were read as the market: their prices out of the price history
       for rk, log in pairs(db.log) do
@@ -2823,7 +2898,6 @@ ev:SetScript("OnEvent", function(_, e, arg)
     if type(db.pending) == "table" then
       for _, sc in ipairs(db.pending) do if type(sc) == "table" and not sc.w then sc.w = loadedAt end end
     end
-    if type(db.rates) ~= "table" then db.rates = {} end
     if type(db.low) ~= "table" then db.low = {} end
     if type(db.sfxStats) ~= "table" then db.sfxStats = {} end
     if type(db.sfxNames) ~= "table" then db.sfxNames = {} end
@@ -2840,9 +2914,11 @@ ev:SetScript("OnEvent", function(_, e, arg)
     -- a new Prices.lua (the private pricing.py: the market's sales): the price list works its keys out again
     local AP = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
     if AP and AP.t ~= db.pricesT then
-      for key in pairs(AP.keys) do NS.ForgetValue(key) end
+      local rk = realmKey()
+      for key in pairs(AP.keys) do NS.ForgetValue(key, rk) end
       db.pricesT = AP.t
     end
+    tidy()
     -- once (3.12.2026): the keys we sold or got back before the price list weighed our own sales
     if db.valuesV ~= 2 then
       for key in pairs(ownSales(realmKey())) do NS.ForgetValue(key) end

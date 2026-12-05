@@ -493,8 +493,16 @@ def write_wanted(db):
 
     def esc(x):
         return str(x).replace('\\', '\\\\').replace('"', '\\"').replace('|', '/')
+    # what the database has (5.12.2026): the addon leaves it out of the saved file at logout - the scans (by when)
+    # and the item searches (the newest per realm; the older lines were in the same files)
+    scans = [t for (t,) in db.execute('select t from scans order by t desc limit 40')]
+    searched = db.execute('select realm, max(t) from searches group by realm').fetchall()
     with open(WANTED + '.part', 'w', encoding='utf-8', newline='\n') as f:
         f.write('-- written by tools/ahdata.py: gear whose stats the database lacks (AHDeals asks the game for them after login)\n')
+        f.write('-- and what the database has already (AHDeals leaves it out of the saved file)\n')
+        f.write('AHDealsArchived = { scans = { %s }, searches = { %s } }\n' % (
+            ''.join('[%d] = true, ' % t for t in scans),
+            ''.join('["%s"] = %d, ' % (esc(r), t) for r, t in searched if r and t)))
         if not rows:
             f.write('AHDealsWanted = nil\n')
         else:

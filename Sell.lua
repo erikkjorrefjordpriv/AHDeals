@@ -45,6 +45,7 @@ local PRICE_COL = 5
 local money, msg = NS.money, NS.msg
 local page, ahOpen = nil, false
 local items, state, offset, selected = {}, {}, 0, nil
+local static = {} -- [key] = { typeName, level, order, short }: what is shown of an item that does not change
 local searching, missing
 local refresh
 
@@ -191,8 +192,15 @@ local function rebuild()
           local vendor = info and select(11, info(link)) or nil
           it = { key = key, id = id, link = link, name = link:match("%[(.-)%]") or "", tex = tex, quality = quality, count = 0, locs = {},
             vendor = tonumber(vendor) }
-          if NS.ItemInfo then it.typeName, it.level, it.order = NS.ItemInfo(id) end
-          it.short = shortName(it)
+          -- (kept per key: worked out once, not at every change of the bags)
+          local sc = static[key]
+          if not sc then
+            sc = {}
+            if NS.ItemInfo then sc.typeName, sc.level, sc.order = NS.ItemInfo(id) end
+            sc.short = shortName(it)
+            if sc.typeName ~= "Other" then static[key] = sc end
+          end
+          it.typeName, it.level, it.order, it.short = sc.typeName, sc.level, sc.order, sc.short
           byKey[key] = it; list[#list + 1] = it
         end
         it.count = it.count + (count or 1)
