@@ -276,6 +276,7 @@ end
 
 -- the value a deal is judged by: at most the usual cheapest when over CAP_X x that (and whether it was cut)
 local function capValue(key, v)
+  if NS.CapWorth then return NS.CapWorth(key, v) end
   local f = key and v and NS.MarketFair and NS.MarketFair(key)
   if f and f > 0 and v > CAP_X * f then return f, true end
   return v, false
@@ -321,9 +322,10 @@ local function maxCopies(info)
 end
 
 -- the auctions of a key against what it sells for: the most of the cheapest (no more than maxQty units) that each leave
--- Min profit and Min ROI when sold at the value - or just under the next auction left, when that is lower. nil when
--- none do.
-local function judge(all, v, minProfit, minRoi, maxQty)
+-- Min profit and Min ROI by what a unit brings once they are bought - the Sell page's own analysis (NS.SellPlan, 5.12.2026:
+-- the price against the auctions left, the chance it sells, the deposits and the waiting; before: the value, or just
+-- under the next auction left). nil when none do.
+local function judge(all, v, minProfit, minRoi, maxQty, key, info, id)
   local top, units = 0, 0
   for k = 1, #all do
     units = units + all[k].q
@@ -332,15 +334,17 @@ local function judge(all, v, minProfit, minRoi, maxQty)
   end
   for k = top, 1, -1 do
     local nxt = all[k + 1] and all[k + 1].unit
-    local sell = (nxt and nxt - 1 < v) and nxt - 1 or v
+    local plan = NS.SellPlan and NS.SellPlan(key, v, info, nxt, #all - k, nil, id)
+    local sell = plan and plan.price or ((nxt and nxt - 1 < v) and nxt - 1 or v)
+    local each = plan and plan.e or sell * (1 - CUT) -- what a unit brings
     local u = all[k].unit
-    local net = sell * (1 - CUT) - u
+    local net = each - u
     if net >= minProfit and net >= minRoi * u then
       local list, qty, cost = {}, 0, 0
       for i = 1, k do list[i] = all[i]; qty, cost = qty + all[i].q, cost + all[i].price end
-      local profit = sell * (1 - CUT) * qty - cost
+      local profit = each * qty - cost
       return { list = list, qty = qty, left = qty, cost = cost, sell = sell, hi = u, lo = all[1].unit, profit = profit,
-        roi = profit / cost, next = nxt }
+        roi = profit / cost, next = nxt, others = #all - k, hours = plan and plan.hours, odds = plan and plan.odds }
     end
   end
 end
@@ -392,7 +396,7 @@ local function addDeal(key, f, v, how, res, conf, info)
   table.insert(deals, c.at, r)
   c.deals = c.deals + 1
   c.st.deals = c.deals
-  if NS.NoteDeal then NS.NoteDeal(key, r.sell, r.qty, r.cost) end
+  if NS.NoteDeal then NS.NoteDeal(key, r.sell, r.qty, r.cost, r.next or false, r.others) end
   if NS.Refresh then NS.Refresh() end
 end
 
@@ -666,7 +670,7 @@ local function onItem(itemKey, how)
       local v, how, conf, info = NS.Value(key, f.id, f.name, f.quality, f.tex)
       local capped
       v, capped = capValue(key, v)
-      local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info))
+      local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id)
       if res then f.rowKey, res.capped = job.itemKey, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
     if taught then resolveWaiting(d) end
@@ -684,7 +688,8 @@ NS.Rejudge = function()
   for i = #deals, 1, -1 do
     local r = deals[i]
     if not r.bought then
-      local res = r.all and judge(r.all, r.worth, minProfit, roiFor(minRoi, r.conf), maxCopies(r.info))
+      local res = r.all and judge(r.all, r.worth, minProfit, roiFor(minRoi, r.conf), maxCopies(r.info), r.key, r.info,
+        r.itemKey and r.itemKey.itemID)
       if res then
         for k, x in pairs(res) do r[k] = x end
       else

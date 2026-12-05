@@ -1749,11 +1749,13 @@ NS.ForgetValue = function(key, rk)
   elseif vi and info == nil and vals and vals[key] ~= nil then vi[key] = "?" end
 end
 
--- a deal the search found: its sell price for the Sell page (db.targets) and what it promised, for the log (db.plan)
-NS.NoteDeal = function(key, sell, qty, cost)
+-- a deal the search found: its sell price for the Sell page (db.targets) and what it promised, for the log (db.plan);
+-- with what was left out once it is bought (the cheapest other, false: none; how many) - the Sell page starts from it
+-- (NS.BoughtListing) instead of the scan's
+NS.NoteDeal = function(key, sell, qty, cost, nextLow, others)
   local rk, now = realmKey(), time()
   db.targets[rk] = db.targets[rk] or {}
-  db.targets[rk][key] = { math.floor(sell), now }
+  db.targets[rk][key] = { math.floor(sell), now, nextLow and math.floor(nextLow) or false, others or false }
   db.plan = type(db.plan) == "table" and db.plan or {}
   db.plan[key] = string.format("%d|%d|%d|%s|%d|%d|%.2f|%d|%d", now, now, math.floor(sell + 0.5), "value", qty or 0,
     math.floor((cost or 0) + 0.5), 0, 0, 0)
@@ -2472,6 +2474,58 @@ function NS.Deposit8(vendor)
   local f = depositFactor(realmKey())
   return f and vendor and vendor > 0 and f * vendor or nil
 end
+
+-- The one sell analysis, for the Buy and the Sell page alike (5.12.2026: the Buy page judged by "its worth, or just under
+-- the next auction", the Sell page by NS.BestPost - two answers to one question): what a unit brings if posted now,
+-- against what else is out.
+-- The worth: NS.Value's, at most the usual cheapest when over FAIR_CAP x that (Market.lua's fair - NS.CapWorth).
+-- The price: the cheapest other (no undercut - 1.12.2026), at most the worth; then of that and down to 80 % of the
+-- worth, the price and duration with the most expected (NS.BestPost).
+-- cheapest: the cheapest other out (nil: none, or not known); copies: the others out (nil: not known); vendor: what a
+-- vendor pays (nil: db.vendor[id]); durs: the durations (nil: 2, 8 and 24 h). Returns nil without a worth, else
+-- { worth, capped, top (the price to start from), price, hours, odds, e (what a unit brings, expected: after the cut,
+-- the deposits of the posts that run out and the waiting), status "ready" / "guard" (the cheapest far under the worth:
+-- a deal, soon bought - wait for it to go) / "vendor" (a vendor pays about as much), src "lowest" / "worth" / "none" /
+-- "faster" (under the cheapest, to sell sooner) }
+NS.FAIR_CAP = 1.2
+function NS.CapWorth(key, v)
+  local f = key and v and NS.MarketFair and NS.MarketFair(key)
+  if f and f > 0 and v > NS.FAIR_CAP * f then return f, true end
+  return v, false
+end
+function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs)
+  if not worth or worth <= 0 then return nil end
+  local r = {}
+  r.worth, r.capped = NS.CapWorth(key, worth)
+  worth = r.worth
+  vendor = vendor or (id and type(db.vendor) == "table" and tonumber(db.vendor[id])) or nil
+  local floorW = math.max(1, math.floor(worth))
+  if cheapest then
+    local under = math.max(1, math.floor(cheapest))
+    if cheapest < worth * PRM.SELL_GUARD then r.top, r.status, r.src = under, "guard", "lowest"
+    elseif under > worth then r.top, r.src = floorW, "worth"
+    else r.top, r.src = under, "lowest" end
+  else r.top, r.src = floorW, "none" end
+  r.status = r.status or "ready"
+  local prices, seen = {}, {}
+  for _, k in ipairs({ 1, 0.95, 0.9, 0.85, 0.8 }) do
+    local p = math.min(r.top, math.max(1, math.floor(worth * k)))
+    if not seen[p] then seen[p] = true; prices[#prices + 1] = p end
+  end
+  local best = NS.BestPost(info, { copies = copies, worth = worth, cheapest = cheapest, prices = prices },
+    durs or { 2, 8, 24 }, NS.Deposit8(vendor))
+  if best then
+    r.price, r.hours, r.odds, r.e = best.price, best.hours, best.odds, best.e
+    if best.price < r.top then r.src = "faster" end
+  else r.price, r.e = r.top, 0.95 * r.top end -- (no sales known at all: the price, as it is)
+  if r.status == "guard" then r.price = r.top end
+  r.vendor = vendor
+  if vendor and vendor > 0 then
+    if r.status == "ready" and r.price * 0.95 < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor" end
+    r.e = math.max(r.e, vendor)
+  end
+  return r
+end
 -- red (30 % and under) - yellow - green (70 % and over)
 function NS.OddsColor(p)
   local t = math.max(0, math.min(1, ((p or 0) - 0.3) / 0.4))
@@ -2527,7 +2581,7 @@ end
 -- post (what the Sell page's Auto mostly picks)
 local function dealOdds(r)
   return { copies = r.all and math.max(0, #r.all - (r.qty or 1)) or nil, price = r.sell, worth = r.worth, cheapest = r.next,
-    hours = 8 }
+    hours = r.hours or 8 } -- (the duration the sell analysis chose - NS.SellPlan)
 end
 
 local function rowTooltip(self)
@@ -2714,7 +2768,7 @@ refresh = function()
       c[3]:SetText(listName(r) .. (r.qty > 1 and ("  x" .. r.qty) or ""))
       c[4]:SetText(money(r.lo))
       c[5]:SetText(moneyPlain(r.sell))
-      -- how sure the price list is: the chance it sells at its sell price in an 8 h post, red - yellow - green
+      -- how sure the price list is: the chance it sells at its sell price in the post the sell analysis chose, red - yellow - green
       local odds = NS.SellOdds(r.info, dealOdds(r))
       if odds then row.odds:SetColorTexture(NS.OddsColor(odds)); row.odds:Show() else row.odds:Hide() end
       c[6]:SetText(string.format("%d%%", math.floor(r.roi * 100 + 0.5)))
@@ -3044,6 +3098,12 @@ function NS.DB() return db end
 function NS.SellPrice(key)
   local t = db.targets[realmKey()] and db.targets[realmKey()][key]
   return t and time() - t[2] <= TARGET_AGE and t[1] or nil
+end
+-- what the search saw left out after the buy: the cheapest other (false: none), how many, when - nil: not known
+function NS.BoughtListing(key)
+  local t = db.targets[realmKey()] and db.targets[realmKey()][key]
+  if not (t and t[4]) then return nil end
+  return t[3] or false, t[4], t[2]
 end
 -- the chance that an item of the bags sells within the hours at the price, the cheapest other auction being live
 -- (for the log: what was foreseen against what happened); and the price against that auction (-1: none)

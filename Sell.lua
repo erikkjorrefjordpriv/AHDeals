@@ -104,44 +104,34 @@ local function decide(key, st)
   st.worth, st.conf, st.info = worth, conf, info
   st.hist = NS.PostHistory and NS.PostHistory(st.name) -- (shown: how often ours ran out; the value has it already)
   st.fair = NS.MarketFair and NS.MarketFair(key) -- (for the log only)
-  local lowest = st.liveT and "lowest on the AH" or "lowest in the scan"
-  if st.live then
-    local under = math.max(1, math.floor(st.live))
-    if worth and st.live < worth * GUARD then
-      -- far under its worth: that one is a deal, soon bought (1.12.2026: ours under 0.7 x the usual price sold no more
-      -- often) - wait for it to go
-      st.price, st.src, st.status = under, lowest, "hold"
-      st.note = "the cheapest (" .. money(st.live) .. ") is far below its worth (" .. money(worth) .. ") - wait for it to go"
-    elseif worth and under > worth then
-      st.price, st.src, st.status = math.max(1, math.floor(worth)), "worth (under the cheapest)", "ready"
-    else st.price, st.src, st.status = under, lowest, "ready" end
-  elseif not (st.liveT or st.scanT) then
+  local lowest = st.liveT and "lowest on the AH" or st.boughtT and "lowest when bought" or "lowest in the scan"
+  if not (st.liveT or st.scanT) then
     -- not looked up yet: its worth for now (never posted at that - "Post next" looks it up first)
     st.price, st.src, st.status = worth and math.max(1, math.floor(worth)) or nil, worth and "worth - not looked up yet", nil
     st.prov = worth and true or nil
-  elseif worth then st.price, st.src, st.status = math.max(1, math.floor(worth)), "worth (none listed)", "ready"
-  else st.price, st.src, st.status, st.note = nil, nil, "hold", "not known - type a price" end
-  -- the price (the one above or down to 80 % of the worth) and the duration with the most expected (NS.BestPost)
-  if worth and st.price and st.status == "ready" and NS.BestPost then
-    local top, prices, seen = st.price, {}, {}
-    for _, k in ipairs({ 1, 0.95, 0.9, 0.85, 0.8 }) do
-      local p = math.min(top, math.max(1, math.floor(worth * k)))
-      if not seen[p] then seen[p] = true; prices[#prices + 1] = p end
-    end
-    local db = NS.DB()
-    local durs = db.duration == 4 and { 2, 8, 24 } or { HOURS[db.duration or 2] }
-    local best = NS.BestPost(info, { copies = st.liveN, worth = worth, cheapest = st.live, prices = prices }, durs,
-      NS.Deposit8 and NS.Deposit8(st.vendor))
-    if best then
-      if best.price < top then
-        st.src = string.format("%d%% of its worth (sells faster)", math.floor(100 * best.price / worth + 0.5))
-      end
-      st.price, st.hours, st.odds = best.price, best.hours, best.odds
-    end
+    return
   end
+  -- the one sell analysis, as the Buy page judged it (NS.SellPlan): the price and duration with the most expected
+  local db = NS.DB()
+  local plan = NS.SellPlan and NS.SellPlan(key, worth, info, st.live, st.liveN, st.vendor, st.id,
+    db.duration ~= 4 and { HOURS[db.duration or 2] } or nil)
+  if not plan then st.price, st.src, st.status, st.note = nil, nil, "hold", "not known - type a price"; return end
+  st.worth = plan.worth
+  st.price, st.hours, st.odds, st.status = plan.price, plan.hours, plan.odds, "ready"
+  if plan.status == "guard" then
+    -- far under its worth: that one is a deal, soon bought (1.12.2026: ours under 0.7 x the usual price sold no more
+    -- often) - wait for it to go
+    st.src, st.status, st.hours, st.odds = lowest, "hold", nil, nil
+    st.note = "the cheapest (" .. money(st.live) .. ") is far below its worth (" .. money(plan.worth) .. ") - wait for it to go"
+  elseif plan.src == "faster" then
+    st.src = string.format("%d%% of its worth (sells faster)", math.floor(100 * plan.price / plan.worth + 0.5))
+  elseif plan.src == "worth" then st.src = "worth (under the cheapest)"
+  elseif plan.src == "none" then st.src = "worth (none listed)"
+  else st.src = lowest end
+  if plan.capped then st.src = st.src .. " - worth capped at the usual cheapest" end
   -- never next to what a vendor pays: the auction house must bring 1.5 x that after its cut, else the vendor
-  if st.price and st.status == "ready" and st.vendor and st.vendor > 0 and st.price * 0.95 < (NS.VENDOR_X or 1.5) * st.vendor then
-    st.status, st.note = "hold", "sell to a vendor (" .. money(st.vendor) .. ") - " .. money(st.price) .. " on the AH is too close"
+  if plan.status == "vendor" then
+    st.status, st.note = "hold", "sell to a vendor (" .. money(plan.vendor) .. ") - " .. money(st.price) .. " on the AH is too close"
   end
 end
 
@@ -234,9 +224,13 @@ local function rebuild()
     st.id, st.quality, st.tex = it.id, it.quality, it.tex
     it.st = st
     st.vendor = it.vendor or st.vendor
-    -- the latest scan's lowest price until the row is looked up (a price at once for every row)
+    -- until the row is looked up (a price at once for every row): what the Buy page saw left out once it bought this
+    -- (NS.BoughtListing), else the latest scan's lowest price - the newer, SCAN_FRESH old at most
     if not st.liveT and not st.scanT and not st.status and NS.ScanListing then
       local low, n, t = NS.ScanListing(it.key)
+      local blow, bn, bt = nil, nil, nil
+      if NS.BoughtListing then blow, bn, bt = NS.BoughtListing(it.key) end
+      if blow ~= nil and (low == nil or bt >= t) then low, n, t, st.boughtT = blow, bn, bt, bt end
       if low ~= nil and time() - t <= SCAN_FRESH then
         st.live, st.liveN, st.scanT = low or nil, n, t
         decide(it.key, st)

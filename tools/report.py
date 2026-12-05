@@ -63,8 +63,13 @@ def data_state(db, since):
     return out
 
 
-def run(script):
-    r = subprocess.run([sys.executable, script], cwd=ahdata.here, capture_output=True, text=True, timeout=600)
+def run(script, timeout=1800):
+    """a tool's output; a tool that fails or takes too long is said so and the rest still run (5.12.2026: pricing.py
+    over the old 10 minutes stopped the whole report, and with it Prices.lua, for a day)"""
+    try:
+        r = subprocess.run([sys.executable, script], cwd=ahdata.here, capture_output=True, text=True, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return '%s: stopped after %d minutes' % (os.path.basename(script), timeout // 60)
     return (r.stdout or r.stderr or '').strip()
 
 
