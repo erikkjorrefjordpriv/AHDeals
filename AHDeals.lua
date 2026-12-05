@@ -77,9 +77,14 @@ local PRM = {
   -- posts that run out (posted again each time) and SELL_TEMPO of the price per day until it sells (a little lower
   -- for a faster sale); one that ran out goes up again at the next round of posting, SELL_GAP hours on at the soonest
   SELL_TEMPO = 0.1, SELL_GAP = 8,
+  -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
+  -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
+  VALUE_X = 1,
 }
-do
-  local M = type(AHDealsMarket) == "table" and type(AHDealsMarket.params) == "table" and AHDealsMarket.params or {}
+-- set from outside: Market.lua's params (tools/params.py), then Prices.lua's (the private pricing.py: the factors of the
+-- price list fitted to what sold - 5.12.2026)
+for _, src in ipairs({ AHDealsMarket or false, AHDealsPrices or false }) do
+  local M = type(src) == "table" and type(src.params) == "table" and src.params or {}
   for k, v in pairs(M) do
     if type(PRM[k]) == "number" and type(v) == "number" then PRM[k] = v end
   end
@@ -1734,6 +1739,7 @@ NS.Value = function(key, id, name, quality, tex, noCache)
   end
   if not v then return nil end
   info = tostring(info or "")
+  v = math.floor(v * PRM.VALUE_X + 0.5) -- (what it sells for - see VALUE_X)
   -- before 3.12.2026 the info was "how|index": made by the old rules, which kept only what they were fairly sure of
   return v, info:match("^(%a*)"), info:match("^%a*|[^|]*|(%a+)") or "mid", info
 end
@@ -2439,7 +2445,8 @@ function NS.SellOdds(info, o)
   local spread = tonumber(tostring(info):match("|([%d.]*)$") or "")
   local P = type(AHDealsPrices) == "table" and AHDealsPrices or {}
   local B = type(P.sell) == "table" and #P.sell == 11 and P.sell or PRM.SELL_B
-  local ratio = (o.price and o.worth and o.worth > 0 and o.price > 0) and math.log(o.price / o.worth) or 0
+  -- (the model is fit on the price list before VALUE_X: the worth without it)
+  local ratio = (o.price and o.worth and o.worth > 0 and o.price > 0) and math.log(o.price * PRM.VALUE_X / o.worth) or 0
   local over = (o.price and o.cheapest and o.cheapest > 0 and o.price > 0) and math.max(0, math.log(o.price / o.cheapest)) or 0
   local hours = o.hours or 24
   local z = B[1] + B[2] * math.log(1 + sales) + B[3] * math.log(1 + math.max(0, o.copies or 2))
