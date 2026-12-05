@@ -3102,9 +3102,11 @@ local function readOwned()
       local qty = math.max(1, tonumber(o.quantity) or 1)
       local each = math.floor((tonumber(o.buyoutAmount) or tonumber(o.bidAmount) or 0) + 0.5)
       local status = tonumber(o.status) or 0
-      list[o.auctionID] = string.format("%s|%s|%d|%d|%d|%d", key, name:gsub("|", "/"), qty, each, status,
-        math.floor(tonumber(o.timeLeftSeconds) or 0))
-      local was = old[o.auctionID] and tostring(old[o.auctionID]):match("|(%d+)|%d+$")
+      -- (the seconds left: none when not known - 6.12.2026: a sold one had 4294967294, which "%d" cannot take)
+      local left = tonumber(o.timeLeftSeconds)
+      left = left and left >= 0 and left <= 172800 and tostring(math.floor(left)) or ""
+      list[o.auctionID] = string.format("%s|%s|%d|%d|%d|%s", key, (name:gsub("|", "/")), qty, each, status, left)
+      local was = old[o.auctionID] and tostring(old[o.auctionID]):match("|(%d+)|%d*$")
       -- once per auction (3.12.2026: 138 auctions were logged sold more than once - the list does not always have them)
       if status == 1 and was ~= "1" and not xLogged(rk, o.auctionID) then
         NS.Log("X", key, name, qty, each, o.auctionID)
