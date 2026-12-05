@@ -3598,5 +3598,6 @@ SlashCmdList["AHDEALS"] = function(s)
   s = (s or ""):lower():match("^%s*(.-)%s*$")
   if s == "log" then logSummary()
   elseif s == "selltest" or s == "trial" then NS.TrialReport()
+  elseif s == "timing" then if NS.TimingReport then NS.TimingReport() end
   else toggle() end
 end

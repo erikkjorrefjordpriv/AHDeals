@@ -406,8 +406,11 @@ local function begin(name, sfx)
   queue, inflight = {}, nil
   -- a search of the player's own ends the sweep's run (not the answer to its last search, come late)
   if chain and chain.now ~= name and chain.last ~= name then chain = nil end
+  -- (the timing - db.searchTimes: wait = before each look-up, net / netTO = its answer / the time-outs, cpuRows /
+  -- cpuJudge = ms working on the rows / the answers)
   local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0,
-    looked = 0, got = 0, timeout = 0, deals = 0, sample = {}, t0 = GetTime(), throttle = 0, busy = 0, more = 0, answers = {} }
+    looked = 0, got = 0, timeout = 0, deals = 0, sample = {}, t0 = GetTime(), throttle = 0, busy = 0, more = 0, answers = {},
+    wait = 0, net = 0, netTO = 0, cpuRows = 0, cpuJudge = 0 }
   cur = { name = name, sfx = sfx, state = "searching", seen = {}, st = st, deals = 0, total = 0, checked = 0, at = 0, chain = chain ~= nil }
   local d = getDB()
   if d then
@@ -421,11 +424,37 @@ local function begin(name, sfx)
   if NS.Refresh then NS.Refresh() end
 end
 
+-- The timing of a search (5.12.2026), one line each in db.searchTimes (the last TIMES_MAX; tools/ahdata.py keeps them
+-- all - tools/timing.py, "/ahdeals timing"): "end time|suffix|in a sweep (1/0)|rows|candidates|looked up|answered|
+-- timed out|deals|seconds in all|to send the search (the game's throttle)|its answer (to the first rows)|ms on the rows|
+-- s before the look-ups (throttle, buying, more rows; .05 s after each answer)|s to their answers|s timed out|ms on the
+-- answers|of the wait: throttle|buying|more rows|failed"
+local TIMES_MAX = 500
+local function timed(c)
+  if not c or c.timed then return end
+  c.timed = true
+  local d, st = getDB(), c.st
+  if not d then return end
+  if type(d.searchTimes) ~= "table" then d.searchTimes = {} end
+  local T, now = d.searchTimes, GetTime()
+  local sent = st.tSent and st.tSent - st.t0 or now - st.t0
+  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s", time(),
+    c.name, c.chain and 1 or 0, st.rows, st.cands, st.looked, st.got, st.timeout, st.deals, now - st.t0, sent,
+    st.tRows and st.tRows - (st.tSent or st.t0) or 0, st.cpuRows, st.wait, st.net, st.netTO, st.cpuJudge, st.throttle,
+    st.busy, st.more, c.failed and tostring(c.failed) or "")
+  if #T > TIMES_MAX + 50 then
+    local drop = #T - TIMES_MAX
+    for i = 1, #T - drop do T[i] = T[i + drop] end
+    for i = #T, #T - drop + 1, -1 do T[i] = nil end
+  end
+end
+
 local function report()
   local c = cur
   if not c or c.state ~= "checking" then return end
   c.state, c.done = "done", date("%H:%M")
   c.st.secs = math.floor(GetTime() - (c.st.t0 or GetTime()) + 0.5)
+  timed(c)
   -- a search of the suffix on the menu: the next ticked one goes there and in the search box
   if c.sfx and not c.stepped and not c.failed and c.sfx == current() then
     c.stepped = true
@@ -457,7 +486,7 @@ sendNext = function()
     return
   end
   inflight, job.sent = job, GetTime()
-  if c then c.st.looked = c.st.looked + 1 end
+  if c then c.st.looked, c.st.wait = c.st.looked + 1, c.st.wait + job.sent - (c.readyAt or job.sent) end
   C_Timer.After(POLL, function()
     local n = inflight == job and A.GetNumItemSearchResults and A.GetNumItemSearchResults(job.itemKey) or 0
     if n > 0 then NS.ItemAnswer(job.itemKey, "poll") end
@@ -467,6 +496,7 @@ sendNext = function()
       inflight = nil
       if c then
         c.st.timeout, c.checked = c.st.timeout + 1, c.checked + 1
+        c.st.netTO, c.readyAt = c.st.netTO + GetTime() - job.sent, GetTime()
         if #c.st.answers < 12 then c.st.answers[#c.st.answers + 1] = string.format("%d|-|%.1f", job.itemKey.itemID, GetTime() - job.sent) end
       end
       updateUI()
@@ -497,14 +527,15 @@ local function searchSuffix(name)
       return
     end
     c.waiting = nil
+    c.st.tSent = GetTime()
     local ok = pcall(function()
       if ah.SetDisplayMode and AuctionHouseFrameDisplayMode then ah:SetDisplayMode(AuctionHouseFrameDisplayMode.Buy) end
       ah.SearchBar.SearchBox:SetText(name)
       ah.SearchBar:StartSearch()
     end)
-    if not ok then c.state, c.failed = "done", true end
+    if not ok then c.state, c.failed = "done", "send"; timed(c) end
     C_Timer.After(SEARCH_WAIT, function()
-      if cur == c and c.state == "searching" then c.state, c.failed = "done", true; updateUI() end
+      if cur == c and c.state == "searching" then c.state, c.failed = "done", "no answer"; timed(c); updateUI() end
     end)
     updateUI()
   end
@@ -577,6 +608,48 @@ NS.StopSweep = function() if chain then endChain("Sweep stopped.") end end
 NS.Sweeping = function() return chain end -- (for tests)
 NS.Deals = function() return deals end
 
+-- "/ahdeals timing": where the searches of the last 2 hours spent their time (db.searchTimes; tools/timing.py the same
+-- over all kept)
+NS.TimingReport = function()
+  local d = getDB()
+  local T = d and type(d.searchTimes) == "table" and d.searchTimes or {}
+  local from, n, sw, gaps, gapN, prevEnd = time() - 2 * 3600, 0, 0, 0, 0, nil
+  local s = { total = 0, send = 0, answer = 0, rows = 0, wait = 0, net = 0, to = 0, judge = 0, thr = 0, buy = 0, more = 0,
+    looked = 0, got = 0, timeout = 0, deals = 0 }
+  for _, line in ipairs(T) do
+    local f = {}
+    for x in (line .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+    local t, total = tonumber(f[1]) or 0, tonumber(f[10]) or 0
+    if t >= from and #f >= 20 then
+      n = n + 1
+      if f[3] == "1" then
+        sw = sw + 1
+        local start = t - total
+        if prevEnd and start - prevEnd >= 0 and start - prevEnd < 30 then gaps, gapN = gaps + start - prevEnd, gapN + 1 end
+        prevEnd = t
+      else prevEnd = nil end
+      s.total, s.send, s.answer = s.total + total, s.send + (tonumber(f[11]) or 0), s.answer + (tonumber(f[12]) or 0)
+      s.rows, s.wait, s.net = s.rows + (tonumber(f[13]) or 0) / 1000, s.wait + (tonumber(f[14]) or 0), s.net + (tonumber(f[15]) or 0)
+      s.to, s.judge = s.to + (tonumber(f[16]) or 0), s.judge + (tonumber(f[17]) or 0) / 1000
+      s.thr, s.buy, s.more = s.thr + (tonumber(f[18]) or 0), s.buy + (tonumber(f[19]) or 0), s.more + (tonumber(f[20]) or 0)
+      s.looked, s.got, s.timeout = s.looked + (tonumber(f[6]) or 0), s.got + (tonumber(f[7]) or 0), s.timeout + (tonumber(f[8]) or 0)
+      s.deals = s.deals + (tonumber(f[9]) or 0)
+    end
+  end
+  local function out(text) print("|cff33ff99AHDeals:|r " .. text) end
+  if n == 0 then out("No searches timed in the last 2 hours."); return end
+  local function pc(x) return math.floor(100 * x / math.max(s.total, 0.1) + 0.5) end
+  local rest = s.total - s.send - s.answer - s.rows - s.wait - s.net - s.to - s.judge
+  out(string.format("Searches, last 2 h: %d (%d in sweeps), %d s in all, %d deals%s.", n, sw, s.total, s.deals,
+    gapN > 0 and string.format("; %.1f s between two searches of a sweep", gaps / gapN) or ""))
+  out(string.format("1 send (the game's throttle): %.0f s (%d%%). 2 the auction house's answer: %.0f s (%d%%). 3 the rows: %.1f s (%d%%).",
+    s.send, pc(s.send), s.answer, pc(s.answer), s.rows, pc(s.rows)))
+  out(string.format("4 look-ups (%d): waiting to send %.0f s (%d%% - throttle %.0f, buying %.0f, more rows %.0f), answers %.0f s (%d%%), timed out %d = %.0f s (%d%%).",
+    s.looked, s.wait, pc(s.wait), s.thr, s.buy, s.more, s.net, pc(s.net), s.timeout, s.to, pc(s.to)))
+  out(string.format("5 judging the answers: %.1f s (%d%%). The rest: %.0f s (%d%%). A look-up: %.1f s.", s.judge, pc(s.judge),
+    rest, pc(rest), s.looked > 0 and (s.wait + s.net + s.to + s.judge) / s.looked or 0))
+end
+
 -- the result list of a search: the rows worth a look-up, the most promising first
 local function onBrowse(fresh)
   local d = getDB()
@@ -595,14 +668,17 @@ local function onBrowse(fresh)
     begin(sfx or text, sfx)
   elseif not cur then return end
   local c, st = cur, cur.st
+  local p0 = debugprofilestop()
+  st.tRows = st.tRows or GetTime()
   local rows = {}
   for _, res in ipairs(list) do
     local k = res.itemKey
     if type(k) == "table" and k.itemID and not c.seen[ikText(k)] then c.seen[ikText(k)] = true; rows[#rows + 1] = res end
   end
   if #rows == 0 and c.state ~= "searching" then return end
-  if #rows == 0 and #list == 0 then c.state, c.failed, c.done = "done", "empty", date("%H:%M"); updateUI(); return end
+  if #rows == 0 and #list == 0 then c.state, c.failed, c.done = "done", "empty", date("%H:%M"); timed(c); updateUI(); return end
   c.state = "checking"
+  if not inflight then c.readyAt = GetTime() end
   d.sfxNameBy = type(d.sfxNameBy) == "table" and d.sfxNameBy or {}
   local infos = {}
   for i, res in ipairs(rows) do
@@ -631,6 +707,7 @@ local function onBrowse(fresh)
   if A.HasFullBrowseResults and A.RequestMoreBrowseResults and not A.HasFullBrowseResults() then
     if pcall(A.RequestMoreBrowseResults) then c.more = GetTime() end
   end
+  st.cpuRows = st.cpuRows + debugprofilestop() - p0
   updateUI()
   sendNext()
 end
@@ -656,6 +733,8 @@ local function onItem(itemKey, how)
   if type(itemKey) ~= "table" then return end
   local job, c, d = inflight, cur, getDB()
   if not (job and c and job.itemKey.itemID == itemKey.itemID) then return end -- not ours
+  local p0 = debugprofilestop()
+  c.st.net = c.st.net + GetTime() - (job.sent or GetTime())
   -- db.liveDiag.answers: item ID | how (event, added, poll; - none) | seconds
   if #c.st.answers < 12 then c.st.answers[#c.st.answers + 1] = string.format("%d|%s|%.1f", itemKey.itemID, how or "?", GetTime() - (job.sent or GetTime())) end
   local fresh = d and readItem(itemKey)
@@ -678,6 +757,7 @@ local function onItem(itemKey, how)
   c.st.got, c.checked = c.st.got + 1, c.checked + 1
   inflight = nil
   updateUI()
+  c.st.cpuJudge, c.readyAt = c.st.cpuJudge + debugprofilestop() - p0, GetTime()
   C_Timer.After(0.05, sendNext)
 end
 NS.ItemAnswer = onItem
@@ -761,13 +841,13 @@ ev:SetScript("OnEvent", function(_, e, a1)
   if e == "AUCTION_HOUSE_SHOW" then ahOpen = true; updateUI()
   elseif e == "AUCTION_HOUSE_CLOSED" then
     ahOpen, queue, inflight, chain = false, {}, nil, nil
-    if running() then cur.state, cur.done = "done", date("%H:%M") end
+    if running() then cur.state, cur.done, cur.failed = "done", date("%H:%M"), "closed"; timed(cur) end
     updateUI()
   else
     ahOpen = true -- these come only while it is open (also when it was open before a /reload)
     if e == "AUCTION_HOUSE_BROWSE_FAILURE" then
       asked = nil
-      if cur and cur.state == "searching" then cur.state, cur.failed, cur.done = "done", true, date("%H:%M"); updateUI() end
+      if cur and cur.state == "searching" then cur.state, cur.failed, cur.done = "done", "failure", date("%H:%M"); timed(cur); updateUI() end
     elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then onBrowse(true)
     elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then onBrowse(false)
     else onItem(a1, e == "ITEM_SEARCH_RESULTS_ADDED" and "added" or "event") end
