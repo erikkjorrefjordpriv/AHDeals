@@ -66,6 +66,7 @@ local PRM = {
   -- the price list's sources and how sure it is (valueOf, 3.12.2026)
   W_OWN = 1, W_OWNE = 0.5, F_OWNE = 0.85, W_API = 0.5, F_API = 0.95, W_SOLD = 0.3, W_HIST = 0.2, W_PRIOR = 0.5,
   W_UNSOLD = 0.3, F_UNSOLD = 0.85, W_ALT = 0.5, F_ALT = 1.5, QTY_PER_SALE = 1,
+  W_FAM = 0.25, FAM_MAXW = 4, -- valueOf: the item's sales with its other suffixes (Prices.lua) - per sale, and at most
   HALF_OWN = 14, HALF_API = 7, HALF_SOLD = 7, HALF_HIST = 3,
   LOW_ROI = 1.5,
   -- the sell model (the private sellmodel.py): the chance an auction sells before it runs out, by the sales seen, the other
@@ -666,7 +667,7 @@ local function ownSales(rk)
   ownCache = { rk = rk, n = #log, last = log[#log], map = map }
   return map
 end
-local SRC_LETTER = { own = "o", api = "a", sold = "s", hist = "h", prior = "x", unsold = "u", alt = "c" }
+local SRC_LETTER = { own = "o", api = "a", sold = "s", hist = "h", prior = "x", unsold = "u", alt = "c", fam = "f" }
 
 -- item: as Demand.lua sees it (nil: not gear, no demand known); ratio: the price against the cheapest other auction.
 -- The market's pace when Market.lua has it (NS.MarketRate: the item's or its segment's, scaled to our sales - 1.12.2026:
@@ -1269,6 +1270,8 @@ end
 --         sell at (the scans' asks count up to it, no more):
 --         x F_UNSOLD 0.85 (3.12.2026: those were asked 1.16-1.25 x what the same key sold for), W_UNSOLD 0.3 each;
 --         only pulls it down (or stands alone when nothing else knows the key)
+--   fam   the item's sales with its other suffixes (Prices.lua: each moved by how its suffix sells against the others)
+--         x F_API, W_FAM 0.25 per sale (FAM_MAXW sales' worth at most), HALF_API; not counted as the key's own sales
 --   prior the suffix model: base x index (x SFX_SAFE), or the sales of its segment (x SFX_SAFE_SOLD) - W_PRIOR 0.5, not
 --         counted as evidence
 --   alt   what other gear of its kind sells it down to (Prices.lua cap: the private pricing.py, the alternatives rule on today's
@@ -1279,13 +1282,13 @@ end
 -- search asks LOW_ROI x Min ROI of those, and buys at most 1 + QTY_PER_SALE x sales copies). n = the weight of the
 -- evidence (the prior left out) and spread = its weighted mean distance from the value are shown, not used. Without a sale of any kind: at most what the model says it is worth (WORTH_CAP), and
 -- not known for a suffix item or a thin history without one (as before).
--- Returns the value, how (the source that weighs the most: o own, a api, s sold, h hist, u unsold, x prior, c alt)
--- and the info "how|index|conf|n|spread|own sold/own unsold/api/sold/scans/api unsold|latest|cap|alternatives|cap by|
+-- Returns the value, how (the source that weighs the most: o own, a api, s sold, h hist, u unsold, x prior, c alt, f the other suffixes)
+-- and the info "how|index|conf|n|spread|own sold/own unsold/api/sold/scans/api unsold/other suffixes|latest|cap|alternatives|cap by|
 -- api spread" (latest: the time of the newest evidence; api spread: how far the API's sales were from their median).
 local function valueOf(g, key)
   local rk, now = realmKey(), time()
   local sw, slw, obs, by = 0, 0, {}, {}
-  local cnt, latest = { 0, 0, 0, 0, 0, 0 }, 0
+  local cnt, latest = { 0, 0, 0, 0, 0, 0, 0 }, 0
   local function add(src, price, w)
     if not price or price <= 0 or not w or w <= 0 then return end
     local lp = math.log(price)
@@ -1321,6 +1324,13 @@ local function valueOf(g, key)
       cnt[6] = tonumber(f[8]) or 0
     end
     cap, capN, capBy = tonumber(f[9]), tonumber(f[10]), f[11] ~= "" and f[11] or nil
+    -- the item's sales with its other suffixes, each moved by how its suffix sells against the others (the private
+    -- pricing.py families - 5.12.2026: one 150g "sale" made 26g of an item that sold for 1g30-4g60 with every other suffix)
+    local fp, fw = tonumber(f[12]), tonumber(f[13])
+    if fp and fw then
+      add("fam", fp * PRM.F_API, PRM.W_FAM * math.min(fw, PRM.FAM_MAXW) * age)
+      cnt[7] = tonumber(f[14]) or 0
+    end
   end
   local sales = key and db.sales[rk] and db.sales[rk].key and db.sales[rk].key[key]
   if type(sales) == "table" and type(sales.v) == "table" then
@@ -1392,7 +1402,7 @@ local function valueOf(g, key)
   local conf = sales >= 2 and "high" or sales == 1 and "mid" or "low"
   -- without a sale of any kind it is asks only: no more than what it is worth by the model (the old WORTH_CAP - one
   -- seldom listed has one asking price per scan, often one that does not sell), and never sure
-  local sold = (by.own or 0) + (by.api or 0) + (by.sold or 0) > 0
+  local sold = (by.own or 0) + (by.api or 0) + (by.sold or 0) + (by.fam or 0) > 0
   if not sold then
     if g.worth and lv > math.log(g.worth * PRM.WORTH_CAP) then lv = math.log(g.worth * PRM.WORTH_CAP) end
     if conf == "high" then conf = "mid" end
@@ -1402,8 +1412,8 @@ local function valueOf(g, key)
   for src, w in pairs(by) do
     if w > top then top, how = w, SRC_LETTER[src] end
   end
-  local info = string.format("%s|%s|%s|%.1f|%.2f|%d/%d/%d/%d/%d/%d|%d|%s|%s|%s|%s", how,
-    g.ix and string.format("%.2f", g.ix) or "", conf, n, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], latest,
+  local info = string.format("%s|%s|%s|%.1f|%.2f|%d/%d/%d/%d/%d/%d/%d|%d|%s|%s|%s|%s", how,
+    g.ix and string.format("%.2f", g.ix) or "", conf, n, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], latest,
     cap and tostring(math.floor(cap + 0.5)) or "", capN or "", capBy or "", apiSpread and string.format("%.2f", apiSpread) or "")
   return math.exp(lv), how, info
 end
@@ -2603,7 +2613,7 @@ function NS.ValueLines(worth, info, how, o)
     local c = {}
     for x in cnt:gmatch("%d+") do c[#c + 1] = x end
     local parts = {}
-    for i, what in ipairs({ "own sales", "own unsold", "API sales", "scan sales", "scans", "API unsold" }) do
+    for i, what in ipairs({ "own sales", "own unsold", "API sales", "scan sales", "scans", "API unsold", "other-suffix sales" }) do
       local k = tonumber(c[i]) or 0
       if k > 0 then parts[#parts + 1] = k .. " " .. (k == 1 and what:gsub("s$", "") or what) end
     end
