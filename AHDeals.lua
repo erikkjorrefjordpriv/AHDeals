@@ -2340,6 +2340,9 @@ local function showItem(r)
     pcall(C_AuctionHouse.SendSearchQuery, key, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true)
   end)
 end
+-- the auctions of an item key in the auction house's own list (the Sell page's rows, 5.12.2026); lo: a price for the
+-- commodity page (nil: none)
+NS.ShowItem = function(itemKey, lo) showItem({ itemKey = itemKey, lo = lo or 0 }) end
 
 -- How sure the price list is, and how fast it sells: the chance an auction sells before it runs out (the sell model,
 -- PRM.SELL_B / AHDealsPrices.sell, the private sellmodel.py). info: valueOf's (the sales seen, the API's spread); o: copies

@@ -1,0 +1,5 @@
+<Bindings>
+  <Binding name="AHDEALS_POSTNEXT" header="AHDEALS" category="ADDONS">
+    AHDeals_PostNext()
+  </Binding>
+</Bindings>
