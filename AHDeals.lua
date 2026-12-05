@@ -2205,15 +2205,18 @@ end
 
 -- buying from the list -------------------------------------------------------------------------------------------------
 -- The Buy button of a row shows the price of the cheapest auction the search found for the deal; a click buys that
--- auction and no other (the game wants a click for every purchase). After each purchase the auctions are looked up
--- again (those of this very variant at most the deal's highest price a unit, the cheapest first) before the next can
--- be bought: an auction someone else bought first is never replaced by another one without its price being shown.
+-- auction and no other (the game wants a click for every purchase) - by its auctionID at its price, nothing else.
+-- Whether it was bought: the money (it goes down by the price) or the auction house's error (6.12.2026: no look-up
+-- after each purchase any more - one query less each; the next click buys the next auction the search found). Only
+-- when neither comes within BUY_CONFIRM s, the auctions are looked up again.
 -- Stacked goods (commodities): a click asks the price of the units under the limit, a second click buys them - only
 -- if the price is no more than the button showed.
 local buying -- { key, r, name, step, t, left, bought, list, cands, ci, found, itemKey, commodity, n, expect, total,
 --              pending, err, cheapest, why }
 local BUY_WAIT = 8 -- seconds to wait for an answer of the auction house
+NS.BUY_CONFIRM = 2.5 -- seconds for the money or an error to say whether a purchase went through
 local BUY_BUSY = { search = true, pricing = true, buying = true }
+local notBought
 -- a message of the Buy button: in the window's status line (Search.lua), else in the chat
 local function note(s) if NS.SetStatus then NS.SetStatus(s) else msg(s) end end
 
@@ -2358,6 +2361,26 @@ local function startBuy(r)
   refresh()
 end
 
+-- a purchase went through (the money went down by its price): off the list, the next one ready
+local function boughtOne(b)
+  local a = b.pending
+  b.bought, b.left, b.pending, b.err = b.bought + a.q, b.left - a.q, nil, nil
+  for i, x in ipairs(b.list or {}) do if x.id == a.id then table.remove(b.list, i); break end end
+  b.step = (b.left > 0 and b.list and #b.list > 0) and "ready" or "done"
+  b.r.list, b.r.bought, b.r.left = b.list, b.bought, b.left
+  refresh()
+end
+-- it did not (the auction house said no - gone, bought by someone else): off the list, the next one ready
+notBought = function(b)
+  local a = b.pending
+  note("Not bought" .. (b.err and (": " .. b.err) or "") .. ".")
+  b.pending, b.err = nil, nil
+  for i, x in ipairs(b.list or {}) do if a and x.id == a.id then table.remove(b.list, i); break end end
+  b.step = (b.left > 0 and b.list and #b.list > 0) and "ready" or (b.bought > 0 and "done" or "none")
+  b.r.list = b.list
+  refresh()
+end
+
 local function buyClick(r)
   local A = C_AuctionHouse
   if not (ahOpen and A and A.SendSearchQuery and A.PlaceBid) then note("Open the auction house first."); return end
@@ -2379,11 +2402,14 @@ local function buyClick(r)
     if not a or a.unit > buyLimit(r) then startBuy(r); return end
     if GetMoney() < a.price then note("Not enough gold."); return end
     lastSearch = { key = b.key, t = GetTime() }
-    b.pending, b.err = a, nil
+    b.pending, b.err, b.money0 = a, nil, GetMoney()
     waitFor(b, "buying")
     pcall(A.PlaceBid, a.id, a.price) -- this auction at this price, nothing else
-    -- look again before the next one can be bought: whether it was bought, and what is left
-    C_Timer.After(1.5, function() if buying == b and b.step == "buying" then searchKey(b) end end)
+    -- neither the money nor an error said it: look again - whether it was bought, and what is left
+    C_Timer.After(NS.BUY_CONFIRM, function()
+      if buying ~= b or b.step ~= "buying" or b.pending ~= a then return end
+      if b.err then notBought(b) else searchKey(b) end
+    end)
   elseif b.step == "confirm" then
     if GetMoney() < b.total then note("Not enough gold."); return end
     waitFor(b, "buying")
@@ -2409,7 +2435,7 @@ end
 local buyEv = CreateFrame("Frame")
 for _, e in ipairs({ "ITEM_SEARCH_RESULTS_UPDATED",
   "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED",
-  "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_SHOW_ERROR", "UI_ERROR_MESSAGE", "AUCTION_HOUSE_CLOSED" }) do
+  "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_SHOW_ERROR", "UI_ERROR_MESSAGE", "AUCTION_HOUSE_CLOSED", "PLAYER_MONEY" }) do
   pcall(buyEv.RegisterEvent, buyEv, e) -- an event this client does not know must not stop the rest
 end
 buyEv:SetScript("OnEvent", function(_, e, a1, a2)
@@ -2444,11 +2470,55 @@ buyEv:SetScript("OnEvent", function(_, e, a1, a2)
     end
   elseif e == "AUCTION_HOUSE_SHOW_ERROR" or e == "UI_ERROR_MESSAGE" then
     if b.step == "buying" and b.pending then b.err = type(a2) == "string" and a2 or "the auction house said no" end
+  elseif e == "PLAYER_MONEY" then
+    if b.step == "buying" and b.pending and b.money0 and not b.commodity and GetMoney() <= b.money0 - b.pending.price then
+      boughtOne(b)
+    end
   end
 end)
 NS.IsBuying = function() -- searching or buying now (not done, failed or waiting for a click)
   local st = buying and buying.step
   return st == "search" or st == "buying" or st == "pricing" or st == "confirm"
+end
+
+-- The one button (6.12.2026, Erik: "one button to sweep and buy - I buy everything we find"; Search.lua's Sweep
+-- button): a deal ready to buy -> its cheapest auction, as the row's Buy button would (a click a purchase); else a sweep.
+-- The deal: of those found in the last NS.BUY_FRESH s with an auction left, the most profit on its next auction (what a
+-- unit brings - the sell analysis - less its price) first.
+NS.BUY_FRESH = 600
+NS.NextDeal = function()
+  local best, bp, n, now = nil, nil, 0, time()
+  for _, r in ipairs(NS.Deals and NS.Deals() or {}) do
+    local a = r.list and r.list[1]
+    if a and (r.left or r.qty) > 0 and now - (r.at or 0) <= NS.BUY_FRESH and not r.g.commodity
+      and not (buying and buying.r == r and (buying.step == "none" or buying.step == "fail")) then
+      n = n + 1
+      local p = ((r.profit or 0) + (r.cost or 0)) / math.max(1, r.qty or 1) - a.unit
+      if not best or p > bp then best, bp = r, p end
+    end
+  end
+  return best, n
+end
+NS.MainClick = function()
+  if not ahOpen or NS.IsBuying() and not (buying and buying.step == "confirm") then return end
+  if buying and buying.step == "confirm" then buyClick(buying.r); return end
+  local r = NS.NextDeal()
+  if r then buyClick(r) elseif NS.StartSweep and not (NS.Sweeping and NS.Sweeping()) then NS.StartSweep() end
+end
+-- its text and whether it can be clicked (sweeping: a sweep runs; canSweep: one could start); nil: Search.lua decides
+NS.MainLabel = function(sweeping, canSweep)
+  if not ahOpen then return "Sweep", false end
+  if buying and buying.step == "confirm" then return "OK " .. moneyShort(buying.total), true end
+  if NS.IsBuying() then return "...", false end
+  local r, n = NS.NextDeal()
+  if r then
+    local c = r.list[1].price
+    local p = c >= 10000 and string.format("%dg%02d", math.floor(c / 10000), math.floor(c / 100) % 100)
+      or c >= 100 and (math.floor(c / 100) .. "s") or (c .. "c")
+    return "Buy " .. p .. (n > 1 and (" (" .. n .. ")") or ""), true
+  end
+  if sweeping then return "Sweeping...", false end
+  return "Sweep", canSweep and true or false
 end
 
 -- a click on a row: the auctions of that very item (and suffix) in the auction house - to see the prices around it
@@ -2985,6 +3055,7 @@ refresh = function()
     else row:Hide() end
   end
   win.empty:SetText(n == 0 and "No deals yet - press Sweep, or pick a suffix." or "")
+  if NS.SearchUpdate then NS.SearchUpdate() end -- (the one button: Buy the next deal / Sweep)
 end
 
 toggle = function(show)

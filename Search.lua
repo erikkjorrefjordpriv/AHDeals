@@ -20,10 +20,13 @@ local ADDON, NS = ...
 -- one next (db.sfxAt). The menu's order: AHDealsPrices.sweep first (the private sweep.py: per suffix, the deals a search
 -- would have found a day in Blizzard's snapshots, by ROI x the chance to sell - the number by each name; ticked by
 -- default when above 0), then the index.
--- Sweep (the button by the menu): a search as Search does, going on to the next ticked suffix until one finds deals or
--- each ticked one was searched once; Stop, a search of the player's own or the auction house closing ends it. Nothing
--- is searched that a click did not start (as Auctionator: one click, several searches). It searches what Search would:
--- the suffix on the menu, then the next ticked one round the menu - the next Sweep goes on where the last one stopped.
+-- Sweep - the one button (6.12.2026, AHDeals.lua NS.MainClick: "one button to sweep and buy - I buy everything found"):
+-- a deal ready -> it buys the deal's cheapest auction, the most profit first (a click a purchase, as the game wants);
+-- else it starts a sweep: each ticked suffix searched once in turn, the deals piling up in the list while the next
+-- ones are searched (buying goes first: the look-ups wait for it). No Stop: a click on a suffix in the menu, a search
+-- of the player's own or the auction house closing ends it. Nothing is searched that a click did not start (as
+-- Auctionator: one click, several searches). It searches what Search would: the suffix on the menu, then the next
+-- ticked one round the menu - the next Sweep goes on where the last one stopped.
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -207,14 +210,18 @@ end
 
 local function updateUI()
   if not ui then return end
-  ui.sweep:SetText(chain and "Stop" or "Sweep")
-  ui.sweep:SetEnabled(chain ~= nil or ahOpen and current() ~= nil)
+  -- the one button (AHDeals.lua NS.MainLabel): Buy the next deal, "..." while buying, Sweeping, Sweep
+  local text, on
+  if NS.MainLabel then text, on = NS.MainLabel(chain ~= nil, ahOpen and current() ~= nil) end
+  ui.sweep:SetText(text or (chain and "Sweeping..." or "Sweep"))
+  ui.sweep:SetEnabled(on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false)
   ui.pick:SetText(current() or "-")
   ui.status:SetText(statusText())
   fillPanel()
 end
 
 -- a message (of the Buy button) in the status line for 10 seconds
+NS.SearchUpdate = function() updateUI() end
 NS.SetStatus = function(text)
   note = { text = text, t = GetTime() }
   updateUI()
@@ -468,16 +475,20 @@ local sendNext
 sendNext = function()
   if inflight or not ahOpen then return end
   local c = cur
-  -- what it waits for, in db.liveDiag: busy (the Buy button searches), throttle (the game's), more (rows coming)
-  if busy() then if c then c.st.busy = c.st.busy + 1 end; C_Timer.After(1, sendNext); return end
+  -- nothing left to look up: done at once (6.12.2026: it waited for the game's throttle first - 30 % of a sweep's time)
+  if #queue == 0 then
+    if c and c.more and GetTime() - c.more < 5 then c.st.more = c.st.more + 0.5; C_Timer.After(0.5, sendNext); return end
+    report()
+    return
+  end
+  -- what it waits for, in db.liveDiag: busy (buying), throttle (the game's), more (rows coming)
+  if busy() then if c then c.st.busy = c.st.busy + 0.2 end; C_Timer.After(0.2, sendNext); return end
   if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then
     if c then c.st.throttle = c.st.throttle + 0.2 end
     C_Timer.After(0.2, sendNext)
     return
   end
-  if c and c.more and GetTime() - c.more < 5 and #queue == 0 then c.st.more = c.st.more + 0.5; C_Timer.After(0.5, sendNext); return end
   local job = table.remove(queue, 1)
-  if not job then report(); return end
   local order = Enum and Enum.AuctionHouseSortOrder
   local ok = pcall(A.SendSearchQuery, job.itemKey, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true)
   if not ok then
@@ -569,19 +580,17 @@ local function chainStep()
   if not ahOpen then endChain(); return end
   if running() or busy() then return end
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
-  if ch.found > 0 then
-    endChain(string.format("|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %s.", ch.found, ch.found == 1 and "" or "s",
-      cur and cur.name or "?"))
-    return
-  end
   if ch.left <= 0 then
-    endChain(string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
+    endChain(ch.found > 0 and string.format("|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %d suffixes.", ch.found,
+      ch.found == 1 and "" or "s", ch.i) or string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
     return
   end
   if GetTime() < (ch.wait or 0) then return end
   local name = nextSuffix(ch.done)
   if not name then
-    endChain(ch.i == 0 and "Tick the suffixes to sweep in the menu." or string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
+    endChain(ch.i == 0 and "Tick the suffixes to sweep in the menu." or ch.found > 0 and string.format(
+      "|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %d suffixes.", ch.found, ch.found == 1 and "" or "s", ch.i)
+      or string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
     return
   end
   ch.left, ch.i, ch.now, ch.last, ch.done[name] = ch.left - 1, ch.i + 1, name, name, true
@@ -604,6 +613,7 @@ local function startSweep()
   updateUI()
 end
 NS.Sweep = startSweep -- (for tests)
+NS.StartSweep = startSweep
 NS.StopSweep = function() if chain then endChain("Sweep stopped.") end end
 NS.Sweeping = function() return chain end -- (for tests)
 NS.Deals = function() return deals end
@@ -787,7 +797,9 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   pick:SetSize(134, 24); pick:SetPoint("TOPLEFT", 8, -30)
   local sweepBtn = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
   sweepBtn:SetSize(buyW or 112, 24); sweepBtn:SetPoint("TOPLEFT", page, "TOPLEFT", buyX or 478, -30); sweepBtn:SetText("Sweep")
-  sweepBtn:SetScript("OnClick", function() if chain then NS.StopSweep() else startSweep() end end)
+  sweepBtn:SetScript("OnClick", function()
+    if NS.MainClick then NS.MainClick() elseif not chain then startSweep() end
+  end)
   local arrow = pick:CreateTexture(nil, "OVERLAY")
   arrow:SetSize(16, 16); arrow:SetPoint("RIGHT", -6, 0); arrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
   local status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -803,7 +815,7 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   bg:SetColorTexture(0.05, 0.05, 0.07, 0.98); bg:SetAllPoints()
   local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   hint:SetPoint("TOPLEFT", 10, -8)
-  hint:SetText("Click a suffix to search it now. Sweep searches the ticked ones in turn.")
+  hint:SetText("Click a suffix to search it now. Sweep searches the ticked ones in turn; then each click buys the next deal.")
   panel.entries = {}
   pick:SetScript("OnClick", function()
     if panel:IsShown() then panel:Hide() else panel:Show(); fillPanel() end

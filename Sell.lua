@@ -10,7 +10,8 @@ local ADDON, NS = ...
 -- the lowest buyout on the auction house: at first the latest scan's (NS.ScanListing, when it is at most half an hour
 -- old - every row has a price at once), looked up live for the row posted next and the one after it (again when older
 -- than a minute: "Post next" never posts at a price older than that), for rows the scan does not know and for those
--- it holds back:
+-- it holds back. An item bought from the Deals page goes by what the Buy page's look-up saw when it found the deal
+-- (NS.BoughtListing) for BOUGHT_FRESH, with no look-up of its own (6.12.2026: one query less an item):
 --   1. listed: the lowest buyout, but never above the worth
 --   2. nothing listed: the worth
 --   3. held back (red) when the lowest buyout is far below the worth (SELL_GUARD) - wait for that one to go - or when
@@ -32,6 +33,13 @@ local ROWS, ROW_H, WIDTH = 14, 20, 600
 local FRESH, TIMEOUT = 60, 5
 local POST_TRIES = 3 -- posts the game did not take before the row is held back
 local SCAN_FRESH = 30 * 60 -- s: the latest scan's lowest price stands in for a look-up until it is this old
+local BOUGHT_FRESH = 15 * 60 -- s: what the Buy page's look-up saw is posted at, with no look-up, until it is this old
+-- what the price is set against is new enough to post at: looked up within `within` s (FRESH), or - not looked up -
+-- the Buy page's look-up, BOUGHT_FRESH old at most
+local function freshEnough(st, within)
+  if st.liveT then return GetTime() - st.liveT <= (within or FRESH) end
+  return st.boughtT ~= nil and st.scanT == st.boughtT and time() - st.boughtT <= BOUGHT_FRESH
+end
 local GUARD = NS.P and NS.P.SELL_GUARD or 0.7 -- (AHDeals.lua PRM)
 -- the game offers 2, 8 and 24 hours (1, 2, 3)
 local HOURS = { 2, 8, 24 }
@@ -357,10 +365,9 @@ local function tick()
       if not st.manual and st.status ~= "searching" and st.status ~= "posting" and (st.tries or 0) < 2
         and not (st.failT and now - st.failT < 10) then
         if st.checked then
-          local age = st.liveT and now - st.liveT or math.huge
           if st.status ~= "hold" then
             ahead = ahead + 1
-            if ahead <= 2 and not next2 and age > (ahead == 1 and FRESH or FRESH - 20) then next2 = it end
+            if ahead <= 2 and not next2 and not freshEnough(st, ahead == 1 and FRESH or FRESH - 20) then next2 = it end
           end
           if not noinfo and not st.liveT and not st.scanT then noinfo = it end
           if not held and st.status == "hold" and not st.liveT and st.scanT then held = it end
@@ -438,8 +445,9 @@ local function postNext()
   local it = nextRow()
   if not it or it.st.status ~= "ready" then return end -- its price is being looked up again: wait for it
   local st = it.st
-  -- never at a price older than FRESH (the scan's, or one looked up a while ago): look it up, the next click posts
-  if not st.liveT or GetTime() - st.liveT > FRESH then
+  -- never at a price older than FRESH (the scan's, or one looked up a while ago) - or BOUGHT_FRESH, what the Buy page
+  -- saw: look it up, the next click posts
+  if not freshEnough(st) then
     if not searching and throttleReady() and startSearch(it) then refresh() end
     return
   end
