@@ -80,6 +80,7 @@ local PRM = {
   -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
   -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
   VALUE_X = 1,
+  OUT_D = math.log(3), -- valueOf: how far (log) from the rest an observation weighs half
 }
 -- set from outside: Market.lua's params (tools/params.py), then Prices.lua's (the private pricing.py: the factors of the
 -- price list fitted to what sold - 5.12.2026)
@@ -1359,6 +1360,22 @@ local function valueOf(g, key)
   if unsoldP and (sw <= 0 or slw / sw > math.log(unsoldP)) then add("unsold", unsoldP, unsoldW) end
   if cap and sw > 0 and slw / sw > math.log(cap * PRM.F_ALT) then add("alt", cap * PRM.F_ALT, PRM.W_ALT) end
   if sw <= 0 then return nil end
+  -- one far from the rest weighs less: x 1 / (1 + (its distance from the weighted median / OUT_D)^2) - 2 x off 0.7, 3 x
+  -- off 0.5, 25 x off 0.1 (5.12.2026: an API "sale" at 150g - a listing seen in one snapshot, likely taken back -
+  -- against 1-5g for the item with every other suffix and its own unsold at 3g50 made it 26g)
+  if #obs > 1 then
+    table.sort(obs, function(x, y) return x[1] < y[1] end)
+    local half, acc, med = sw / 2, 0, obs[#obs][1]
+    for _, o in ipairs(obs) do
+      acc = acc + o[2]
+      if acc >= half then med = o[1]; break end
+    end
+    sw, slw, by = 0, 0, {}
+    for _, o in ipairs(obs) do
+      o[2] = o[2] / (1 + ((o[1] - med) / PRM.OUT_D) ^ 2)
+      sw, slw, by[o[3]] = sw + o[2], slw + o[2] * o[1], (by[o[3]] or 0) + o[2]
+    end
+  end
   local lv = slw / sw
   local n = sw - (by.prior or 0) - (by.alt or 0)
   local dev = 0
@@ -2563,6 +2580,13 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs)
   return r
 end
 -- red (30 % and under) - yellow - green (70 % and over)
+-- The chance it sells within a day at that price, posted again as it runs out (each SELL_GAP hours at the soonest):
+-- what the red - yellow - green says, the same whatever the duration (5.12.2026: the color was one post's chance - a
+-- 2 h post at 30 % showed red where 8 h posts showed green; reposted, 2 h at 30 % is 66 % within the day)
+function NS.DayOdds(q, hours)
+  if not q then return nil end
+  return 1 - (1 - q) ^ (24 / math.max(hours or 24, PRM.SELL_GAP))
+end
 function NS.OddsColor(p)
   local t = math.max(0, math.min(1, ((p or 0) - 0.3) / 0.4))
   if t < 0.5 then return 0.95, 0.25 + 1.14 * t, 0.2 end
@@ -2593,9 +2617,10 @@ function NS.ValueLines(worth, info, how, o)
     local odds, sales = NS.SellOdds(info, o)
     if odds then
       local copies = o.copies
-      GameTooltip:AddDoubleLine(string.format("Sells in one %d h post", o.hours or 24), string.format("%d%% (%d sale%s seen, %s other%s out)%s",
-        math.floor(odds * 100 + 0.5), sales, sales == 1 and "" or "s", copies and tostring(copies) or "?",
-        copies == 1 and "" or "s", ago), 1, 0.82, 0, NS.OddsColor(odds))
+      local day = NS.DayOdds(odds, o.hours or 24)
+      GameTooltip:AddDoubleLine("Sells within a day", string.format("%d%% (%d h posts, %d%% each; %d sale%s seen, %s other%s out)%s",
+        math.floor(day * 100 + 0.5), o.hours or 24, math.floor(odds * 100 + 0.5), sales, sales == 1 and "" or "s",
+        copies and tostring(copies) or "?", copies == 1 and "" or "s", ago), 1, 0.82, 0, NS.OddsColor(day))
     end
     cap = tonumber(cap)
     if cap and cap > 0 then
@@ -2806,7 +2831,7 @@ refresh = function()
       c[5]:SetText(moneyPlain(r.sell))
       -- how sure the price list is: the chance it sells at its sell price in the post the sell analysis chose, red - yellow - green
       local odds = NS.SellOdds(r.info, dealOdds(r))
-      if odds then row.odds:SetColorTexture(NS.OddsColor(odds)); row.odds:Show() else row.odds:Hide() end
+      if odds then row.odds:SetColorTexture(NS.OddsColor(NS.DayOdds(odds, r.hours or 8))); row.odds:Show() else row.odds:Hide() end
       c[6]:SetText(string.format("%d%%", math.floor(r.roi * 100 + 0.5)))
       row.buy:SetText(buyLabel(r)); row.buy:SetEnabled(ahOpen)
       row:SetAlpha(r.old and 0.5 or 1)
@@ -2908,6 +2933,46 @@ end
 
 -- the saved file kept lean (5.12.2026: 26 MB, ~10 MB of it read by nothing) -------------------------------------------
 -- at load: what is past every reader's limit, and what nothing reads any more
+-- The level bands changed (5.12.2026: 1-5 -> "37-49" ...): what the segments learned under an old band - their sales
+-- (db.sales seg: ratios to the base price at their level, so they hold across a band) and the suffix index (db.suffix)
+-- - goes to each new band, from the old band that covered most of it; without this the suffix model lost its segments
+-- by level until they were learned again (5.12.2026: an item at 6g went to 26g, a 150g "sale" no longer held down)
+local OLD_BANDS = { ["1"] = { 1, 19 }, ["2"] = { 20, 29 }, ["3"] = { 30, 39 }, ["4"] = { 40, 49 }, ["5"] = { 50, 60 } }
+local function deepCopy(v)
+  if type(v) ~= "table" then return v end
+  local c = {}
+  for k, x in pairs(v) do c[k] = deepCopy(x) end
+  return c
+end
+local function reband(t)
+  if type(t) ~= "table" then return end
+  local old = {}
+  for k, v in pairs(t) do
+    local head, b = tostring(k):match("^(.*|)([1-5])$")
+    if head and OLD_BANDS[b] then old[#old + 1] = { head, OLD_BANDS[b], v, k } end
+  end
+  local best = {} -- new key -> { overlap, value }
+  for _, o in ipairs(old) do
+    t[o[4]] = nil
+    for _, nb in ipairs(LEVEL_BANDS) do
+      local over = math.min(nb[2], o[2][2]) - math.max(nb[1], o[2][1]) + 1
+      local nk = o[1] .. nb[1] .. "-" .. nb[2]
+      if over > 0 and t[nk] == nil and (not best[nk] or over > best[nk][1]) then best[nk] = { over, o[3] } end
+    end
+  end
+  for nk, b in pairs(best) do t[nk] = deepCopy(b[2]) end
+end
+local function rebandAll()
+  if db.bandsV == 2 then return end
+  for _, s in pairs(type(db.sales) == "table" and db.sales or {}) do if type(s) == "table" then reband(s.seg) end end
+  for _, s in pairs(type(db.suffix) == "table" and db.suffix or {}) do reband(s) end
+  -- and the price list worked out since without them: again at its next look
+  for rk, vals in pairs(type(db.values) == "table" and db.values or {}) do
+    if type(vals) == "table" then for key in pairs(vals) do NS.ForgetValue(key, rk) end end
+  end
+  db.bandsV = 2
+end
+
 local function tidy()
   local now = time()
   db.rates, db.cardLog, db.cardPos, db.sfxLast = nil, nil, nil, nil -- (read by nothing)
@@ -3072,6 +3137,7 @@ ev:SetScript("OnEvent", function(_, e, arg)
       for key in pairs(AP.keys) do NS.ForgetValue(key, rk) end
       db.pricesT = AP.t
     end
+    rebandAll()
     tidy()
     -- once (3.12.2026): the keys we sold or got back before the price list weighed our own sales
     if db.valuesV ~= 2 then

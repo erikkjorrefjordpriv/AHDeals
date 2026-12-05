@@ -567,9 +567,9 @@ refresh = function()
       c[3]:SetText(it.short or it.link)
       c[4]:SetText(it.count)
       c[PRICE_COL]:SetText(st.price and money(st.price) or "-")
-      -- how sure the price list is: the chance it sells at its worth, red - yellow - green (NS.SellOdds)
+      -- the chance it sells within a day at its price, red - yellow - green (NS.SellOdds, NS.DayOdds)
       local odds = st.odds or (st.info and NS.SellOdds and NS.SellOdds(st.info, sellAsk(st)))
-      if odds then row.odds:SetColorTexture(NS.OddsColor(odds)); row.odds:Show() else row.odds:Hide() end
+      if odds then row.odds:SetColorTexture(NS.OddsColor(NS.DayOdds(odds, sellAsk(st).hours))); row.odds:Show() else row.odds:Hide() end
       c[6]:SetText(info(st))
       row.sel:SetShown(selected == it.key)
       row.nxt:SetShown(nxt == it and ahOpen and not posting)
