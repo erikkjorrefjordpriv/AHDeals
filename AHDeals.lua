@@ -3019,7 +3019,7 @@ end
 
 -- the log -------------------------------------------------------------------------------------------------------------
 -- What was posted, sold, expired and bought - the only real answer to "does it sell, and for how much".
--- db.log[realm] = { { kind, time, key, name, qty, a, b, c, mail }, ... }, the last 3000 entries:
+-- db.log[realm] = { { kind, time, key, name, qty, a, b, c, mail }, ... }, the last 14 days (30000 entries at most):
 --   "P" posted from the Sell page:  a = price each, b = hours, c = deposit
 --   "S" sold:                       a = the price paid (all of it), b = deposit paid back, c = the auction house's cut
 --   "E" expired, "C" cancelled:     the item came back by mail
@@ -3032,7 +3032,9 @@ end
 -- S, E, C and B are read from the mailbox when it is open (the auction house's invoices); mail = the time the mail
 -- runs out, which tells when it arrived. A mail is logged once: db.mailSeen[realm] remembers it by what it says and
 -- when it runs out (two mails saying the same and running out together count as two).
-local LOG_MAX, MAIL_SLACK = 3000, 600
+-- 14 days: our own sales weigh in for weeks (PRM.HALF_OWN; 5.12.2026: 3000 entries were 2 days). The old ones go in a
+-- batch once a day or 500 entries over (each removal shifts the whole list).
+local LOG_MAX, LOG_DAYS, MAIL_SLACK = 30000, 14, 600
 function NS.Log(kind, key, name, qty, a, b, c, mail, chance, ratio, plan, ctx)
   if not db then return end
   local rk = realmKey()
@@ -3048,7 +3050,13 @@ function NS.Log(kind, key, name, qty, a, b, c, mail, chance, ratio, plan, ctx)
   log[#log + 1] = { kind, time(), key or false, name or false, qty or 1, a or 0, b or 0, c or 0, mail or false, chance or false,
     ratio or false, plan or false }
   if ctx then log[#log][15] = ctx end
-  if #log > LOG_MAX then table.remove(log, 1) end
+  local now, n = time(), #log
+  if n > LOG_MAX + 500 or (tonumber(log[1][2]) or now) < now - (LOG_DAYS + 1) * 86400 then
+    local cut, drop = now - LOG_DAYS * 86400, math.max(0, n - LOG_MAX)
+    while drop < n - 1 and (tonumber(log[drop + 1][2]) or now) < cut do drop = drop + 1 end
+    for i = 1, n - drop do log[i] = log[i + drop] end
+    for i = n - drop + 1, n do log[i] = nil end
+  end
   -- a sale or an expiry tells the price list something new about the item (its own sales weigh the most)
   if (kind == "S" or kind == "E") and key and NS.ForgetValue then NS.ForgetValue(key) end
 end
