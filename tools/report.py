@@ -93,7 +93,7 @@ def make(day=None):
     lines += ['', '## How fast the market sells (tools/turnover.py)', '', '```', run('turnover.py'), '```',
               '', '## The alternatives rule against our buys (tools/backtest.py)', '', '```', run('backtest.py'), '```',
               '', '## Ideas under test (tools/ideas.py)', '', '```', run('ideas.py'), '```',
-              '', '## The sell test (tools/selltest.py)', '', '```', run('selltest.py'), '```', '']
+              '', '## The price trial (tools/selltest.py)', '', '```', run('selltest.py'), '```', '']
     os.makedirs(REPORTS, exist_ok=True)
     path = os.path.join(REPORTS, day.strftime('%Y%m%d') + '.md')
     with open(path + '.part', 'w', encoding='utf-8') as f:

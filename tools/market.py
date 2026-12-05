@@ -14,7 +14,7 @@ price against the cheapest other auction, then sold or came back) - the rates in
 """
 import math, os, statistics, time
 from collections import defaultdict, deque
-import ahdata, params, segments, turnover as T
+import ahdata, params, segments, selltest, turnover as T
 
 POS = ('cheapest', 'up to 5 % over', '5-25 % over', 'more')
 LIMITS = (1.0001, 1.05, 1.25)
@@ -155,7 +155,8 @@ def write(pos, rate, item_rate, scale, span):
              '-- up to 5 %, 5-25 %, more than 25 % over the cheapest other auction, against the cheapest',
              'AHDealsMarket = {',
              '  t = %d, scale = %.2f, pos = { %s },' % (time.time(), scale, ', '.join('%.3f' % p for p in pos))]
-    lines += params.lua()  # the algorithm's parameters (tools/params.py)
+    # the algorithm's parameters (tools/params.py), with what a unit brings when its first post runs out (selltest.py)
+    lines += params.lua({'SELL_FALL': selltest.fallback()})
     lines += ['  role = {']
     lines += ['    ["%s"] = "%s",' % (s.replace('"', '\\"'), r) for s, r in sorted(roles.items())]
     lines += ['  },', '  seg = {']

@@ -78,9 +78,12 @@ local PRM = {
   -- posts that run out (posted again each time) and SELL_TEMPO of the price per day until it sells (a little lower
   -- for a faster sale); one that ran out goes up again at the next round of posting, SELL_GAP hours on at the soonest
   SELL_TEMPO = 0.1, SELL_GAP = 8,
-  -- the sell test (NS.SellPlan, tools/selltest.py): a first post with the cheapest other SELL_TEST_GAP x its worth and
-  -- more goes, in half of the cases (by key and day), at SELL_TEST_X x its worth (still under the cheapest); 1: off
-  SELL_TEST_X = 1.1, SELL_TEST_GAP = 1.1,
+  -- the price trial (NS.TrialPick): the prices of a first post, x its worth (1: the plain price; { 1 }: off); what a unit
+  -- brings when that post runs out, x its worth (tools/selltest.py, Market.lua); at least this share for each price;
+  -- the days of the log it learns from; its prior: posts' worth, and how the sold share falls with the price (logit per
+  -- log of the price over the worth - 5.12.2026: our own posts, 1.0 / 1.1 / 1.2 x sold 65 / 45 / 33 %)
+  SELL_ARMS = { 1, 1.1, 1.2, 1.35 }, SELL_FALL = 0.6, SELL_EXPLORE = 0.05, SELL_WINDOW = 7, SELL_PRIOR_N = 8,
+  SELL_SLOPE = 7.5, SELL_QBASE = 0.67,
   -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
   -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
   VALUE_X = 1,
@@ -2552,18 +2555,129 @@ end
 -- { worth, capped, top (the price to start from), price, hours, odds, e (what a unit brings, expected: after the cut,
 -- the deposits of the posts that run out and the waiting), status "ready" / "guard" (the cheapest far under the worth:
 -- a deal, soon bought - wait for it to go) / "vendor" (a vendor pays about as much), src "lowest" / "worth" / "none" /
--- "faster" (under the cheapest, to sell sooner) / "test" (the sell test's higher price), arm (the sell test: "A" as
--- before, "B" the higher price; nil: not in it) }
+-- "faster" (under the cheapest, to sell sooner) / "test" (the price trial's higher price), arm (the price trial's:
+-- "near:1.2" - the case and the price x the worth; nil: not in it), trial (NS.TrialPick's) }
 -- first: the first post of it since its last sale (none of ours ran out since - the Sell page; nil: the Buy page,
--- never in the test: a deal is judged at the plain price)
--- The sell test (5.12.2026): our posts at the worth sold 65 % a post, at 1.1 x 45 %, 1.2 x 33 % - over the worth less
--- each post brings; but with the cheapest other 1.1 x ours and more (42 % of our posts at the worth) 68 % sold, 21 %
--- within 2 h, and of higher prices there it was not known (19 posts). Half of those first posts (by key and day:
--- NS.SellArm) go at SELL_TEST_X x the worth; the log keeps the arm (ctx), tools/selltest.py compares the two.
-NS.SellArm = function(key)
+-- never in the trial: a deal is judged at the plain price)
+--
+-- The price trial (5.12.2026, measured and adjusted with each mail): a first post where nothing cheaper sits close -
+-- none out ("none"), the cheapest other 1.1 - 1.3 x its worth ("near"), 1.3 x and more ("far") - goes at one of
+-- SELL_ARMS x its worth (1: the plain price; never over the cheapest). What each brings: of its posts in the log (the
+-- last SELL_WINDOW days; our posts from before too, by their price against their value) the share sold, x 95 % of the
+-- price, and what is left x SELL_FALL (what a unit brought after its first post ran out). The price is drawn by how
+-- likely it is the best (at least SELL_EXPLORE each, to keep measuring as the market moves), the same for an item
+-- within the hour. (5.12.2026: first posts at the worth sold 67 %, and a unit whose first post ran out brought 0.72 x
+-- the worth in the end; over all the worth brought the most - with the cheapest other far over ours it was not known)
+function NS.TrialCase(worth, cheapest)
+  if not cheapest then return "none" end
+  local g = cheapest / worth
+  if g >= 1.3 then return "far" elseif g >= 1.1 then return "near" end
+end
+-- the arm of a logged post (its ctx: "cheapest|usual|value|...|arm"): its case and the index of its price in SELL_ARMS
+-- - as logged, or (before) by its price against the value; nil: none
+function NS.TrialCell(ctx, price)
+  local f = {}
+  for x in (ctx .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+  local case, m = (f[8] or ""):match("^(%a+):([%d.]+)$")
+  if not case then
+    local v, live = tonumber(f[3]), tonumber(f[1])
+    if not v or v <= 0 or not price or price <= 0 or (live and price > live) then return nil end
+    case, m = NS.TrialCase(v, live), price / v
+    if not case then return nil end
+  end
+  m = tonumber(m)
+  for i, a in ipairs(PRM.SELL_ARMS) do
+    if math.abs(m / a - 1) <= 0.04 then return case .. ":" .. i end
+  end
+end
+-- of the log (the last SELL_WINDOW days, first posts): { ["near:2"] = { posts done, sold } }
+function NS.TrialStats()
+  local rk = realmKey()
+  local log = db and db.log and db.log[rk] or {}
+  local c = NS.trialCache
+  if c and c.rk == rk and c.n == #log and c.last == log[#log] then return c.cells, c end
+  local cells, open, since, from = {}, {}, {}, time() - PRM.SELL_WINDOW * 86400
+  for _, e in ipairs(log) do
+    local kind, name = e[1], e[4]
+    if name and kind == "P" then
+      local cell = (since[name] or 0) == 0 and (tonumber(e[2]) or 0) >= from and (tonumber(e[5]) or 1) == 1
+        and type(e[15]) == "string" and NS.TrialCell(e[15], tonumber(e[6])) or false
+      open[name] = open[name] or {}
+      table.insert(open[name], cell)
+    elseif name and (kind == "S" or kind == "E") then
+      since[name] = kind == "S" and 0 or (since[name] or 0) + 1
+      local o = open[name]
+      local cell = o and #o > 0 and table.remove(o, 1)
+      if cell then
+        local t = cells[cell] or { 0, 0 }
+        cells[cell] = t
+        t[1], t[2] = t[1] + 1, t[2] + (kind == "S" and 1 or 0)
+      end
+    end
+  end
+  c = { rk = rk, n = #log, last = log[#log], cells = cells, probs = {} }
+  NS.trialCache = c
+  return cells, c
+end
+-- each arm (arms: { { i = its index in SELL_ARMS, r = its price x the worth } }) in a case: q (the share sold, its
+-- posterior: a Beta with the prior SELL_PRIOR_N posts at the worth's share less SELL_SLOPE per log of the price), sd,
+-- n and s (posts and sold), e (what a unit brings x the worth) and p (how likely it is the best, at least SELL_EXPLORE)
+function NS.TrialProbs(case, arms)
+  local cells = NS.TrialStats()
+  local N, F = PRM.SELL_PRIOR_N, PRM.SELL_FALL
+  local b = cells[case .. ":1"] or { 0, 0 }
+  local q1 = (b[2] + PRM.SELL_QBASE * N) / (b[1] + N)
+  local L1 = math.log(q1 / (1 - q1))
+  for _, a in ipairs(arms) do
+    local t = cells[case .. ":" .. a.i] or { 0, 0 }
+    local qp = a.i == 1 and PRM.SELL_QBASE or 1 / (1 + math.exp(-(L1 - PRM.SELL_SLOPE * math.log(PRM.SELL_ARMS[a.i]))))
+    local A, B = t[2] + qp * N, t[1] - t[2] + (1 - qp) * N
+    a.n, a.s, a.q = t[1], t[2], A / (A + B)
+    a.sd = math.sqrt(A * B / ((A + B) ^ 2 * (A + B + 1)))
+    a.e, a.p = a.q * 0.95 * a.r + (1 - a.q) * F, 0
+  end
+  -- (draws from a fixed sequence: the same answer each time for the same data)
+  local seed, D = 12345, 400
+  local function u() seed = (seed * 1103515245 + 12345) % 2147483648; return (seed + 0.5) / 2147483648 end
+  for _ = 1, D do
+    local best, be
+    for _, a in ipairs(arms) do
+      local z = math.sqrt(-2 * math.log(u())) * math.cos(6.2831853 * u())
+      local q = math.max(0, math.min(1, a.q + a.sd * z))
+      local e = q * 0.95 * a.r + (1 - q) * F
+      if not be or e > be then best, be = a, e end
+    end
+    best.p = best.p + 1 / D
+  end
+  local ex = PRM.SELL_EXPLORE
+  for _, a in ipairs(arms) do a.p = ex + (1 - ex * #arms) * a.p end
+  return arms
+end
+-- the price of a first post in the trial: the arm drawn (a table of NS.TrialProbs with p, its price) or nil (not in it).
+-- plain: the plain price (NS.SellPlan's)
+function NS.TrialPick(key, case, worth, cheapest, plain)
+  if #PRM.SELL_ARMS < 2 then return nil end
+  local arms = {}
+  for i, m in ipairs(PRM.SELL_ARMS) do
+    local p = i == 1 and plain or math.floor(worth * m)
+    if i == 1 or (p > plain and (not cheapest or p <= cheapest)) then arms[#arms + 1] = { i = i, r = p / worth, price = p } end
+  end
+  if #arms < 2 then return nil end
+  -- (kept per case, set of arms and plain price to 5 %, until the log changes)
+  local _, c = NS.TrialStats()
+  local sig = case .. #arms .. ":" .. math.floor(arms[1].r * 20 + 0.5)
+  local pr = c.probs[sig]
+  if not pr then pr = NS.TrialProbs(case, arms); c.probs[sig] = pr end
   local h = 0
   for i = 1, #key do h = (h * 31 + key:byte(i)) % 1000003 end
-  return (h + math.floor(time() / 86400)) % 2 == 0 and "B" or "A"
+  local x = ((h * 7919 + math.floor(time() / 3600) * 104729) % 1000003) / 1000003
+  for k, a in ipairs(arms) do
+    local t = pr[k]
+    x = x - t.p
+    if x < 0 or k == #arms then
+      return { i = a.i, m = PRM.SELL_ARMS[a.i], price = a.price, q = t.q, n = t.n, s = t.s, e = t.e, p = t.p }
+    end
+  end
 end
 NS.FAIR_CAP = 1.2
 function NS.CapWorth(key, v)
@@ -2602,14 +2716,12 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     if r.status == "ready" and r.price * 0.95 < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor" end
     r.e = math.max(r.e, vendor)
   end
-  if first and r.status == "ready" and (PRM.SELL_TEST_X or 1) > 1 and cheapest and cheapest >= worth * PRM.SELL_TEST_GAP then
-    local p = math.max(1, math.min(math.floor(cheapest), math.floor(worth * PRM.SELL_TEST_X)))
-    r.arm = p > r.price and NS.SellArm(key) or nil
-    if r.arm == "B" then
-      local q = NS.SellOdds(info, { copies = copies, price = p, worth = worth, cheapest = cheapest, hours = r.hours,
-        x = NS.ValueX(key, id) })
-      r.price, r.src, r.odds = p, "test", q or r.odds
-    end
+  local case = first and r.status == "ready" and NS.TrialCase(worth, cheapest)
+  local a = case and NS.TrialPick(key, case, worth, cheapest, r.price)
+  if a then
+    r.trial, r.arm = a, case .. ":" .. a.m
+    -- (its odds: the trial's own share sold a post - the sell model's are too flat over the worth)
+    if a.i > 1 then r.price, r.src, r.odds = a.price, "test", a.q end
   end
   return r
 end
@@ -3460,10 +3572,31 @@ local function logSummary()
   if NS.SearchCount then msg(string.format("Item searches kept since the last /reload: %d.", NS.SearchCount())) end
 end
 
+-- "/ahdeals selltest": the price trial so far (NS.TrialProbs) - per case, each price's posts, share sold, what a unit
+-- brings and how often it is drawn now (near: as with the cheapest other at 1.25 x the worth)
+function NS.TrialReport()
+  local names = { none = "none out", near = "cheapest other 1.1-1.3 x", far = "cheapest other 1.3 x and more" }
+  msg(string.format("Price trial, first posts of the last %d days (a unit that does not sell then brings %.2f x its worth):",
+    PRM.SELL_WINDOW, PRM.SELL_FALL))
+  for _, case in ipairs({ "none", "near", "far" }) do
+    local arms = {}
+    for i, m in ipairs(PRM.SELL_ARMS) do
+      if case ~= "near" or m <= 1.25 then arms[#arms + 1] = { i = i, r = m } end
+    end
+    local parts = {}
+    for _, a in ipairs(NS.TrialProbs(case, arms)) do
+      parts[#parts + 1] = string.format("%.2fx: %d sold of %d (%d%%), brings %.2f, drawn %d%%", PRM.SELL_ARMS[a.i], a.s, a.n,
+        math.floor(100 * a.q + 0.5), a.e, math.floor(100 * a.p + 0.5))
+    end
+    msg(names[case] .. " - " .. table.concat(parts, "; "))
+  end
+end
+
 SLASH_AHDEALS1 = "/ahdeals"
 SlashCmdList["AHDEALS"] = function(s)
   if not db then return end
   s = (s or ""):lower():match("^%s*(.-)%s*$")
   if s == "log" then logSummary()
+  elseif s == "selltest" or s == "trial" then NS.TrialReport()
   else toggle() end
 end

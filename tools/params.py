@@ -39,9 +39,11 @@ def current():
     return d
 
 
-def lua():
-    """the 'params = { ... }' lines of Market.lua"""
-    return ['  params = {'] + ['    %s = %s,' % (k, repr(v)) for k, v in sorted(current().items())] + ['  },']
+def lua(measured=None):
+    """the 'params = { ... }' lines of Market.lua; measured: {name: value} measured from the data (None: the default)"""
+    d = current()
+    d.update({k: v for k, v in (measured or {}).items() if v is not None and k not in OVERRIDES})
+    return ['  params = {'] + ['    %s = %s,' % (k, repr(v)) for k, v in sorted(d.items())] + ['  },']
 
 
 if __name__ == '__main__':

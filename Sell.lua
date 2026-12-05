@@ -127,8 +127,10 @@ local function decide(key, st)
   elseif plan.src == "faster" then
     st.src = string.format("%d%% of its worth (sells faster)", math.floor(100 * plan.price / plan.worth + 0.5))
   elseif plan.src == "test" then
-    st.src = string.format("test: %d%% of its worth, under the cheapest (%s)", math.floor(100 * plan.price / plan.worth + 0.5),
-      money(st.live))
+    -- (the price trial - NS.TrialPick: so far that price sold t.s of t.n first posts like this one)
+    local t = plan.trial
+    st.src = string.format("price test: %d%% of its worth (so far %d of %d sold at that)", math.floor(100 * plan.price / plan.worth + 0.5),
+      t and t.s or 0, t and t.n or 0)
   elseif plan.src == "worth" then st.src = "worth (under the cheapest)"
   elseif plan.src == "none" then st.src = "worth (none listed)"
   else st.src = lowest end
