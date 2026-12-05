@@ -14,7 +14,7 @@ price against the cheapest other auction, then sold or came back) - the rates in
 """
 import math, os, statistics, time
 from collections import defaultdict, deque
-import ahdata, params, turnover as T
+import ahdata, params, segments, turnover as T
 
 POS = ('cheapest', 'up to 5 % over', '5-25 % over', 'more')
 LIMITS = (1.0001, 1.05, 1.25)
@@ -32,7 +32,7 @@ def pos_index(ratio):
 
 
 def seg_keys(role, kind, req):
-    b = '%d' % (req // 10 * 10) if req else '?'
+    b = segments.band(req) or '?'  # (the level bands all share - segments.py)
     return [role + '|' + kind + '|' + b, role + '|' + kind, role, '*']
 
 

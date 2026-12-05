@@ -278,11 +278,22 @@ local function itemType(g)
   local name = instant and select(2, instant(g.id))
   return type(name) == "string" and name or "Other", 18
 end
+-- the level band of a required level ("50-53"): the same everywhere - the suffix model, Market.lua's segments
+-- (Turnover.lua), the price list's calibration (NS.ValueX) - and in the tools (tools/segments.py, keep LEVEL_BANDS the
+-- same as its BANDS): a band where gear's price is within 1.6 x (5.12.2026: lvl 40 = 100 -> 50: 182, 53: 254, 56: 359,
+-- 57: 518, 58: 968, 60: 1851; before, 1-19 / 20-29 / 30-39 / 40-49 / 50-60 here and 10 levels in Market.lua)
+local LEVEL_BANDS = { { 1, 7 }, { 8, 13 }, { 14, 20 }, { 21, 27 }, { 28, 36 }, { 37, 49 }, { 50, 53 }, { 54, 56 },
+  { 57, 57 }, { 58, 59 }, { 60, 60 } }
 local function levelBand(level)
   level = tonumber(level)
   if not level or level <= 0 then return nil end
-  return level < 20 and 1 or level < 30 and 2 or level < 40 and 3 or level < 50 and 4 or 5
+  for _, b in ipairs(LEVEL_BANDS) do
+    if level <= b[2] then return b[1] .. "-" .. b[2] end
+  end
+  local b = LEVEL_BANDS[#LEVEL_BANDS]
+  return b[1] .. "-" .. b[2]
 end
+NS.LevelBand = levelBand
 -- the segments of an item, the narrowest first: "suffix|kind|slot|level band", leaving out slot, then level, then
 -- kind: suffix + kind + slot + level, suffix + kind + slot, suffix + kind + level, suffix + kind, suffix + level, suffix
 -- (one list per combination, shared: every caller only reads it - 5.12.2026, ~50k calls a scan)
@@ -1739,9 +1750,27 @@ NS.Value = function(key, id, name, quality, tex, noCache)
   end
   if not v then return nil end
   info = tostring(info or "")
-  v = math.floor(v * PRM.VALUE_X + 0.5) -- (what it sells for - see VALUE_X)
+  local x = NS.ValueX(key, id)
+  v = math.floor(v * x + 0.5) -- (what it sells for - see VALUE_X)
   -- before 3.12.2026 the info was "how|index": made by the old rules, which kept only what they were fairly sure of
-  return v, info:match("^(%a*)"), info:match("^%a*|[^|]*|(%a+)") or "mid", info
+  return v, info:match("^(%a*)"), info:match("^%a*|[^|]*|(%a+)") or "mid", info, x
+end
+-- what the price list is multiplied by for a key (VALUE_X): its segment's (Prices.lua vx - the narrowest of kind|slot|
+-- level band, kind|band, band), else all of it (PRM.VALUE_X); kept by key
+local vxCache = {}
+NS.ValueX = function(key, id)
+  local V = type(AHDealsPrices) == "table" and type(AHDealsPrices.vx) == "table" and AHDealsPrices.vx or nil
+  if not V then return PRM.VALUE_X end
+  local x = key and vxCache[key]
+  if x then return x end
+  id = id or (key and tonumber(tostring(key):match("^(%d+)")))
+  local kind, level, _, slot
+  if id then kind, level, _, slot = itemMeta(id) end
+  local b = levelBand(level)
+  x = b and ((kind and slot and V[kind .. "|" .. slot .. "|" .. b]) or (kind and V[kind .. "|" .. b]) or V[b]) or nil
+  if not x then return PRM.VALUE_X end -- (not cached: the item may not be known to the game yet)
+  if key then vxCache[key] = x end
+  return x
 end
 -- a key's value is worked out again at the next look (a sale or an expiry of ours came)
 -- (the value stays until then: the search finds keys by it - NS.KeyFor)
@@ -2446,7 +2475,7 @@ function NS.SellOdds(info, o)
   local P = type(AHDealsPrices) == "table" and AHDealsPrices or {}
   local B = type(P.sell) == "table" and #P.sell == 11 and P.sell or PRM.SELL_B
   -- (the model is fit on the price list before VALUE_X: the worth without it)
-  local ratio = (o.price and o.worth and o.worth > 0 and o.price > 0) and math.log(o.price * PRM.VALUE_X / o.worth) or 0
+  local ratio = (o.price and o.worth and o.worth > 0 and o.price > 0) and math.log(o.price * (o.x or PRM.VALUE_X) / o.worth) or 0
   local over = (o.price and o.cheapest and o.cheapest > 0 and o.price > 0) and math.max(0, math.log(o.price / o.cheapest)) or 0
   local hours = o.hours or 24
   local z = B[1] + B[2] * math.log(1 + sales) + B[3] * math.log(1 + math.max(0, o.copies or 2))
@@ -2464,7 +2493,7 @@ function NS.BestPost(info, o, durs, dep8)
   for _, h in ipairs(durs) do
     local dep = (dep8 or 0) * (h == 2 and 0.25 or h == 24 and 3 or 1)
     for _, p in ipairs(o.prices or {}) do
-      local q = NS.SellOdds(info, { copies = o.copies, price = p, worth = o.worth, cheapest = o.cheapest, hours = h })
+      local q = NS.SellOdds(info, { copies = o.copies, price = p, worth = o.worth, cheapest = o.cheapest, hours = h, x = o.x })
       if q and q > 0.01 then
         -- (in the post that sells: a quarter of its hours - sales come early, 3.12.2026: of the 24 h posts 35 % sold by
         -- 8 h, 44 % by 12 h)
@@ -2519,7 +2548,7 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs)
     local p = math.min(r.top, math.max(1, math.floor(worth * k)))
     if not seen[p] then seen[p] = true; prices[#prices + 1] = p end
   end
-  local best = NS.BestPost(info, { copies = copies, worth = worth, cheapest = cheapest, prices = prices },
+  local best = NS.BestPost(info, { copies = copies, worth = worth, cheapest = cheapest, prices = prices, x = NS.ValueX(key, id) },
     durs or { 2, 8, 24 }, NS.Deposit8(vendor))
   if best then
     r.price, r.hours, r.odds, r.e = best.price, best.hours, best.odds, best.e
@@ -2588,7 +2617,7 @@ end
 -- post (what the Sell page's Auto mostly picks)
 local function dealOdds(r)
   return { copies = r.all and math.max(0, #r.all - (r.qty or 1)) or nil, price = r.sell, worth = r.worth, cheapest = r.next,
-    hours = r.hours or 8 } -- (the duration the sell analysis chose - NS.SellPlan)
+    hours = r.hours or 8, x = NS.ValueX(r.key, r.g and r.g.id) } -- (the duration the sell analysis chose - NS.SellPlan)
 end
 
 local function rowTooltip(self)

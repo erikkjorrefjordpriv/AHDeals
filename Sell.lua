@@ -221,7 +221,7 @@ local function rebuild()
       st = { checked = deal or not skipped()[it.id], deal = deal, name = it.name }
       state[it.key] = st
     end
-    st.id, st.quality, st.tex = it.id, it.quality, it.tex
+    st.id, st.key, st.quality, st.tex = it.id, it.key, it.quality, it.tex
     it.st = st
     st.vendor = it.vendor or st.vendor
     -- until the row is looked up (a price at once for every row): what the Buy page saw left out once it bought this
@@ -483,7 +483,7 @@ end
 local function sellAsk(st)
   local db = NS.DB()
   return { copies = st.liveN, price = st.price, worth = st.worth, cheapest = st.live,
-    hours = st.hours or HOURS[db.duration or 2] or 24 }
+    hours = st.hours or HOURS[db.duration or 2] or 24, x = NS.ValueX and NS.ValueX(st.key, st.id) }
 end
 
 local function info(st)

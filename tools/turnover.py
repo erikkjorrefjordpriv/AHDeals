@@ -11,7 +11,7 @@ Scans less than 10 minutes after the one before are left out: the same scan read
 """
 import gzip, os, re, statistics
 from collections import defaultdict
-import ahdata
+import ahdata, segments
 
 BAND_SECONDS = {4: 8 * 3600, 3: 2 * 3600, 2: 1800}  # at least this long left
 ROLES = {
@@ -34,7 +34,7 @@ def role(sfx):
     return ROLE_OF.get(sfx, 'other')
 
 
-def band10(req): return '%02d-%02d' % (req // 10 * 10, req // 10 * 10 + 9) if req else '?'
+def band10(req): return segments.band(req) or '?'  # (the level bands all share - segments.py)
 
 
 def listings(path, keys=None):

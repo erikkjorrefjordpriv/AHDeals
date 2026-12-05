@@ -14,7 +14,7 @@ function NS.MarketRate(key, item, ratio)
     local sfx = item.sfx
     local role = not sfx and "no suffix" or (sfx:match("Protection$") and "resist") or (M.role and M.role[sfx]) or "other"
     local kind = item.kind or "?"
-    local band = item.level and tostring(math.floor(item.level / 10) * 10) or "?"
+    local band = NS.LevelBand and NS.LevelBand(item.level) or "?" -- (the level bands all share)
     rate = M.seg[role .. "|" .. kind .. "|" .. band] or M.seg[role .. "|" .. kind] or M.seg[role] or M.seg["*"]
     how = "its segment"
   end
