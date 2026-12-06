@@ -3116,7 +3116,9 @@ refresh = function()
       if odds then row.odds:SetColorTexture(NS.OddsColor(NS.DayOdds(odds, r.hours or 8))); row.odds:Show() else row.odds:Hide() end
       c[6]:SetText(string.format("%d%%", math.floor(r.roi * 100 + 0.5)))
       row.buy:SetText(buyLabel(r)); row.buy:SetEnabled(ahOpen)
-      row:SetAlpha(r.old and 0.5 or 1)
+      -- (deals of earlier searches as bright as the rest - 6.12.2026, the owner: with Sweep all they are what one buys
+      -- from; their Buy looks the auction up again first)
+      row:SetAlpha(1)
       row:Show()
     else row:Hide() end
   end
