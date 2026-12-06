@@ -162,6 +162,8 @@ local function decide(key, st)
     local t = plan.trial
     st.src = string.format("price test: %d%% of its worth (so far %d of %d sold at that)", math.floor(100 * plan.price / plan.worth + 0.5),
       t and t.s or 0, t and t.n or 0)
+  elseif plan.src == "lift" then
+    st.src = string.format("%d%% of its worth (nothing cheaper close)", math.floor(100 * plan.price / plan.worth + 0.5))
   elseif plan.src == "worth" then st.src = "worth (under the cheapest)"
   elseif plan.src == "none" then st.src = "worth (none listed)"
   else st.src = lowest end

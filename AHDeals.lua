@@ -87,6 +87,10 @@ local PRM = {
   -- log of the price over the worth - 5.12.2026: our own posts, 1.0 / 1.1 / 1.2 x sold 65 / 45 / 33 %)
   SELL_ARMS = { 1, 1.1, 1.2, 1.35 }, SELL_FALL = 0.6, SELL_EXPLORE = 0.05, SELL_WINDOW = 7, SELL_PRIOR_N = 8,
   SELL_SLOPE = 7.5, SELL_QBASE = 0.67,
+  -- the first post where nothing cheaper sits close (none out, or the cheapest other 1.3 x its worth and more): at
+  -- SELL_LIFT x its worth, under the cheapest (6.12.2026, the price trial's first posts: 1.2 x and 1.35 x brought 0.99 -
+  -- 1.01 x the worth against 0.85 at 1.0 x, sold 66-83 %; with the cheapest other 1.1-1.3 x no gain seen). 1: off
+  SELL_LIFT = 1.2,
   -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
   -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
   VALUE_X = 1,
@@ -2716,7 +2720,7 @@ end
 -- { worth, capped, top (the price to start from), price, hours, odds, e (what a unit brings, expected: after the cut,
 -- the deposits of the posts that run out and the waiting), status "ready" / "guard" (the cheapest far under the worth:
 -- a deal, soon bought - wait for it to go) / "vendor" (a vendor pays about as much), src "lowest" / "worth" / "none" /
--- "faster" (under the cheapest, to sell sooner) / "test" (the price trial's higher price), arm (the price trial's:
+-- "faster" (under the cheapest, to sell sooner) / "test" (the price trial's higher price) / "lift" (SELL_LIFT: the first post, nothing cheaper close), arm (the price trial's:
 -- "near:1.2" - the case and the price x the worth; nil: not in it), trial (NS.TrialPick's) }
 -- first: the first post of it since its last sale (none of ours ran out since - the Sell page; nil: the Buy page,
 -- never in the trial: a deal is judged at the plain price)
@@ -2877,13 +2881,21 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     if r.status == "ready" and r.price * 0.95 < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor" end
     r.e = math.max(r.e, vendor)
   end
+  local case = first and r.status == "ready" and NS.TrialCase(worth, cheapest)
   -- (the trial only when ticked on the Sell page - db.priceTrial, off by default: 6.12.2026)
-  local case = first and db.priceTrial and r.status == "ready" and NS.TrialCase(worth, cheapest)
-  local a = case and NS.TrialPick(key, case, worth, cheapest, r.price)
+  local a = case and db.priceTrial and NS.TrialPick(key, case, worth, cheapest, r.price)
   if a then
     r.trial, r.arm = a, case .. ":" .. a.m
     -- (its odds: the trial's own share sold a post - the sell model's are too flat over the worth)
     if a.i > 1 then r.price, r.src, r.odds = a.price, "test", a.q end
+  elseif (case == "none" or case == "far") and PRM.SELL_LIFT > 1 then
+    -- nothing cheaper close: SELL_LIFT x its worth, under the cheapest (logged as that arm, to keep measuring it)
+    local p = math.floor(worth * PRM.SELL_LIFT)
+    if p > r.price and (not cheapest or p <= cheapest) then
+      r.price, r.src, r.arm = p, "lift", case .. ":" .. PRM.SELL_LIFT
+      r.odds = NS.SellOdds(info, { copies = copies, price = p, worth = worth, cheapest = cheapest, hours = r.hours,
+        x = NS.ValueX(key, id) }) or r.odds
+    end
   end
   return r
 end
