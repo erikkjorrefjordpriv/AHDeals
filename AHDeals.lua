@@ -2215,6 +2215,24 @@ local buying -- { key, r, name, step, t, left, bought, list, cands, ci, found, i
 --              pending, err, cheapest, why }
 local BUY_WAIT = 8 -- seconds to wait for an answer of the auction house
 NS.BUY_CONFIRM = 2.5 -- seconds for the money or an error to say whether a purchase went through
+-- each purchase tried and how it went (6.12.2026, "many purchases fail"): db.buyLog, the last 500 - "time|key|auctionID|
+-- price|outcome|ms to it|the deal's age (s)|the throttle ready at the click (1/0)|error"; outcome: money (bought - the
+-- money went down), error (the auction house said no), look-bought / look-not (neither: looked up again - gone / still
+-- there), no answer; tools/ahdata.py keeps them (blog), tools/timing.py sums them up
+NS.BuyLog = function(b, outcome)
+  local a = b.pending
+  if not (db and a) then return end
+  if type(db.buyLog) ~= "table" then db.buyLog = {} end
+  local L = db.buyLog
+  L[#L + 1] = string.format("%d|%s|%s|%d|%s|%d|%d|%d|%s", time(), b.key or "?", tostring(a.id), a.price or 0, outcome,
+    math.floor(1000 * (GetTime() - (b.clickT or GetTime())) + 0.5), b.age or -1, b.thr and 1 or 0,
+    (tostring(b.err or ""):gsub("|", "/")))
+  if #L > 550 then
+    local drop = #L - 500
+    for i = 1, #L - drop do L[i] = L[i + drop] end
+    for i = #L, #L - drop + 1, -1 do L[i] = nil end
+  end
+end
 local BUY_BUSY = { search = true, pricing = true, buying = true }
 local notBought
 -- a message of the Buy button: in the window's status line (Search.lua), else in the chat
@@ -2248,6 +2266,7 @@ local function waitFor(b, step)
   local t = b.t
   C_Timer.After(BUY_WAIT, function()
     if buying == b and b.t == t and b.step == step then
+      if b.pending then NS.BuyLog(b, "no answer") end
       b.step, b.why = "fail", b.pending and "no answer - look in your mail whether it was bought" or "no answer from the auction house"
       b.pending = nil
       note(b.why)
@@ -2309,6 +2328,7 @@ local function gotItems(b)
   if seen == 0 and not b.found and b.cands and b.ci < #b.cands then b.ci = b.ci + 1; searchKey(b); return end
   b.found = b.found or seen > 0
   if b.pending then
+    NS.BuyLog(b, still and "look-not" or "look-bought")
     if not b.err and not still then b.bought, b.left = b.bought + b.pending.q, b.left - b.pending.q
     else note("Not bought" .. (b.err and (": " .. b.err) or "") .. ".") end
     b.pending, b.err = nil, nil
@@ -2364,6 +2384,7 @@ end
 -- a purchase went through (the money went down by its price): off the list, the next one ready
 local function boughtOne(b)
   local a = b.pending
+  NS.BuyLog(b, "money")
   b.bought, b.left, b.pending, b.err = b.bought + a.q, b.left - a.q, nil, nil
   for i, x in ipairs(b.list or {}) do if x.id == a.id then table.remove(b.list, i); break end end
   b.step = (b.left > 0 and b.list and #b.list > 0) and "ready" or "done"
@@ -2373,6 +2394,7 @@ end
 -- it did not (the auction house said no - gone, bought by someone else): off the list, the next one ready
 notBought = function(b)
   local a = b.pending
+  NS.BuyLog(b, "error")
   note("Not bought" .. (b.err and (": " .. b.err) or "") .. ".")
   b.pending, b.err = nil, nil
   for i, x in ipairs(b.list or {}) do if a and x.id == a.id then table.remove(b.list, i); break end end
@@ -2401,8 +2423,12 @@ local function buyClick(r)
     local a = b.list[1]
     if not a or a.unit > buyLimit(r) then startBuy(r); return end
     if GetMoney() < a.price then note("Not enough gold."); return end
+    -- (the auction house still busy with the last query: this click would be dropped - click again in a moment)
+    local thr = not A.IsThrottledMessageSystemReady or A.IsThrottledMessageSystemReady()
+    NS.lastBuyClick = GetTime()
+    if not thr then note("The auction house is busy - click again."); return end
     lastSearch = { key = b.key, t = GetTime() }
-    b.pending, b.err, b.money0 = a, nil, GetMoney()
+    b.pending, b.err, b.money0, b.clickT, b.thr, b.age = a, nil, GetMoney(), GetTime(), thr, time() - (r.at or time())
     waitFor(b, "buying")
     pcall(A.PlaceBid, a.id, a.price) -- this auction at this price, nothing else
     -- neither the money nor an error said it: look again - whether it was bought, and what is left
@@ -2435,7 +2461,8 @@ end
 local buyEv = CreateFrame("Frame")
 for _, e in ipairs({ "ITEM_SEARCH_RESULTS_UPDATED",
   "COMMODITY_SEARCH_RESULTS_UPDATED", "COMMODITY_PRICE_UPDATED", "COMMODITY_PRICE_UNAVAILABLE", "COMMODITY_PURCHASE_SUCCEEDED",
-  "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_SHOW_ERROR", "UI_ERROR_MESSAGE", "AUCTION_HOUSE_CLOSED", "PLAYER_MONEY" }) do
+  "COMMODITY_PURCHASE_FAILED", "AUCTION_HOUSE_SHOW_ERROR", "UI_ERROR_MESSAGE", "AUCTION_HOUSE_CLOSED", "PLAYER_MONEY",
+  "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" }) do
   pcall(buyEv.RegisterEvent, buyEv, e) -- an event this client does not know must not stop the rest
 end
 buyEv:SetScript("OnEvent", function(_, e, a1, a2)
@@ -2470,6 +2497,8 @@ buyEv:SetScript("OnEvent", function(_, e, a1, a2)
     end
   elseif e == "AUCTION_HOUSE_SHOW_ERROR" or e == "UI_ERROR_MESSAGE" then
     if b.step == "buying" and b.pending then b.err = type(a2) == "string" and a2 or "the auction house said no" end
+  elseif e == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then
+    if b.step == "buying" and b.pending then b.err = "dropped by the auction house's throttle" end
   elseif e == "PLAYER_MONEY" then
     if b.step == "buying" and b.pending and b.money0 and not b.commodity and GetMoney() <= b.money0 - b.pending.price then
       boughtOne(b)

@@ -55,7 +55,14 @@ local CAP_X = 1.2
 
 local function getDB() return NS.DB and NS.DB() end
 local function ikText(k) return string.format("%d:%d:%d", k.itemID or 0, k.itemSuffix or 0, k.itemLevel or 0) end
-local function busy() return NS.IsBuying and NS.IsBuying() end
+-- buying goes first: a purchase on its way, or purchases being clicked (the last click BUY_HOLD s ago at most, more
+-- deals ready) - the sweep's queries wait, so that a click finds the game's throttle free (6.12.2026: a purchase sent
+-- while a look-up held the throttle failed)
+local BUY_HOLD = 2.5
+local function busy()
+  if NS.IsBuying and NS.IsBuying() then return true end
+  return NS.lastBuyClick ~= nil and GetTime() - NS.lastBuyClick < BUY_HOLD and NS.NextDeal ~= nil and NS.NextDeal() ~= nil
+end
 local function rules()
   local d = getDB() or {}
   return d.minProfit or 0, (d.minRoi or 0) / 100

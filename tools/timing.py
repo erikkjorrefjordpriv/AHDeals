@@ -59,8 +59,49 @@ def summary(rs, label):
     print('  5 judging %5.1f s %3.0f%% | the rest %4.0f s %3.0f%%' % (s['cpu_judge'], pc(s['cpu_judge']), rest, pc(rest)))
 
 
+def purchases(db, since):
+    """the purchases tried (blog): how they went - by whether the throttle was free at the click, by the deal's age"""
+    rs = []
+    for (ln,) in db.execute('select line from blog'):
+        f = ln.split('|')
+        if len(f) >= 9 and f[0].isdigit() and int(f[0]) >= since:
+            rs.append(dict(t=int(f[0]), key=f[1], id=f[2], price=int(f[3] or 0), out=f[4], ms=int(f[5] or 0),
+                           age=int(f[6] or -1), thr=f[7] == '1', err=f[8]))
+    if not rs:
+        print('purchases: none logged yet (from 6.12.2026)')
+        return
+    ok = lambda g: sum(r['out'] in ('money', 'look-bought') for r in g)
+    ids = defaultdict(int)
+    for r in rs:
+        ids[r['id']] += 1
+    print('purchases: %d tried, %d bought (%d%%); %d tries of an auction tried before' % (
+        len(rs), ok(rs), round(100 * ok(rs) / len(rs)), sum(n - 1 for n in ids.values() if n > 1)))
+    outs = defaultdict(int)
+    for r in rs:
+        outs[r['out']] += 1
+    print('  how: ' + ', '.join('%s %d' % kv for kv in sorted(outs.items(), key=lambda kv: -kv[1])))
+    ms = sorted(r['ms'] for r in rs if r['out'] == 'money')
+    if ms:
+        print('  bought - the money came after %d ms (median), %d ms (p90)' % (ms[len(ms) // 2], ms[int(0.9 * len(ms))]))
+    for lab, g in (('throttle free at the click', [r for r in rs if r['thr']]), ('throttle busy', [r for r in rs if not r['thr']])):
+        if g:
+            print('  %s: %d tried, %d%% bought' % (lab, len(g), round(100 * ok(g) / len(g))))
+    for lo, hi in ((0, 30), (30, 120), (120, 300), (300, 10 ** 9)):
+        g = [r for r in rs if lo <= r['age'] < hi]
+        if g:
+            print('  deal %s s old: %d tried, %d%% bought' % ('%d-%d' % (lo, hi) if hi < 10 ** 9 else '%d+' % lo, len(g),
+                                                           round(100 * ok(g) / len(g))))
+    errs = defaultdict(int)
+    for r in rs:
+        if r['err']:
+            errs[r['err']] += 1
+    for e, n in sorted(errs.items(), key=lambda kv: -kv[1])[:5]:
+        print('  error %dx: %s' % (n, e))
+
+
 def main():
     db = ahdata.connect()
+    purchases(db, time.time() - 7 * 86400)
     rs = lines(db, time.time() - 7 * 86400)
     if not rs:
         print('no searches timed yet (from 5.12.2026: /reload, then search)')
