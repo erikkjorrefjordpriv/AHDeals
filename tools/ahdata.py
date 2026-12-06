@@ -428,6 +428,8 @@ def add_sv(db, path):
         rows.append((realm, g(1), g(2), g(3), g(4), g(5), g(6), g(7), g(8), g(9), g(10), g(11), g(12), seq[sig], g(13),
                      g(14), g(15)))
     db.executemany('insert or ignore into log values (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)', rows)
+    # the posts of 29-30.11.2026 say 24 h but ran 8 h (each one that ran out did so 8 h after it went up)
+    db.execute("update log set b = 8 where kind = 'P' and b = 24 and t < 1796079600")
     # an auctionID comes later than the entry (the post is logged first): fill it in
     db.executemany('update or ignore log set auction = ? where realm = ? and kind = ? and t = ? and name is ? and a is ? and qty is ? '
                    'and seq = ? and auction is null', [(r[14], r[0], r[1], r[2], r[4], r[6], r[5], r[13]) for r in rows if r[14]])

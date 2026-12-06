@@ -2646,6 +2646,10 @@ function NS.Deposit8(vendor)
   return f and vendor and vendor > 0 and f * vendor or nil
 end
 
+-- 24 h always (6.12.2026, "always 24 h"): an 8 h post of ours sold 17-29 % when posted 23-02, 36-73 % by day - the
+-- buyers come 17-23 (1.5-2 x the mean), hardly 02-06 (0.1-0.3 x); fit on our 1586 posts, a 24 h post sells about 71 %
+-- whenever it goes up, an 8 h one 27-57 %, and the deposit is 3.7 % of the price (24 h: 3 x): 24 h pays more at every
+-- hour, the night most. (Before, NS.BestPost's waiting, SELL_TEMPO, chose 8 h; the log's 24 h posts of 29-30.11 ran 8 h.)
 -- The one sell analysis, for the Buy and the Sell page alike (5.12.2026: the Buy page judged by "its worth, or just under
 -- the next auction", the Sell page by NS.BestPost - two answers to one question): what a unit brings if posted now,
 -- against what else is out.
@@ -2653,7 +2657,7 @@ end
 -- The price: the cheapest other (no undercut - 1.12.2026), at most the worth; then of that and down to 80 % of the
 -- worth, the price and duration with the most expected (NS.BestPost).
 -- cheapest: the cheapest other out (nil: none, or not known); copies: the others out (nil: not known); vendor: what a
--- vendor pays (nil: db.vendor[id]); durs: the durations (nil: 2, 8 and 24 h). Returns nil without a worth, else
+-- vendor pays (nil: db.vendor[id]); durs: the durations (nil: 24 h - 6.12.2026, see below). Returns nil without a worth, else
 -- { worth, capped, top (the price to start from), price, hours, odds, e (what a unit brings, expected: after the cut,
 -- the deposits of the posts that run out and the waiting), status "ready" / "guard" (the cheapest far under the worth:
 -- a deal, soon bought - wait for it to go) / "vendor" (a vendor pays about as much), src "lowest" / "worth" / "none" /
@@ -2807,7 +2811,7 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     if not seen[p] then seen[p] = true; prices[#prices + 1] = p end
   end
   local best = NS.BestPost(info, { copies = copies, worth = worth, cheapest = cheapest, prices = prices, x = NS.ValueX(key, id) },
-    durs or { 2, 8, 24 }, NS.Deposit8(vendor))
+    durs or { SELL_HOURS }, NS.Deposit8(vendor))
   if best then
     r.price, r.hours, r.odds, r.e = best.price, best.hours, best.odds, best.e
     if best.price < r.top then r.src = "faster" end
@@ -3380,7 +3384,7 @@ ev:SetScript("OnEvent", function(_, e, arg)
     if type(db.mailSeen) ~= "table" then db.mailSeen = {} end
     if type(db.minSuffix) ~= "number" then db.minSuffix = 1.2 end
     db.undercut, db.unitPrice, db.autosave = nil, nil, nil -- (3.12.2026: no controls any more - no undercut, scans always saved)
-    db.duration = 4 -- Auto: each row the duration that pays the most (Sell.lua, NS.BestPost)
+    db.duration = 4 -- Auto: 24 h (NS.SellPlan; 6.12.2026 - before: each row the duration that paid the most)
     -- a new Prices.lua (the private pricing.py: the market's sales): the price list works its keys out again
     local AP = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
     if AP and AP.t ~= db.pricesT then
