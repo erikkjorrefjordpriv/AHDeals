@@ -38,7 +38,9 @@ local ROWS, ROW_H, WIDTH = 14, 20, 600
 local FRESH, TIMEOUT = 60, 5
 local POST_TRIES = 3 -- posts the game did not take before the row is held back
 local SCAN_FRESH = 30 * 60 -- s: the latest scan's lowest price stands in for a look-up until it is this old
-local BOUGHT_FRESH = 15 * 60 -- s: what the Buy page's look-up saw is posted at, with no look-up, until it is this old
+local BOUGHT_FRESH = 30 * 60 -- s: what the Buy page's look-up saw is posted at, with no look-up, until it is this old
+-- (6.12.2026: 15 -> 30 min. Every look-up Post next still had to make was of an item bought 15-17 min before; a new,
+-- cheaper auction of the same item came in 8.5 % of look-ups 5-15 min apart, 8.2 % 15-30 min, 26 % 30-60 min)
 -- what the price is set against is new enough to post at: looked up within `within` s (FRESH), or - not looked up -
 -- the Buy page's look-up, BOUGHT_FRESH old at most
 local function freshEnough(st, within)
