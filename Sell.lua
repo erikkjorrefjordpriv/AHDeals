@@ -11,7 +11,10 @@ local ADDON, NS = ...
 -- old - every row has a price at once), looked up live for the row posted next and the one after it (again when older
 -- than a minute: "Post next" never posts at a price older than that), for rows the scan does not know and for those
 -- it holds back. An item bought from the Deals page goes by what the Buy page's look-up saw when it found the deal
--- (NS.BoughtListing) for BOUGHT_FRESH, with no look-up of its own (6.12.2026: one query less an item):
+-- (NS.BoughtListing), with no look-up of its own (6.12.2026: one query less an item).
+-- 6.12.2026: the newest of the scan, the Buy page's look-up and the latest sweep (NS.BrowseListing: the lowest price of
+-- each item in a suffix search, when none of ours was among them) is posted at with no look-up while it is at most
+-- LISTING_FRESH old; a newer one replaces an older one. A look-up is made only for a row none of them knows:
 --   1. listed: the lowest buyout, but never above the worth
 --   2. nothing listed: the worth
 --   3. held back (red) when the lowest buyout is far below the worth (SELL_GUARD) - wait for that one to go - or when
@@ -35,17 +38,19 @@ local S = {}
 NS.Sell = S
 
 local ROWS, ROW_H, WIDTH = 14, 20, 600
-local FRESH, TIMEOUT = 60, 5
+local TIMEOUT = 5
 local POST_TRIES = 3 -- posts the game did not take before the row is held back
 local SCAN_FRESH = 30 * 60 -- s: the latest scan's lowest price stands in for a look-up until it is this old
-local BOUGHT_FRESH = 30 * 60 -- s: what the Buy page's look-up saw is posted at, with no look-up, until it is this old
--- (6.12.2026: 15 -> 30 min. Every look-up Post next still had to make was of an item bought 15-17 min before; a new,
+local LISTING_FRESH = 30 * 60 -- s: a lowest price this old at most is posted at, with no look-up
+-- (6.12.2026: what the Buy page's look-up saw, 15 -> 30 min, and the scan's and the sweep's as well (before: looked up
+-- when older than a minute). Every look-up Post next still had to make was of an item bought 15-17 min before; a new,
 -- cheaper auction of the same item came in 8.5 % of look-ups 5-15 min apart, 8.2 % 15-30 min, 26 % 30-60 min)
--- what the price is set against is new enough to post at: looked up within `within` s (FRESH), or - not looked up -
--- the Buy page's look-up, BOUGHT_FRESH old at most
-local function freshEnough(st, within)
-  if st.liveT then return GetTime() - st.liveT <= (within or FRESH) end
-  return st.boughtT ~= nil and st.scanT == st.boughtT and time() - st.boughtT <= BOUGHT_FRESH
+-- what the price is set against is new enough to post at: a look-up, the scan, the Buy page's look-up or the sweep at
+-- most LISTING_FRESH old (- ahead: that much sooner, for the rows looked up before their turn)
+local function freshEnough(st, ahead)
+  local within = LISTING_FRESH - (ahead or 0)
+  if st.liveT then return GetTime() - st.liveT <= within end
+  return st.scanT ~= nil and time() - st.scanT <= within
 end
 local GUARD = NS.P and NS.P.SELL_GUARD or 0.7 -- (AHDeals.lua PRM)
 
@@ -129,7 +134,8 @@ local function decide(key, st)
   st.worth, st.conf, st.info = worth, conf, info
   st.hist = NS.PostHistory and NS.PostHistory(st.name) -- (shown: how often ours ran out; the value has it already)
   st.fair = NS.MarketFair and NS.MarketFair(key) -- (for the log only)
-  local lowest = st.liveT and "lowest on the AH" or st.boughtT and "lowest when bought" or "lowest in the scan"
+  local lowest = st.liveT and "lowest on the AH" or st.from == "bought" and "lowest when bought"
+    or st.from == "sweep" and "lowest in the sweep" or "lowest in the scan"
   if not (st.liveT or st.scanT) then
     -- not looked up yet: its worth for now (never posted at that - "Post next" looks it up first)
     st.price, st.src, st.status = worth and math.max(1, math.floor(worth)) or nil, worth and "worth - not looked up yet", nil
@@ -256,15 +262,18 @@ local function rebuild()
     st.id, st.key, st.quality, st.tex = it.id, it.key, it.quality, it.tex
     it.st = st
     st.vendor = it.vendor or st.vendor
-    -- until the row is looked up (a price at once for every row): what the Buy page saw left out once it bought this
-    -- (NS.BoughtListing), else the latest scan's lowest price - the newer, SCAN_FRESH old at most
-    if not st.liveT and not st.scanT and not st.status and NS.ScanListing then
-      local low, n, t = NS.ScanListing(it.key)
-      local blow, bn, bt = nil, nil, nil
-      if NS.BoughtListing then blow, bn, bt = NS.BoughtListing(it.key) end
-      if blow ~= nil and (low == nil or bt >= t) then low, n, t, st.boughtT = blow, bn, bt, bt end
-      if low ~= nil and time() - t <= SCAN_FRESH then
-        st.live, st.liveN, st.scanT = low or nil, n, t
+    -- until the row is looked up (a price at once for every row): the newest of the latest scan's lowest price, what
+    -- the Buy page saw left out once it bought this (NS.BoughtListing) and the latest sweep's (NS.BrowseListing),
+    -- SCAN_FRESH old at most; a newer one than the row has replaces it
+    if not st.liveT and st.status ~= "searching" and st.status ~= "posting" and not st.postFails and not st.manual then
+      local low, n, t, from
+      for _, f in ipairs({ { NS.ScanListing, "scan" }, { NS.BoughtListing, "bought" }, { NS.BrowseListing, "sweep" } }) do
+        local l, c, at = nil, nil, nil
+        if f[1] then l, c, at = f[1](it.key) end
+        if l ~= nil and at and (not t or at > t) then low, n, t, from = l, c, at, f[2] end
+      end
+      if low ~= nil and time() - t <= SCAN_FRESH and (not st.scanT or t > st.scanT) then
+        st.live, st.liveN, st.scanT, st.from = low or nil, n, t, from
         decide(it.key, st)
       end
     end
@@ -376,8 +385,8 @@ local function tick()
   end
   if page.waitThr and throttleReady() then dirty = true end
   if not searching and not posting and throttleReady() then
-    -- what to look up: the row posted next and the one after it (kept fresh: the next within FRESH, the one after it
-    -- 20 s sooner - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
+    -- what to look up: the row posted next and the one after it when their price is about to be too old (the next 10 s,
+    -- the one after it 30 s before LISTING_FRESH - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
     -- cheap one may be gone), then the unchecked rows once (a price to see on every row); the others go by the scan
     local ahead, next2, noinfo, held, other = 0, nil, nil, nil, nil
     for _, it in ipairs(items) do
@@ -387,7 +396,7 @@ local function tick()
         if st.checked then
           if st.status ~= "hold" then
             ahead = ahead + 1
-            if ahead <= 2 and not next2 and not freshEnough(st, ahead == 1 and FRESH or FRESH - 20) then next2 = it end
+            if ahead <= 2 and not next2 and not freshEnough(st, ahead == 1 and 10 or 30) then next2 = it end
           end
           if not noinfo and not st.liveT and not st.scanT then noinfo = it end
           if not held and st.status == "hold" and not st.liveT and st.scanT then held = it end
@@ -465,8 +474,7 @@ local function postNext()
   local it = nextRow()
   if not it or it.st.status ~= "ready" then return end -- its price is being looked up again: wait for it
   local st = it.st
-  -- never at a price older than FRESH (the scan's, or one looked up a while ago) - or BOUGHT_FRESH, what the Buy page
-  -- saw: look it up, the next click posts
+  -- never at a price older than LISTING_FRESH: look it up, the next click posts
   if not freshEnough(st) then
     if not searching and throttleReady() and startSearch(it) then postLog(it.key, "look-up"); refresh() end
     return

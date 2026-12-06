@@ -677,6 +677,14 @@ NS.TimingReport = function()
     rest, pc(rest), s.looked > 0 and (s.wait + s.net + s.to + s.judge) / s.looked or 0))
 end
 
+-- the lowest price of each item in the latest suffix searches, when none of ours was among its auctions (the Sell page
+-- posts at it, with no look-up of its own, while it is fresh): [key] = { lowest buyout, auctions, when }
+local listed = {}
+function NS.BrowseListing(key)
+  local e = key and listed[key]
+  if e then return e[1], e[2], e[3] end
+end
+
 -- the result list of a search: the rows worth a look-up, the most promising first
 local function onBrowse(fresh)
   local d = getDB()
@@ -722,6 +730,10 @@ local function onBrowse(fresh)
     end
     if info.isCommodity or (k.battlePetSpeciesID or 0) > 0 or price <= 0 or notGear(k) then st.skip = st.skip + 1
     else
+      if not res.containsOwnerItem then
+        local _, key = keyOf(d, k, info)
+        if key then listed[key] = { price, res.totalQuantity or 1, time() } end
+      end
       local job = { itemKey = k, price = price, info = info }
       if consider(d, job, st) then queue[#queue + 1] = job end
     end
