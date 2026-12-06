@@ -2546,7 +2546,7 @@ end
 -- button): a deal ready to buy -> its cheapest auction, as the row's Buy button would (a click a purchase); else a sweep.
 -- The deal: of those found in the last NS.BUY_FRESH s with an auction left, the most profit on its next auction (what a
 -- unit brings - the sell analysis - less its price) first.
-NS.BUY_FRESH = 600
+NS.BUY_FRESH = 1800 -- (6.12.2026: 600 -> 1800 with Sweep all - deals bought later; one gone shows at its look-up)
 NS.NextDeal = function()
   local best, bp, n, now = nil, nil, 0, time()
   for _, r in ipairs(NS.Deals and NS.Deals() or {}) do

@@ -30,6 +30,11 @@ local ADDON, NS = ...
 -- of the player's own or the auction house closing ends it. Nothing is searched that a click did not start (as
 -- Auctionator: one click, several searches). It searches what Search would: the suffix on the menu, then the next
 -- ticked one round the menu - the next Sweep goes on where the last one stopped.
+-- Sweep all (6.12.2026, the owner: "some want to sweep and buy all they see, some sweep long and buy a few"): the same
+-- sweep, but it does not wait at the deals - every ticked suffix once, the deals piling up in the list (KEEP), bought
+-- from the list or with Sweep when one likes. A deal found before a later suffix search takes two clicks: the game has
+-- let its auction go, the first looks it up again. A click while it runs stops it ("Stop"); a click while a Sweep waits
+-- at its deals lets that one go on without waiting.
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -281,6 +286,8 @@ local function updateUI()
   if NS.MainLabel then text, on = NS.MainLabel(chain ~= nil, ahOpen and current() ~= nil) end
   ui.sweep:SetText(text or (chain and "Sweeping..." or "Sweep"))
   ui.sweep:SetEnabled(on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false)
+  ui.all:SetText(chain and chain.all and "Stop" or "Sweep all")
+  ui.all:SetEnabled(ahOpen and (chain ~= nil or current() ~= nil) or false)
   ui.pick:SetText(current() or "-")
   ui.status:SetText(statusText())
   fillPanel()
@@ -645,7 +652,7 @@ local function chainStep()
   local ch = chain
   if not ch then return end
   if not ahOpen then endChain(); return end
-  if running() or busy() or dealsWaiting() then return end
+  if running() or busy() or (not ch.all and dealsWaiting()) then return end
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
   if ch.left <= 0 then
     endChain(ch.found > 0 and string.format("|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %d suffixes.", ch.found,
@@ -664,14 +671,17 @@ local function chainStep()
   searchSuffix(name)
 end
 
--- the Sweep button
-local function startSweep()
-  if chain then return end
+-- the Sweep button; all: Sweep all (it does not wait at the deals)
+local function startSweep(all)
+  if chain then
+    if all then chain.all = true; updateUI() end
+    return
+  end
   if not (ahOpen and AuctionHouseFrame and AuctionHouseFrame:IsShown()) then NS.SetStatus("Open the auction house first."); return end
   local d, n = getDB() or {}, 0
   local now = current()
   for _, e in ipairs(suffixList()) do if isOn(d, e) or e[1] == now then n = n + 1 end end
-  local ch = { left = n, i = 0, found = 0, done = {} }
+  local ch = { left = n, i = 0, found = 0, done = {}, all = all or nil }
   chain = ch
   if ui and ui.panel then ui.panel:Hide() end
   local t
@@ -881,10 +891,17 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
     if not page:IsVisible() then return end
     if NS.MainClick then NS.MainClick() elseif not chain then startSweep() end
   end)
+  -- Sweep all, left of it ("/click AHDealsSweepAll"): every ticked suffix without waiting at the deals; Stop while it runs
+  local allBtn = CreateFrame("Button", "AHDealsSweepAll", page, "UIPanelButtonTemplate")
+  allBtn:SetSize(80, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Sweep all")
+  allBtn:SetScript("OnClick", function()
+    if not page:IsVisible() then return end
+    if chain and chain.all then NS.StopSweep() else startSweep(true) end
+  end)
   local arrow = pick:CreateTexture(nil, "OVERLAY")
   arrow:SetSize(16, 16); arrow:SetPoint("RIGHT", -6, 0); arrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
   local status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  status:SetPoint("LEFT", pick, "RIGHT", 10, 0); status:SetPoint("RIGHT", sweepBtn, "LEFT", -10, 0)
+  status:SetPoint("LEFT", pick, "RIGHT", 10, 0); status:SetPoint("RIGHT", allBtn, "LEFT", -10, 0)
   status:SetHeight(26); status:SetJustifyH("LEFT"); status:SetWordWrap(true) -- two lines at most
   -- the menu: every suffix, ticked = searched in turn, a click on a name = search it next
   local panel = CreateFrame("Frame", nil, page)
@@ -896,13 +913,13 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   bg:SetColorTexture(0.05, 0.05, 0.07, 0.98); bg:SetAllPoints()
   local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   hint:SetPoint("TOPLEFT", 10, -8)
-  hint:SetText("Click a suffix to search it now; Sweep searches the ticked ones. By each: deals found, time since the last.")
+  hint:SetText("Click a suffix to search it now; Sweep searches the ticked ones (Sweep all: without stopping at deals). By each: deals found, time since the last.")
   panel.entries = {}
   pick:SetScript("OnClick", function()
     if panel:IsShown() then panel:Hide() else panel:Show(); fillPanel() end
   end)
   page:HookScript("OnHide", function() panel:Hide() end)
-  ui = { pick = pick, sweep = sweepBtn, status = status, page = page, panel = panel }
+  ui = { pick = pick, sweep = sweepBtn, all = allBtn, status = status, page = page, panel = panel }
   updateUI()
 end
 
