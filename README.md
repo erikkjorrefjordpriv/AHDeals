@@ -6,7 +6,10 @@ sells for, buys it with one click and helps you post it again.
 
 ## Install
 
-Copy the folder to `World of Warcraft/_forever_/Interface/AddOns/AHDeals` and restart the game.
+Download **AHDeals.zip** from the release [Price list](../../releases/tag/prices) and unpack it into
+`World of Warcraft/_forever_/Interface/AddOns` (you get the folder `AHDeals`), then restart the game. The zip is the
+addon with the newest shared price list (`Base.lua`), made again as the prices change: download it again now and then
+for fresh prices. (A copy of the repository works too, without the price list until you scan.)
 
 ## Use
 
@@ -30,6 +33,9 @@ is kept in `WTF/Account/<account>/SavedVariables/AHDeals.lua`.
   page; `Record.lua` keeps every item search; `Mail.lua` empties the auction house mail; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
 - `Market.lua`, `Prices.lua`, `Wanted.lua` are made by the tools below and are not in git. Without them the addon uses
   its built-in defaults.
+- `Base.lua` the shared price list: one player's price list (a value per item, the sales behind it and their spread -
+  nothing of their auctions, scans or mail) with the parameters fitted outside the game. Only in the release, never in
+  git; used when there is no `Prices.lua`, as one source next to your own scans and sales.
 - `tools/` (Python 3, optional): `archive.py --watch` copies the saved variables out of the game after every save into
   `_forever_/AHDealsArchive` and builds a database there (`ahdata.py`); `market.py`, `turnover.py`, `backtest.py`,
   `ideas.py` and `report.py` analyse it; `params.py` holds the model's parameters.

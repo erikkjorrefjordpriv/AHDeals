@@ -66,6 +66,9 @@ local PRM = {
   -- the price list's sources and how sure it is (valueOf, 3.12.2026)
   W_OWN = 1, W_OWNE = 0.5, F_OWNE = 0.85, W_API = 0.5, F_API = 0.95, W_SOLD = 0.3, W_HIST = 0.2, W_PRIOR = 0.5,
   W_UNSOLD = 0.3, F_UNSOLD = 0.85, W_ALT = 0.5, F_ALT = 1.5, QTY_PER_SALE = 1,
+  -- valueOf: the shared price list (Base.lua, for those without Prices.lua) - W_BASE x (1 + the sales behind it, at most
+  -- BASE_MAXN): one with no sale behind it weighs as the suffix model, one with 4 or more as 5 API sales
+  W_BASE = 0.5, BASE_MAXN = 4,
   W_FAM = 0.25, FAM_MAXW = 4, -- valueOf: the item's sales with its other suffixes (Prices.lua) - per sale, and at most
   HALF_OWN = 14, HALF_API = 7, HALF_SOLD = 7, HALF_HIST = 3,
   LOW_ROI = 1.5,
@@ -89,6 +92,13 @@ local PRM = {
   VALUE_X = 1,
   OUT_D = math.log(3), -- valueOf: how far (log) from the rest an observation weighs half
 }
+-- The shared price list (Base.lua, from the GitHub release - 6.12.2026): the owner's price list and the parameters fitted
+-- outside the game, for those without the private tools. Without Prices.lua its parameters stand in for Prices.lua's
+-- (the sell model, the pace by hour, VALUE_X by segment, the sweep's scores); its values are a source in valueOf.
+if type(AHDealsPrices) ~= "table" and type(AHDealsBase) == "table" then
+  local B = AHDealsBase
+  AHDealsPrices = { t = B.t, params = B.params, sell = B.sell, hours = B.hours, vx = B.vx, sweep = B.sweep, shared = true }
+end
 -- set from outside: Market.lua's params (tools/params.py), then Prices.lua's (the private pricing.py: the factors of the
 -- price list fitted to what sold - 5.12.2026)
 for _, src in ipairs({ AHDealsMarket or false, AHDealsPrices or false }) do
@@ -673,7 +683,7 @@ local function ownSales(rk)
   ownCache = { rk = rk, n = #log, last = log[#log], map = map }
   return map
 end
-local SRC_LETTER = { own = "o", api = "a", sold = "s", hist = "h", prior = "x", unsold = "u", alt = "c", fam = "f" }
+local SRC_LETTER = { own = "o", api = "a", sold = "s", hist = "h", prior = "x", unsold = "u", alt = "c", fam = "f", base = "b" }
 
 -- item: as Demand.lua sees it (nil: not gear, no demand known); ratio: the price against the cheapest other auction.
 -- The market's pace when Market.lua has it (NS.MarketRate: the item's or its segment's, scaled to our sales - 1.12.2026:
@@ -1294,7 +1304,7 @@ end
 local function valueOf(g, key)
   local rk, now = realmKey(), time()
   local sw, slw, obs, by = 0, 0, {}, {}
-  local cnt, latest = { 0, 0, 0, 0, 0, 0, 0 }, 0
+  local cnt, latest = { 0, 0, 0, 0, 0, 0, 0, 0 }, 0
   local function add(src, price, w)
     if not price or price <= 0 or not w or w <= 0 then return end
     local lp = math.log(price)
@@ -1336,6 +1346,22 @@ local function valueOf(g, key)
     if fp and fw then
       add("fam", fp * PRM.F_API, PRM.W_FAM * math.min(fw, PRM.FAM_MAXW) * age)
       cnt[7] = tonumber(f[14]) or 0
+    end
+  end
+  -- the shared price list (Base.lua) when there is no Prices.lua: "value|the sales behind it|their spread" - the owner's
+  -- price list (all its sources weighed already, before VALUE_X), as one source next to our own sales and scans
+  local B = not P and type(AHDealsBase) == "table" and type(AHDealsBase.keys) == "table" and AHDealsBase or nil
+  local b = B and key and B.keys[key]
+  local baseSold, baseV
+  if b then
+    local bv, bn, bs = tostring(b):match("^(%d+)|?(%d*)|?([%d.]*)")
+    bv, bn = tonumber(bv), tonumber(bn) or 0
+    if bv then
+      apiW = PRM.W_BASE * (1 + math.min(bn, PRM.BASE_MAXN)) * decay(now - (B.t or now), PRM.HALF_API)
+      apiSpread = tonumber(bs)
+      add("base", bv, apiW)
+      cnt[8], baseSold, baseV = bn, bn > 0, bv
+      if (B.t or 0) > latest then latest = B.t end
     end
   end
   local sales = key and db.sales[rk] and db.sales[rk].key and db.sales[rk].key[key]
@@ -1404,22 +1430,25 @@ local function valueOf(g, key)
   -- how sure it sells at the value: by the sales seen (3.12.2026, 18 961 suffix auctions after a cut against the price
   -- list before it - at 0.8-1.25 x the value sold: no sale seen 37 %, one 46 %, two or three 54 %, four and more 69 %;
   -- the spread and how far over the alternatives it is said nothing: 42-47 % and 37-47 % in every band of them)
-  local sales = cnt[1] + cnt[3] + cnt[4]
+  local sales = cnt[1] + cnt[3] + cnt[4] + cnt[8]
   local conf = sales >= 2 and "high" or sales == 1 and "mid" or "low"
   -- without a sale of any kind it is asks only: no more than what it is worth by the model (the old WORTH_CAP - one
   -- seldom listed has one asking price per scan, often one that does not sell), and never sure
-  local sold = (by.own or 0) + (by.api or 0) + (by.sold or 0) + (by.fam or 0) > 0
+  local sold = (by.own or 0) + (by.api or 0) + (by.sold or 0) + (by.fam or 0) + (baseSold and by.base or 0) > 0
   if not sold then
-    if g.worth and lv > math.log(g.worth * PRM.WORTH_CAP) then lv = math.log(g.worth * PRM.WORTH_CAP) end
+    -- (the shared list's value stands in for the model's worth when there is none: the owner's was held to it already)
+    local worth = g.worth or baseV
+    if worth and lv > math.log(worth * PRM.WORTH_CAP) then lv = math.log(worth * PRM.WORTH_CAP) end
     if conf == "high" then conf = "mid" end
-    if (g.hThin or g.sfx) and not g.worth then return nil end -- as before: not known
+    if (g.hThin or g.sfx) and not worth then return nil end -- as before: not known
   end
   local top, how = 0, "x"
   for src, w in pairs(by) do
     if w > top then top, how = w, SRC_LETTER[src] end
   end
-  local info = string.format("%s|%s|%s|%.1f|%.2f|%d/%d/%d/%d/%d/%d/%d|%d|%s|%s|%s|%s", how,
-    g.ix and string.format("%.2f", g.ix) or "", conf, n, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], latest,
+  local info = string.format("%s|%s|%s|%.1f|%.2f|%d/%d/%d/%d/%d/%d/%d/%d|%d|%s|%s|%s|%s", how,
+    g.ix and string.format("%.2f", g.ix) or "", conf, n, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], cnt[8],
+    latest,
     cap and tostring(math.floor(cap + 0.5)) or "", capN or "", capBy or "", apiSpread and string.format("%.2f", apiSpread) or "")
   return math.exp(lv), how, info
 end
@@ -2513,7 +2542,7 @@ NS.IsBuying = function() -- searching or buying now (not done, failed or waiting
   return st == "search" or st == "buying" or st == "pricing" or st == "confirm"
 end
 
--- The one button (6.12.2026, Erik: "one button to sweep and buy - I buy everything we find"; Search.lua's Sweep
+-- The one button (6.12.2026, the owner: "one button to sweep and buy - I buy everything we find"; Search.lua's Sweep
 -- button): a deal ready to buy -> its cheapest auction, as the row's Buy button would (a click a purchase); else a sweep.
 -- The deal: of those found in the last NS.BUY_FRESH s with an auction left, the most profit on its next auction (what a
 -- unit brings - the sell analysis - less its price) first.
@@ -2855,7 +2884,8 @@ function NS.ValueLines(worth, info, how, o)
     local c = {}
     for x in cnt:gmatch("%d+") do c[#c + 1] = x end
     local parts = {}
-    for i, what in ipairs({ "own sales", "own unsold", "API sales", "scan sales", "scans", "API unsold", "other-suffix sales" }) do
+    for i, what in ipairs({ "own sales", "own unsold", "API sales", "scan sales", "scans", "API unsold", "other-suffix sales",
+      "shared-list sales" }) do
       local k = tonumber(c[i]) or 0
       if k > 0 then parts[#parts + 1] = k .. " " .. (k == 1 and what:gsub("s$", "") or what) end
     end

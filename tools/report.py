@@ -90,6 +90,9 @@ def make(day=None):
     if extra:
         lines += ['', "## The market's sales for the price list (private pricing.py - Prices.lua, used after /reload)", '',
                   '```', run(extra), '```']
+    extra = private.script('release.py')  # (the owner's: the shared price list on GitHub, from the price list above)
+    if extra:
+        lines += ['', '## The shared price list (private release.py - the GitHub release)', '', '```', run(extra), '```']
     lines += ['', '## How fast the market sells (tools/turnover.py)', '', '```', run('turnover.py'), '```',
               '', '## The alternatives rule against our buys (tools/backtest.py)', '', '```', run('backtest.py'), '```',
               '', '## Ideas under test (tools/ideas.py)', '', '```', run('ideas.py'), '```',

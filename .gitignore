@@ -4,6 +4,8 @@ Wanted.lua
 Market.lua
 # made by tools/pricing.py from Blizzard's data (the market's sales): never in git, 30 days at most
 Prices.lua
+# the shared price list (the GitHub release, made by the private release.py): downloaded, never in git
+Base.lua
 __pycache__/
 *.pyc
 *.part

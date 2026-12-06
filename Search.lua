@@ -19,7 +19,7 @@ local ADDON, NS = ...
 -- search box. A click on a name searches that one next (db.sfxAt). The menu's order: AHDealsPrices.sweep first (the
 -- private sweep.py: per suffix, the deals a search would have found a day in Blizzard's snapshots, by ROI x the chance
 -- to sell), then the index.
--- The ticks set themselves (6.12.2026, Erik: "just click and it finds everything" - without searching suffixes hardly
+-- The ticks set themselves (6.12.2026, the owner: "just click and it finds everything" - without searching suffixes hardly
 -- anyone sells; they were ticked by hand, db.sfxUse): db.sfxRuns[name] = { t = its last search, d = { the deals each
 -- of its last RUNS_KEEP searches found, the newest last } }. Ticked: a deal in those; with fewer than RUNS_MIN searches,
 -- the API's word (AHDealsPrices.sweep API_MIN or more) or, without one, the index (SFX_MIN x plain items or more). The others
