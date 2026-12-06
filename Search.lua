@@ -812,9 +812,11 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   -- the menu on the left (a click on a suffix searches it), the status line, Sweep on the right above the Buy buttons
   local pick = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
   pick:SetSize(134, 24); pick:SetPoint("TOPLEFT", 8, -30)
-  local sweepBtn = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+  -- named, for a macro: "/click AHDealsGo" (it does something only while the Deals page shows)
+  local sweepBtn = CreateFrame("Button", "AHDealsGo", page, "UIPanelButtonTemplate")
   sweepBtn:SetSize(buyW or 112, 24); sweepBtn:SetPoint("TOPLEFT", page, "TOPLEFT", buyX or 478, -30); sweepBtn:SetText("Sweep")
   sweepBtn:SetScript("OnClick", function()
+    if not page:IsVisible() then return end
     if NS.MainClick then NS.MainClick() elseif not chain then startSweep() end
   end)
   local arrow = pick:CreateTexture(nil, "OVERLAY")
