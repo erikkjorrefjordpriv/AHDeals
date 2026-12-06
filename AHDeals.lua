@@ -1601,12 +1601,12 @@ local function finishDeal(r, fin)
     r.p, r.demand, r.why, r.bin, r.posted, r.unknown, r.how = p, demand, why, bin, ph, not item, how
     r.sold = expectedSold(lambda, r.qty)
   end
-  -- the deposits of the posts that do not sell (up to 3 of 8 hours in a day, each failing at q): a cost of the slow
-  -- ones - deposit = our posts' share of the vendor price (1.12.2026: 13.3g paid in a day, 5.9g back)
+  -- the deposit of the post that does not sell: one 24 h post a day (the Sell page posts 24 h always, 6.12.2026 - before:
+  -- up to 3 posts of 8 hours, each failing at q), 3 x an 8 hour post's, lost at 1 - p (p: the chance within the day) - a
+  -- cost of the slow ones; an 8 hour deposit = our posts' share of the vendor price (1.12.2026: 13.3g paid in a day, 5.9g back)
   r.depLoss = 0
   if r.kind ~= "vendor" and depF and g.vendor and g.vendor > 0 then
-    local q = (1 - math.min(r.p or 0, 0.999)) ^ (POST_HOURS / SELL_HOURS)
-    r.depLoss = depF * g.vendor * (q + q * q + q * q * q) * r.qty
+    r.depLoss = 3 * depF * g.vendor * (1 - math.min(r.p or 0, 0.999)) * r.qty
   end
   r.score = r.profit * r.sold / r.qty - r.depLoss
   r.typeName, r.typeOrder = itemType(g)
