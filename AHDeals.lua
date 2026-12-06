@@ -2194,6 +2194,32 @@ local COLS = { -- title, justify, x, width
   { "Sell price", "RIGHT", 340, 76 }, { "ROI", "RIGHT", 420, 46 },
 }
 local BUY_X, BUY_W = 474, 112 -- the Buy button of a row (the Sweep button stands above it)
+-- The list's order (6.12.2026, the owner: "sort the deals list on every column"): a click on a column's title sorts by
+-- it, a second click the other way, a third back to the order found (db.dealSort = { col = i, desc = true/false }).
+-- First click: level, type, name and price up; sell price and ROI down. Equal ones keep the order found.
+local SORT_KEY = {
+  function(r) return tonumber(r.g.reqLevel) or 0 end,
+  function(r) return r.typeName or "" end,
+  function(r) return (r.g.link and r.g.link:match("%[(.-)%]")) or r.g.name or "" end,
+  function(r) return r.lo or 0 end,
+  function(r) return r.sell or 0 end,
+  function(r) return r.roi or 0 end,
+}
+local SORT_DESC = { false, false, false, false, true, true }
+local function sortedDeals(list)
+  local s = type(db) == "table" and type(db.dealSort) == "table" and db.dealSort or nil
+  local key = s and SORT_KEY[s.col]
+  if not key then return list end
+  local out, at, k = {}, {}, {}
+  for i, r in ipairs(list) do out[i], at[r], k[r] = r, i, key(r) end
+  table.sort(out, function(a, b)
+    local x, y = k[a], k[b]
+    if x ~= y then if s.desc then return x > y else return x < y end end
+    return at[a] < at[b]
+  end)
+  return out
+end
+NS.SortedDeals = function() return sortedDeals(NS.Deals and NS.Deals() or {}) end -- (for tests)
 
 local function dealName(r)
   local id = r.g.id
@@ -3003,7 +3029,31 @@ local function buildWindow()
   end
   local head = CreateFrame("Frame", nil, page)
   head:SetSize(WIDTH - 8, 18); head:SetPoint("TOPLEFT", 4, -60)
-  for i, f in ipairs(cells(head, "GameFontNormalSmall")) do f:SetText(COLS[i][1]) end
+  win.headCells = cells(head, "GameFontNormalSmall")
+  for i, f in ipairs(win.headCells) do f:SetText(COLS[i][1]) end
+  -- a click on a title sorts the list by it (SORT_KEY)
+  for i, col in ipairs(COLS) do
+    local hb = CreateFrame("Button", nil, head)
+    hb:SetPoint("LEFT", head, "LEFT", col[3], 0); hb:SetSize(col[4], 18)
+    hb:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+    hb:SetScript("OnClick", function()
+      local s = type(db.dealSort) == "table" and db.dealSort or nil
+      if s and s.col == i then
+        if s.desc == SORT_DESC[i] then s.desc = not s.desc else db.dealSort = nil end
+      else
+        db.dealSort = { col = i, desc = SORT_DESC[i] }
+      end
+      offset = 0
+      refresh()
+    end)
+    hb:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:SetText("Sort by " .. col[1])
+      GameTooltip:AddLine("Click again: the other way; a third time: as found.", 1, 1, 1)
+      GameTooltip:Show()
+    end)
+    hb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  end
 
   win.rows = {}
   for i = 1, ROWS do
@@ -3097,9 +3147,16 @@ end
 -- the deals of the searches (Search.lua), as they were found
 refresh = function()
   if not (win and win:IsShown()) then return end
-  local list = NS.Deals and NS.Deals() or {}
+  local list = sortedDeals(NS.Deals and NS.Deals() or {})
   local n = #list
   offset = math.max(0, math.min(offset, n - ROWS))
+  -- the titles: an arrow by the one sorted on
+  local srt = type(db.dealSort) == "table" and db.dealSort or nil
+  for i, f in ipairs(win.headCells or {}) do
+    local arrow = srt and srt.col == i and (srt.desc and " |TInterface\\Buttons\\Arrow-Down-Up:10:10|t"
+      or " |TInterface\\Buttons\\Arrow-Up-Up:10:10|t") or ""
+    f:SetText(COLS[i][1] .. arrow)
+  end
   for i = 1, ROWS do
     local row, r = win.rows[i], list[offset + i]
     row.r = r

@@ -15,7 +15,7 @@ for fresh prices. (A copy of the repository works too, without the price list un
 
 - Open the auction house: the **AHDeals** button sits above its window. `/ahdeals` opens it too, `/ahdeals log` gives a
   summary in the chat.
-- **Deals:** pick a suffix in the menu (a click searches it) or press **Sweep** to search the ticked ones in turn: it stops at the deals it finds and becomes **Buy** until they are bought. **Sweep all** searches every ticked suffix without stopping; the deals pile up in the list to buy when you like (one found before a later search takes two clicks: the first looks it up again). Click it again to stop. By each suffix in the menu: the deals its searches found and how long ago the last was (hover for more).
+- **Deals:** pick a suffix in the menu (a click searches it) or press **Sweep** to search the ticked ones in turn: it stops at the deals it finds and becomes **Buy** until they are bought. **Sweep all** searches every ticked suffix without stopping; the deals pile up in the list to buy when you like (one found before a later search takes two clicks: the first looks it up again). Click it again to stop. A click on a column title sorts the list by it (again: the other way, a third time: as found). By each suffix in the menu: the deals its searches found and how long ago the last was (hover for more).
   Each deal has a **Buy** button that buys exactly the auction shown, at the price shown. **Min profit** is the least
   profit a deal must make.
 - **Scan** (bottom right) reads the whole auction house, at most once per 15 minutes (the game's limit). The scans are
