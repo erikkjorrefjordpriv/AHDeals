@@ -774,6 +774,34 @@ local function build(win)
 
   page.footer = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   page.footer:SetPoint("BOTTOMLEFT", 10, 8)
+  -- the price trial (NS.TrialPick: a first post at 1.1 / 1.2 / 1.35 x its worth, learning which pays) - off by default
+  -- (6.12.2026, the owner: "a setting, off by default - I can test it, others need not"): db.priceTrial; a click prices
+  -- the rows again (not those posting or priced by hand)
+  local trial = CreateFrame("CheckButton", nil, page, "UICheckButtonTemplate")
+  trial:SetSize(22, 22); trial:SetPoint("BOTTOMRIGHT", -100, 3)
+  local trialText = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  trialText:SetPoint("LEFT", trial, "RIGHT", 2, 0); trialText:SetText("Price test")
+  local d0 = NS.DB and NS.DB()
+  trial:SetChecked(d0 and d0.priceTrial and true or false)
+  trial:SetScript("OnClick", function(self)
+    local d = NS.DB and NS.DB()
+    if not d then return end
+    d.priceTrial = self:GetChecked() and true or nil
+    for key, st in pairs(state) do
+      if st.status ~= "posting" and not st.manual then decide(key, st) end
+    end
+    refresh()
+  end)
+  trial:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Price test", 1, 0.82, 0)
+    GameTooltip:AddLine("A first post now and then at 1.1, 1.2 or 1.35 x its worth (under the cheapest other), learning "
+      .. "from each mail which pays the most. /ahdeals selltest shows how it goes. Off: every post at the plain price.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  trial:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  page.trial = trial
+  page.footer:SetPoint("RIGHT", trial, "LEFT", -8, 0)
 
   local acc = 0
   page:SetScript("OnUpdate", function(_, el)

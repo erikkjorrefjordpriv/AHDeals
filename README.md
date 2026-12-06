@@ -20,7 +20,7 @@ for fresh prices. (A copy of the repository works too, without the price list un
   profit a deal must make.
 - **Scan** (bottom right) reads the whole auction house, at most once per 15 minutes (the game's limit). The scans are
   the price data: the more you scan, the better the prices.
-- **Sell:** your bags' gear with a suggested price and duration; post one by one.
+- **Sell:** your bags' gear with a suggested price and duration; post one by one. **Price test** (off by default) posts a first copy now and then at 1.1-1.35 x its worth to learn which price pays; `/ahdeals selltest` shows how it goes.
 - **Mailbox:** opening it takes everything the auction house sent (bought, sold, expired, cancelled, outbid) - never
   a player's mail or cash on delivery. Hold Shift while opening it to take nothing.
 

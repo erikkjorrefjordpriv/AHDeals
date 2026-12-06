@@ -2877,7 +2877,8 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     if r.status == "ready" and r.price * 0.95 < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor" end
     r.e = math.max(r.e, vendor)
   end
-  local case = first and r.status == "ready" and NS.TrialCase(worth, cheapest)
+  -- (the trial only when ticked on the Sell page - db.priceTrial, off by default: 6.12.2026)
+  local case = first and db.priceTrial and r.status == "ready" and NS.TrialCase(worth, cheapest)
   local a = case and NS.TrialPick(key, case, worth, cheapest, r.price)
   if a then
     r.trial, r.arm = a, case .. ":" .. a.m
