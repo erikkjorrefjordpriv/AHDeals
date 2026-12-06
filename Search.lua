@@ -18,14 +18,11 @@ local ADDON, NS = ...
 -- ones are searched in turn: when a search of the one on the menu is done, the next ticked one is put there and in the
 -- search box. A click on a name searches that one next (db.sfxAt). The menu's order: AHDealsPrices.sweep first (the
 -- private sweep.py: per suffix, the deals a search would have found a day in Blizzard's snapshots, by ROI x the chance
--- to sell), then the index.
--- The ticks set themselves (6.12.2026, the owner: "just click and it finds everything" - without searching suffixes hardly
--- anyone sells; they were ticked by hand, db.sfxUse): db.sfxRuns[name] = { t = its last search, d = { the deals each
--- of its last RUNS_KEEP searches found, the newest last } }. Ticked: a deal in those; with fewer than RUNS_MIN searches,
--- the API's word (AHDealsPrices.sweep API_MIN or more) or, without one, the index (SFX_MIN x plain items or more). The others
--- (greyed) are searched by a sweep again once RETRY_H hours have gone by since their last search, so that one coming
--- back is found. (5-6.12.2026, 364 searches: of Fire Protection and of Nature's Wrath no deal in 12 searches each, of
--- Fiery Wrath none in 13 - of Healing 31 in 12.)
+-- to sell), then the index. The ticks are set by hand (db.sfxUse[name]; by default ticked when the sweep's score is
+-- above 0, without one at SFX_MIN x plain items or more). (6.12.2026: ticks that set themselves - a deal in the last 8
+-- searches - left suffixes out whose deals come now and then; the owner: some suffixes are dead, which is easy to see.)
+-- By each name: the deals its searches found and how long ago the last was - db.sfxFound[name] = { n = deals, s =
+-- searches, t = the last search, lt = the last that found one }, from the searches kept (db.searchTimes) at first.
 -- Sweep - the one button (6.12.2026, AHDeals.lua NS.MainClick: "one button to sweep and buy - I buy everything found"):
 -- a deal ready -> it buys the deal's cheapest auction, the most profit first (a click a purchase, as the game wants);
 -- else it starts a sweep: each ticked suffix searched once in turn, the deals piling up in the list while the next
@@ -38,7 +35,6 @@ local ADDON, NS = ...
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
 
 local SFX_MIN = 1.3 -- 2.12.2026: 23 of 44 suffixes, from of Shadow Wrath (11.6) to of the Bandit (1.33)
-local RUNS_KEEP, RUNS_MIN, RETRY_H, API_MIN = 8, 4, 3, 2
 local QUEUE_MAX, TIMEOUT, SEARCH_WAIT, KEEP = 250, 3, 6, 100 -- look-ups a search, seconds to wait, deals kept
 -- (3.12.2026: twice the auction house's search found nothing - "No items found" - right after a purchase: the button
 -- stayed grey 15 s. Now the search waits for the game's throttle, and nothing back, an empty list or a failure ends it
@@ -46,7 +42,7 @@ local QUEUE_MAX, TIMEOUT, SEARCH_WAIT, KEEP = 250, 3, 6, 100 -- look-ups a searc
 local POLL = 1 -- seconds after a look-up without an answer: what the game holds of the item counts (a list it had
 -- already may come without an event - 3.12.2026: "of Agility", 10 look-ups very slow)
 local CUT = 0.05 -- the auction house's cut
-local PANEL_ROWS, ENTRY_W, ENTRY_H = 22, 172, 18
+local PANEL_ROWS, ENTRY_W, ENTRY_H = 22, 214, 18
 local A = C_AuctionHouse
 local ahOpen = AuctionHouseFrame and AuctionHouseFrame.IsShown and AuctionHouseFrame:IsShown() and true or false
 local queue, inflight = {}, nil
@@ -123,37 +119,34 @@ local function suffixList()
   return list
 end
 
--- whether the sweep searches it: true, and "retry" for one off whose RETRY_H hours are over
 local function isOn(d, e)
-  local r = type(d.sfxRuns) == "table" and d.sfxRuns[e[1]] or nil
-  local n, got = 0, 0
-  if type(r) == "table" and type(r.d) == "table" then
-    for _, x in ipairs(r.d) do n, got = n + 1, got + (tonumber(x) or 0) end
-  end
-  if got > 0 then return true end
-  if n < RUNS_MIN then
-    if e[3] ~= nil then if e[3] >= API_MIN then return true end -- the sweep's score: a search would have found deals
-    elseif (e[2] or 0) >= SFX_MIN then return true end
-  end
-  if time() - (type(r) == "table" and tonumber(r.t) or 0) >= RETRY_H * 3600 then return true, "retry" end
-  return false
+  local u = (type(d.sfxUse) == "table" and d.sfxUse or {})[e[1]]
+  if u ~= nil then return u end
+  if e[3] ~= nil then return e[3] > 0 end -- the sweep's score: a search would have found deals
+  return (e[2] or 0) >= SFX_MIN
 end
 
--- a search of a suffix over: its deals in db.sfxRuns ("empty", nothing found, counts as none); one the auction house
--- did not answer only sets the time (one off is not tried again for RETRY_H), one cut off by closing it nothing
+-- a search of a suffix over, in db.sfxFound ("empty", nothing found, counts as a search without deals; one the auction
+-- house did not answer or that closing it cut off not at all)
 local function addRun(d, name, t, n)
-  d.sfxRuns = type(d.sfxRuns) == "table" and d.sfxRuns or {}
-  local r = d.sfxRuns[name]
-  if type(r) ~= "table" or type(r.d) ~= "table" then r = { d = {} }; d.sfxRuns[name] = r end
-  r.t = t
-  if not n then return end
-  r.d[#r.d + 1] = n
-  while #r.d > RUNS_KEEP do table.remove(r.d, 1) end
+  d.sfxFound = type(d.sfxFound) == "table" and d.sfxFound or {}
+  local r = d.sfxFound[name]
+  if type(r) ~= "table" then r = { n = 0, s = 0 }; d.sfxFound[name] = r end
+  r.n, r.s, r.t = (tonumber(r.n) or 0) + n, (tonumber(r.s) or 0) + 1, t
+  if n > 0 then r.lt = t end
 end
 local function recordRun(c)
   local d = getDB()
-  if not (d and c and c.sfx) or c.failed == "closed" then return end
-  addRun(d, c.sfx, time(), (not c.failed or c.failed == "empty") and (c.st and c.st.deals or 0) or nil)
+  if not (d and c and c.sfx) or (c.failed and c.failed ~= "empty") then return end
+  addRun(d, c.sfx, time(), c.st and c.st.deals or 0)
+end
+
+-- "12m", "3h", "2d" since t
+local function ago(t)
+  local s = math.max(0, time() - t)
+  if s < 3600 then return math.floor(s / 60) .. "m" end
+  if s < 2 * 86400 then return math.floor(s / 3600) .. "h" end
+  return math.floor(s / 86400) .. "d"
 end
 
 -- the suffix to search next: db.sfxAt, else the first ticked one; and the list
@@ -227,28 +220,54 @@ local function fillPanel()
     if not en then
       en = CreateFrame("Frame", nil, p)
       en:SetSize(ENTRY_W, ENTRY_H)
-      -- (the tick shows what the sweep searches - it sets itself, isOn)
       en.check = CreateFrame("CheckButton", nil, en, "UICheckButtonTemplate")
-      en.check:SetSize(20, 20); en.check:SetPoint("LEFT", 0, 0); en.check:EnableMouse(false)
+      en.check:SetSize(20, 20); en.check:SetPoint("LEFT", 0, 0)
+      en.check:SetScript("OnClick", function(self)
+        local db = getDB()
+        if not db then return end
+        db.sfxUse = type(db.sfxUse) == "table" and db.sfxUse or {}
+        db.sfxUse[en.name] = self:GetChecked() and true or false
+      end)
       en.label = CreateFrame("Button", nil, en)
       en.label:SetSize(ENTRY_W - 22, ENTRY_H); en.label:SetPoint("LEFT", en.check, "RIGHT", 0, 0)
       en.text = en.label:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
       en.text:SetPoint("LEFT", 2, 0); en.text:SetJustifyH("LEFT")
+      -- the deals found and how long ago the last was (db.sfxFound)
+      en.info = en.label:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+      en.info:SetPoint("RIGHT", -6, 0); en.info:SetJustifyH("RIGHT")
       local hl = en.label:CreateTexture(nil, "HIGHLIGHT"); hl:SetColorTexture(1, 1, 1, 0.15); hl:SetAllPoints()
       en.label:SetScript("OnClick", function()
         if chain and NS.StopSweep then NS.StopSweep() end
         NS.PickSuffix(en.name)
         NS.SearchSuffix(en.name)
       end)
+      en.label:SetScript("OnEnter", function(self)
+        local db = getDB() or {}
+        local r = type(db.sfxFound) == "table" and db.sfxFound[en.name]
+        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
+        GameTooltip:AddLine(en.name)
+        if type(r) == "table" and (tonumber(r.s) or 0) > 0 then
+          GameTooltip:AddLine(string.format("%d deal%s in %d search%s", r.n or 0, r.n == 1 and "" or "s", r.s,
+            r.s == 1 and "" or "es"), 1, 1, 1)
+          GameTooltip:AddLine("Last deal: " .. (r.lt and ago(r.lt) .. " ago" or "never"), 0.7, 0.7, 0.7)
+          if r.t then GameTooltip:AddLine("Last search: " .. ago(r.t) .. " ago", 0.7, 0.7, 0.7) end
+        else
+          GameTooltip:AddLine("Not searched yet", 0.7, 0.7, 0.7)
+        end
+        GameTooltip:Show()
+      end)
+      en.label:SetScript("OnLeave", function() GameTooltip:Hide() end)
       p.entries[i] = en
     end
     local col, row = math.floor((i - 1) / PANEL_ROWS), (i - 1) % PANEL_ROWS
     en:ClearAllPoints(); en:SetPoint("TOPLEFT", 8 + col * ENTRY_W, -24 - row * ENTRY_H)
     en.name = e[1]
-    local on, why = isOn(d, e)
-    on = on and why ~= "retry"
-    en.check:SetChecked(on)
-    en.text:SetText((e[1] == now and "|cff40ff40" or not on and "|cff808080" or "") .. e[1] .. ((e[1] == now or not on) and "|r" or ""))
+    en.check:SetChecked(isOn(d, e))
+    en.text:SetText((e[1] == now and "|cff40ff40" or "") .. e[1] .. (e[1] == now and "|r" or ""))
+    local r = type(d.sfxFound) == "table" and d.sfxFound[e[1]]
+    if type(r) ~= "table" or (tonumber(r.s) or 0) == 0 then en.info:SetText("")
+    elseif (tonumber(r.n) or 0) == 0 then en.info:SetText("|cff8080800|r")
+    else en.info:SetText(string.format("%d |cff909090%s|r", r.n, r.lt and ago(r.lt) or "")) end
     en:Show()
   end
   for i = #list + 1, #p.entries do p.entries[i]:Hide() end
@@ -877,7 +896,7 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   bg:SetColorTexture(0.05, 0.05, 0.07, 0.98); bg:SetAllPoints()
   local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   hint:SetPoint("TOPLEFT", 10, -8)
-  hint:SetText("Click a suffix to search it now. Sweep searches the ticked ones - those with deals lately - and the grey ones every " .. RETRY_H .. " h.")
+  hint:SetText("Click a suffix to search it now; Sweep searches the ticked ones. By each: deals found, time since the last.")
   panel.entries = {}
   pick:SetScript("OnClick", function()
     if panel:IsShown() then panel:Hide() else panel:Show(); fillPanel() end
@@ -909,9 +928,9 @@ ev:SetScript("OnEvent", function(_, e, a1)
     if d then
       d.sfxAdd, d.sfxDrop, d.sfxKeys, d.liveOnly, d.live, d.liveSeen, d.liveLoaded = nil, nil, nil, nil, nil, nil, nil
       d.top, d.showLeft, d.sort = nil, nil, nil
-      -- the hand-set ticks give way to db.sfxRuns, which starts from the searches kept (db.searchTimes)
-      d.sfxUse = nil
-      if type(d.sfxRuns) ~= "table" and type(d.searchTimes) == "table" then
+      -- db.sfxFound starts from the searches kept (db.searchTimes); db.sfxRuns (the ticks that set themselves) goes
+      d.sfxRuns = nil
+      if type(d.sfxFound) ~= "table" and type(d.searchTimes) == "table" then
         for _, l in ipairs(d.searchTimes) do
           local f = type(l) == "string" and { strsplit("|", l) } or {}
           local t, name, n = tonumber(f[1]), f[2], tonumber(f[9])
