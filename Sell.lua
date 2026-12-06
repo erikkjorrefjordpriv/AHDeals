@@ -24,7 +24,12 @@ local ADDON, NS = ...
 --   posts that one row for the price in the boxes.
 -- Stackable goods go up as one auction with everything in the bags, other items one at a time.
 -- A post the game did not take (no change in the bags within TIMEOUT - "auction house busy" and the like) stays ready:
--- the next "Post next" tries it again, held back after POST_TRIES.
+-- the next "Post next" tries it again, held back after POST_TRIES. A post the game says no to at once (its throttle
+-- dropped it, or an error) is ready again at once (6.12.2026: before, Post next waited the whole TIMEOUT), and Post next
+-- waits while the throttle is busy (a post sent then is dropped).
+-- Each click on Post next is logged (db.postLog, the last 500 - tools/timing.py): "time|key|outcome|ms|error", outcome
+-- posted (ms: the click to the bags' change), dropped / error (the game said no), timeout (no answer in TIMEOUT), look-up
+-- (the price was too old: looked up, the next click posts), busy (the throttle was busy: nothing sent).
 
 local S = {}
 NS.Sell = S
@@ -41,6 +46,16 @@ local function freshEnough(st, within)
   return st.boughtT ~= nil and st.scanT == st.boughtT and time() - st.boughtT <= BOUGHT_FRESH
 end
 local GUARD = NS.P and NS.P.SELL_GUARD or 0.7 -- (AHDeals.lua PRM)
+
+local function postLog(key, outcome, ms, err)
+  local db = NS.DB and NS.DB()
+  if not db then return end
+  if type(db.postLog) ~= "table" then db.postLog = {} end
+  local L = db.postLog
+  L[#L + 1] = string.format("%d|%s|%s|%d|%s", time(), tostring(key), outcome, math.floor((ms or 0) + 0.5),
+    (tostring(err or ""):gsub("|", "/")))
+  while #L > 500 do table.remove(L, 1) end
+end
 -- the game offers 2, 8 and 24 hours (1, 2, 3)
 local HOURS = { 2, 8, 24 }
 local REQUIRED = { "SendSearchQuery", "GetItemKeyFromItem", "GetItemCommodityStatus", "PostItem", "PostCommodity" }
@@ -216,6 +231,7 @@ local function rebuild()
   for key, st in pairs(state) do
     local it = byKey[key]
     if (st.status == "posting" or st.postLate) and (not it or it.count < (st.postCount or 0)) then
+      if st.status == "posting" then postLog(key, "posted", (GetTime() - st.postT) * 1000) end
       NS.Log("P", key, st.link and st.link:match("%[(.-)%]"), st.postQty, st.postPrice, st.postHours, st.postDeposit, nil, st.postChance, st.postRatio, nil,
         st.postCtx)
       if NS.SaveStats then NS.SaveStats(key, st.link) end
@@ -350,11 +366,13 @@ local function tick()
       if now - st.postT > TIMEOUT then
         -- the game did not take it (the bags did not change): the next "Post next" tries again
         st.postFails, st.postLate, dirty = (st.postFails or 0) + 1, true, true
+        postLog(it.key, "timeout", (now - st.postT) * 1000)
         if st.postFails >= POST_TRIES then st.status, st.note = "hold", "not posted " .. st.postFails .. " times - see the game's message"
         else st.status = "ready" end
       else posting = true end
     end
   end
+  if page.waitThr and throttleReady() then dirty = true end
   if not searching and not posting and throttleReady() then
     -- what to look up: the row posted next and the one after it (kept fresh: the next within FRESH, the one after it
     -- 20 s sooner - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
@@ -448,10 +466,29 @@ local function postNext()
   -- never at a price older than FRESH (the scan's, or one looked up a while ago) - or BOUGHT_FRESH, what the Buy page
   -- saw: look it up, the next click posts
   if not freshEnough(st) then
-    if not searching and throttleReady() and startSearch(it) then refresh() end
+    if not searching and throttleReady() and startSearch(it) then postLog(it.key, "look-up"); refresh() end
     return
   end
+  if not throttleReady() then postLog(it.key, "busy"); return end -- sent now it would be dropped
   post(it, st.price)
+end
+
+-- the game said no to the post just sent (its throttle dropped it, or an error): ready again at once
+local function postRefused(outcome, err)
+  if outcome == "error" and not (type(err) == "string" and (err:lower():find("auction") or err == ERR_NOT_ENOUGH_MONEY)) then
+    return -- (another error of the game's: not the post's)
+  end
+  for _, it in ipairs(items) do
+    local st = it.st
+    if st.status == "posting" and GetTime() - st.postT < 2 then
+      st.postFails, st.postLate = (st.postFails or 0) + 1, true
+      postLog(it.key, outcome, (GetTime() - st.postT) * 1000, err)
+      if st.postFails >= POST_TRIES then st.status, st.note = "hold", "not posted " .. st.postFails .. " times - see the game's message"
+      else st.status = "ready" end
+      refresh()
+      return
+    end
+  end
 end
 
 -- a key binding (Bindings.xml) or the macro /run AHDeals_PostNext(): the same as a click on "Post next"
@@ -590,7 +627,9 @@ refresh = function()
       row:Show()
     else row:Hide() end
   end
-  page.post:SetEnabled(ahOpen and not missing and ready > 0 and not posting)
+  local thr = throttleReady()
+  page.waitThr = not thr -- (tick: refreshed when it is free again)
+  page.post:SetEnabled(ahOpen and not missing and ready > 0 and not posting and thr)
   page.postSel:SetEnabled(ahOpen and not missing and selected ~= nil and not posting)
   if missing then page.status:SetText("|cffff4040This client lacks: " .. missing .. "|r")
   elseif not ahOpen then page.status:SetText("Open the auction house first.")
@@ -746,10 +785,11 @@ function S.Wheel(d) offset = offset - d * 3; refresh() end
 -- events --------------------------------------------------------------------------------------------------------------
 local ev = CreateFrame("Frame")
 for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "BAG_UPDATE_DELAYED", "COMMODITY_SEARCH_RESULTS_UPDATED",
-  "ITEM_SEARCH_RESULTS_UPDATED" }) do
+  "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED", "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
+  "UI_ERROR_MESSAGE" }) do
   pcall(ev.RegisterEvent, ev, e) -- an event this client does not know must not stop the rest
 end
-ev:SetScript("OnEvent", function(_, e, arg)
+ev:SetScript("OnEvent", function(_, e, arg, msg2)
   if e == "AUCTION_HOUSE_SHOW" then
     ahOpen = true
     if page and page:IsShown() then rebuild(); refresh() end
@@ -762,5 +802,8 @@ ev:SetScript("OnEvent", function(_, e, arg)
     if page and page:IsShown() then rebuild(); refresh() end
   elseif e == "COMMODITY_SEARCH_RESULTS_UPDATED" then searchAnswer(true, arg)
   elseif e == "ITEM_SEARCH_RESULTS_UPDATED" then searchAnswer(false, arg)
+  elseif e == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then postRefused("dropped")
+  elseif e == "UI_ERROR_MESSAGE" then postRefused("error", type(msg2) == "string" and msg2 or arg)
+  elseif e == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then if page and page:IsShown() then refresh() end
   end
 end)

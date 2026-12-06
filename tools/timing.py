@@ -1,4 +1,4 @@
-"""Where the searches spend their time (Search.lua timed(), from 5.12.2026; ahdata.py keeps each line in stimes).
+"""Where the searches (and the purchases, the posts) spend their time (Search.lua timed(), from 5.12.2026; ahdata.py keeps each line in stimes).
 
 A search (the Search button, Sweep): 1 send it (the game's throttle), 2 the auction house's answer (to its first rows),
 3 the rows held against the price list, 4 the look-ups one at a time (waiting to send: throttle, buying, more rows; the
@@ -99,9 +99,41 @@ def purchases(db, since):
         print('  error %dx: %s' % (n, e))
 
 
+def posts(db, since):
+    """the clicks on Post next (plog): how they went, and the time from a click to the next"""
+    rs = []
+    for (ln,) in db.execute('select line from plog'):
+        f = ln.split('|')
+        if len(f) >= 5 and f[0].isdigit() and int(f[0]) >= since:
+            rs.append(dict(t=int(f[0]), key=f[1], out=f[2], ms=int(f[3] or 0), err=f[4]))
+    if not rs:
+        print('posts: none logged yet (from 6.12.2026)')
+        return
+    rs.sort(key=lambda r: r['t'])
+    outs = defaultdict(int)
+    for r in rs:
+        outs[r['out']] += 1
+    print('posts: %d clicks - %s' % (len(rs), ', '.join('%s %d' % kv for kv in sorted(outs.items(), key=lambda kv: -kv[1]))))
+    ms = sorted(r['ms'] for r in rs if r['out'] == 'posted')
+    if ms:
+        print('  posted - the bags changed %d ms (median), %d ms (p90) after the click' % (ms[len(ms) // 2], ms[int(0.9 * len(ms))]))
+    done = [r['t'] for r in rs if r['out'] == 'posted']
+    gaps = sorted(b - a for a, b in zip(done, done[1:]) if b - a < 300)
+    if gaps:
+        print('  between two posts: %.0f s (median), %.0f s (p90); %.0f s in all, %.0f s of it in gaps over 5 s' % (
+            gaps[len(gaps) // 2], gaps[int(0.9 * len(gaps))], sum(gaps), sum(g for g in gaps if g > 5)))
+    errs = defaultdict(int)
+    for r in rs:
+        if r['err']:
+            errs[r['err']] += 1
+    for e, n in sorted(errs.items(), key=lambda kv: -kv[1])[:5]:
+        print('  error %dx: %s' % (n, e))
+
+
 def main():
     db = ahdata.connect()
     purchases(db, time.time() - 7 * 86400)
+    posts(db, time.time() - 7 * 86400)
     rs = lines(db, time.time() - 7 * 86400)
     if not rs:
         print('no searches timed yet (from 5.12.2026: /reload, then search)')
