@@ -14,7 +14,8 @@ db.pending); this script copies them out:
 
 Windows keeps it running in the background (scheduled task "AHDeals archive", every 5 minutes it is started again if it
 stopped):  pythonw archive.py --watch  looks at the file every 5 seconds and archives it right after the game wrote it
-(and every 10 minutes runs the owner's private tools, if there - private.py).
+(and every 10 minutes runs the owner's private tools, if there - private.py; when they bring new snapshots of the house,
+the report and the price list are made again, at most every 2 hours, so Prices.lua is fresh at the next login).
 By hand, once:  python archive.py   It only reads the file again when it has changed.
 """
 import glob, gzip, json, os, re, shutil, sys, time
@@ -153,6 +154,12 @@ if __name__ == '__main__':
                     extra = private.module('bnet')
                     got = extra and extra.watch()
                     if got: print('private:', got)
+                    # new snapshots of the house: the price list again (report.maybe - at most every 2 hours), not
+                    # only when the game saves (6.12.2026: Prices.lua was 9.6 h old with an hour-old snapshot in)
+                    if got and re.search(r'snapshot \d\d\.|\b[1-9]\d* new snapshots', got):
+                        import report
+                        done = report.maybe()
+                        if done: print('report:', done)
                 except Exception as e:
                     print('private tools failed:', e)
             time.sleep(5)
