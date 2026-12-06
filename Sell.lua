@@ -426,7 +426,8 @@ local function post(it, price)
   end
   price = math.max(1, math.floor(price))
   local duration = db.duration or 2
-  if duration == 4 then duration = st.hours == 2 and 1 or st.hours == 24 and 3 or 2 end -- Auto: the row's
+  -- Auto: the row's, 24 h when the row has none (a typed price, nothing known: 6.12.2026 - those went up for 8 h)
+  if duration == 4 then duration = st.hours == 2 and 1 or st.hours == 8 and 2 or 3 end
   local qty = it.commodity and it.count or 1
   -- the deposit the game asks for (lost when the auction does not sell)
   local ok, deposit
