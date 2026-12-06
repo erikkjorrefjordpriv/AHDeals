@@ -2333,7 +2333,7 @@ local function gotItems(b)
     else note("Not bought" .. (b.err and (": " .. b.err) or "") .. ".") end
     b.pending, b.err = nil, nil
   end
-  b.commodity, b.list, b.cheapest, b.why = false, list, cheapest, nil
+  b.commodity, b.list, b.cheapest, b.why, b.gen = false, list, cheapest, nil, NS.BrowseGen or 0
   if b.left <= 0 then b.step = "done"
   elseif #list > 0 then b.step = "ready"
   elseif b.bought > 0 then b.step = "done"
@@ -2412,9 +2412,12 @@ local function buyClick(r)
     -- the auctions the search found: the first click buys the cheapest at once
     if b and (b.step == "pricing" or b.step == "confirm") then pcall(A.CancelCommoditiesPurchase) end
     b = { key = r.key, r = r, name = dealName(r), left = r.left or r.qty, bought = r.bought or 0, itemKey = r.itemKey,
-      cands = { { itemKey = r.itemKey } }, ci = 1, commodity = false, list = r.list, found = true, step = "ready" }
+      cands = { { itemKey = r.itemKey } }, ci = 1, commodity = false, list = r.list, found = true, step = "ready", gen = r.gen }
     buying = b
   end
+  -- its auctions looked up before the last suffix search: the game let them go, a purchase would fail without a word
+  -- (6.12.2026: 6 of 6) - look them up again, the next click buys
+  if b.step == "ready" and not b.commodity and (b.gen or 0) ~= (NS.BrowseGen or 0) then startBuy(r); return end
   if BUY_BUSY[b.step] then return end -- waiting for the auction house (the button shows "...")
   if b.step == "ready" and b.commodity then
     if GetMoney() < b.expect then note("Not enough gold."); return end
@@ -2519,7 +2522,7 @@ NS.NextDeal = function()
   local best, bp, n, now = nil, nil, 0, time()
   for _, r in ipairs(NS.Deals and NS.Deals() or {}) do
     local a = r.list and r.list[1]
-    if a and (r.left or r.qty) > 0 and now - (r.at or 0) <= NS.BUY_FRESH and not r.g.commodity
+    if a and (r.left or r.qty) > 0 and now - (r.at or 0) <= NS.BUY_FRESH and not r.g.commodity and a.price <= GetMoney()
       and not (buying and buying.r == r and (buying.step == "none" or buying.step == "fail")) then
       n = n + 1
       local p = ((r.profit or 0) + (r.cost or 0)) / math.max(1, r.qty or 1) - a.unit

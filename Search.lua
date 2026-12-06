@@ -59,6 +59,16 @@ local function ikText(k) return string.format("%d:%d:%d", k.itemID or 0, k.itemS
 -- deals ready) - the sweep's queries wait, so that a click finds the game's throttle free (6.12.2026: a purchase sent
 -- while a look-up held the throttle failed)
 local BUY_HOLD = 2.5
+-- deals of the last suffix search not bought yet (that one can afford): the sweep's next suffix search waits for them -
+-- it would let the game forget their auctions (6.12.2026: purchases after the next suffix search failed without a word,
+-- 6 of 6 - before it, 8 of 8 went through)
+local function dealsWaiting()
+  local gen, money = NS.BrowseGen or 0, GetMoney()
+  for _, r in ipairs(deals or {}) do
+    local a = r.list and r.list[1]
+    if a and (r.gen or 0) == gen and (r.left or r.qty) > 0 and a.price <= money and time() - (r.at or 0) <= 600 then return true end
+  end
+end
 local function busy()
   if NS.IsBuying and NS.IsBuying() then return true end
   return NS.lastBuyClick ~= nil and GetTime() - NS.lastBuyClick < BUY_HOLD and NS.NextDeal ~= nil and NS.NextDeal() ~= nil
@@ -396,7 +406,7 @@ local function addDeal(key, f, v, how, res, conf, info)
   local c = cur
   local typeName, level, typeOrder = NS.ItemInfo(f.id)
   local r = { key = key, itemKey = f.itemKey, rowKey = f.rowKey, all = f.all, worth = v, how = how, conf = conf, info = info, typeName = typeName, typeOrder = typeOrder, search = c.name:lower(),
-    at = time(), g = { id = f.id, link = f.link, name = f.name, tex = f.tex, quality = f.quality, reqLevel = level } }
+    at = time(), gen = NS.BrowseGen or 0, g = { id = f.id, link = f.link, name = f.name, tex = f.tex, quality = f.quality, reqLevel = level } }
   for k, x in pairs(res) do r[k] = x end
   for i = #deals, 1, -1 do
     if deals[i].key == key then
@@ -585,7 +595,7 @@ local function chainStep()
   local ch = chain
   if not ch then return end
   if not ahOpen then endChain(); return end
-  if running() or busy() then return end
+  if running() or busy() or dealsWaiting() then return end
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
   if ch.left <= 0 then
     endChain(ch.found > 0 and string.format("|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %d suffixes.", ch.found,
@@ -835,6 +845,8 @@ end
 -- the text of every search sent (the auction house's own search box, ours): a new search starts with it
 if hooksecurefunc and A and A.SendBrowseQuery then
   hooksecurefunc(A, "SendBrowseQuery", function(q)
+    -- (each suffix search lets the game forget the auctions looked up before it: NS.BrowseGen - a deal's r.gen)
+    NS.BrowseGen = (NS.BrowseGen or 0) + 1
     asked = type(q) == "table" and type(q.searchString) == "string" and q.searchString:lower():match("^%s*(.-)%s*$") or ""
   end)
 end
