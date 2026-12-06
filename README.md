@@ -18,6 +18,8 @@ Copy the folder to `World of Warcraft/_forever_/Interface/AddOns/AHDeals` and re
 - **Scan** (bottom right) reads the whole auction house, at most once per 15 minutes (the game's limit). The scans are
   the price data: the more you scan, the better the prices.
 - **Sell:** your bags' gear with a suggested price and duration; post one by one.
+- **Mailbox:** opening it takes everything the auction house sent (bought, sold, expired, cancelled, outbid) - never
+  a player's mail or cash on delivery. Hold Shift while opening it to take nothing.
 
 The addon learns from what it sees: scans, item searches and your auction house mail (sold, expired, bought). All of it
 is kept in `WTF/Account/<account>/SavedVariables/AHDeals.lua`.
@@ -25,7 +27,7 @@ is kept in `WTF/Account/<account>/SavedVariables/AHDeals.lua`.
 ## Files
 
 - `AHDeals.lua` the price list, the Deals page, the scan; `Search.lua` suffix searches and buying; `Sell.lua` the Sell
-  page; `Record.lua` keeps every item search; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
+  page; `Record.lua` keeps every item search; `Mail.lua` empties the auction house mail; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
 - `Market.lua`, `Prices.lua`, `Wanted.lua` are made by the tools below and are not in git. Without them the addon uses
   its built-in defaults.
 - `tools/` (Python 3, optional): `archive.py --watch` copies the saved variables out of the game after every save into

@@ -3546,6 +3546,49 @@ end
 local expiredPattern = subjectPattern(AUCTION_EXPIRED_MAIL_SUBJECT, "^Auction expired: .+$")
 local cancelPattern = subjectPattern(AUCTION_REMOVED_MAIL_SUBJECT, "^Auction cancelled: .+$")
 
+NS.SubjectPattern, NS.MAIL_SLACK = subjectPattern, MAIL_SLACK
+
+-- mail i of the inbox as the log keeps it: kind (S sold, B bought, E expired, C cancelled), the item, the price, and
+-- when it runs out (nil: not about an auction of ours)
+function NS.MailEntry(i, now)
+  local _, _, _, subject, _, _, daysLeft, itemCount = GetInboxHeaderInfo(i)
+  local invoice, itemName, _, bid, buyout, deposit, consignment, _, _, _, count = GetInboxInvoiceInfo(i)
+  local kind, name, key, qty, a, b, c, link
+  if invoice == "seller" then
+    kind, name, qty, a, b, c = "S", itemName, tonumber(count), (bid and bid > 0) and bid or buyout, deposit, consignment
+  elseif invoice == "buyer" then
+    kind, name, qty, a = "B", itemName, tonumber(count), (bid and bid > 0) and bid or buyout
+  elseif not invoice and type(subject) == "string" and itemCount and itemCount > 0 then
+    if subject:match(expiredPattern) then kind = "E" elseif subject:match(cancelPattern) then kind = "C" end
+  end
+  if not kind then return end
+  if kind ~= "S" and GetInboxItem then -- the item in the mail tells which one it was
+    local total = 0
+    for at = 1, 16 do
+      local n, _, _, cnt = GetInboxItem(i, at)
+      if n then
+        total = total + (tonumber(cnt) or 1)
+        link = link or (GetInboxItemLink and GetInboxItemLink(i, at))
+        name = name or n
+      end
+    end
+    if link then key, name = variantKey(link), link:match("%[(.-)%]") or name end
+    if total > 0 then qty = total end
+  end
+  local runsOut = (now or time()) + (tonumber(daysLeft) or 0) * 86400
+  return { sig = kind .. "|" .. tostring(name) .. "|" .. tostring(a or 0) .. "|" .. tostring(qty or 1), runsOut = runsOut,
+           kind = kind, key = key, link = link, name = name, qty = qty, a = a, b = b, c = c }
+end
+
+-- a mail gone from the inbox (Mail.lua takes them): the next one just like it is a new one, to be logged
+function NS.MailForget(sig, runsOut)
+  local seen = db and db.mailSeen and db.mailSeen[realmKey()]
+  for _, e in ipairs(seen and seen[sig] or {}) do
+    if math.abs(e[1] - runsOut) < MAIL_SLACK then e[2] = math.max(0, e[2] - 1); return end
+  end
+end
+
+-- logs the mails not logged before; returns the auction mails there are now, by sig: { { runsOut, n }, ... }
 local mailQueued = false
 local function scanInbox()
   mailQueued = false
@@ -3562,44 +3605,19 @@ local function scanInbox()
 
   local found = {}
   for i = 1, GetInboxNumItems() or 0 do
-    local _, _, _, subject, _, _, daysLeft, itemCount = GetInboxHeaderInfo(i)
-    local invoice, itemName, _, bid, buyout, deposit, consignment, _, _, _, count = GetInboxInvoiceInfo(i)
-    local kind, name, key, qty, a, b, c
-    if invoice == "seller" then
-      kind, name, qty, a, b, c = "S", itemName, tonumber(count), (bid and bid > 0) and bid or buyout, deposit, consignment
-    elseif invoice == "buyer" then
-      kind, name, qty, a = "B", itemName, tonumber(count), (bid and bid > 0) and bid or buyout
-    elseif not invoice and type(subject) == "string" and itemCount and itemCount > 0 then
-      if subject:match(expiredPattern) then kind = "E" elseif subject:match(cancelPattern) then kind = "C" end
-    end
-    if kind then
-      if kind ~= "S" and GetInboxItem then -- the item in the mail tells which one it was
-        local link, total = nil, 0
-        for at = 1, 16 do
-          local n, _, _, cnt = GetInboxItem(i, at)
-          if n then
-            total = total + (tonumber(cnt) or 1)
-            link = link or (GetInboxItemLink and GetInboxItemLink(i, at))
-            name = name or n
-          end
-        end
-        if link then key, name = variantKey(link), link:match("%[(.-)%]") or name; NS.SaveStats(key, link) end
-        if total > 0 then qty = total end
-      end
-      local runsOut = now + (tonumber(daysLeft) or 0) * 86400
-      local sig = kind .. "|" .. tostring(name) .. "|" .. tostring(a or 0) .. "|" .. tostring(qty or 1)
-      local list = found[sig]
-      if not list then list = {}; found[sig] = list end
+    local m = NS.MailEntry(i, now)
+    if m then
+      if m.link then NS.SaveStats(m.key, m.link) end
+      local list = found[m.sig]
+      if not list then list = {}; found[m.sig] = list end
       local hit
       for _, f in ipairs(list) do
-        if math.abs(f.runsOut - runsOut) < MAIL_SLACK then hit = f; break end
+        if math.abs(f.runsOut - m.runsOut) < MAIL_SLACK then hit = f; break end
       end
-      if hit then hit.n = hit.n + 1
-      else list[#list + 1] = { runsOut = runsOut, n = 1, kind = kind, key = key, name = name, qty = qty, a = a, b = b, c = c } end
+      if hit then hit.n = hit.n + 1 else m.n = 1; list[#list + 1] = m end
     end
   end
 
-  local new = 0
   for sig, list in pairs(found) do
     seen[sig] = seen[sig] or {}
     for _, f in ipairs(list) do
@@ -3611,12 +3629,13 @@ local function scanInbox()
       for _ = s[2] + 1, f.n do
         local plan = f.kind == "B" and f.key and type(db.plan) == "table" and db.plan[f.key] or nil
         NS.Log(f.kind, f.key, f.name, f.qty, f.a, f.b, f.c, math.floor(f.runsOut), nil, nil, plan)
-        new = new + 1
       end
       if f.n > s[2] then s[2] = f.n end
     end
   end
+  return found
 end
+NS.ScanInbox = scanInbox
 
 local mailEv = CreateFrame("Frame")
 pcall(mailEv.RegisterEvent, mailEv, "MAIL_INBOX_UPDATE")

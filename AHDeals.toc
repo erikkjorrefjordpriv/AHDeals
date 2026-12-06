@@ -13,3 +13,4 @@ AHDeals.lua
 Sell.lua
 Search.lua
 Record.lua
+Mail.lua
