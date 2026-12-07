@@ -2659,6 +2659,103 @@ local function paceTerm(hours, at)
   end
   return paceCache[ck]
 end
+-- The sell model's second form (the private sellmodel2.py, 7.12.2026 - facit.py, the API's suffix auctions: log loss
+-- 0.475 against 0.511 for the form below; our posts 0.563 against 0.611): its 11 and what they lacked - the key's
+-- auctions that ended in the last 48 h (AHDealsPrices.recent: "sold|ran out|the run that ran out since the last
+-- sale|sold prices|ran-out prices", the newest 10 each), its item's with any suffix (AHDealsPrices.ritems: "sold|ran
+-- out"), our own mails of the key in the last 72 h (NS.OurMails) and the copies out under or at the price. sell2: 26
+-- coefficients in the order of sellmodel2.NAMES. Suffix keys only (what it was fit on); o.key tells the key.
+do -- (a block of its own: the file's main chunk is at Lua's 200 locals)
+local recentCache, mailCache = {}, {}
+local function recentOf(P, key)
+  if recentCache.P ~= P then recentCache = { P = P } end
+  local r = recentCache[key]
+  if r == nil then
+    r = false
+    local s = type(P.recent) == "table" and P.recent[key]
+    local ns, ne, fail, sp, ep = tostring(s or ""):match("^(%d+)|(%d+)|(%d+)|([%d,]*)|([%d,]*)$")
+    if ns then
+      r = { ns = tonumber(ns), ne = tonumber(ne), fail = tonumber(fail), sold = {}, exp = {} }
+      for x in sp:gmatch("%d+") do r.sold[#r.sold + 1] = tonumber(x) end
+      for x in ep:gmatch("%d+") do r.exp[#r.exp + 1] = tonumber(x) end
+      table.sort(r.sold)
+    end
+    recentCache[key] = r
+  end
+  return r or nil
+end
+-- our mails of a key in the last 72 h, as sellmodel2.mail_events counts them: expired (E), and sold - X, or a mail S
+-- with no X of the key in the 3 h before it (sold while the auction house was closed). Returns expired, sold.
+function NS.OurMails(key, now)
+  now = now or time()
+  local L = type(db.log) == "table" and db.log[realmKey()]
+  if type(L) ~= "table" or not key then return 0, 0 end
+  local ck = #L .. ":" .. math.floor(now / 60)
+  if mailCache.ck ~= ck then
+    mailCache = { ck = ck }
+    local i = #L
+    while i > 1 and (tonumber(L[i - 1][2]) or 0) >= now - 75 * 3600 do i = i - 1 end
+    local lastX = {}
+    for j = i, #L do
+      local e = L[j]
+      local kind, t, k = e[1], tonumber(e[2]) or 0, e[3]
+      if k and t < now then
+        local inWin = t >= now - 72 * 3600
+        local c = mailCache[k] or { 0, 0 }
+        if kind == "E" then
+          if inWin then c[1] = c[1] + 1 end
+        elseif kind == "X" then
+          lastX[k] = t
+          if inWin then c[2] = c[2] + 1 end
+        elseif kind == "S" and not (lastX[k] and t - lastX[k] <= 3 * 3600) then
+          if inWin then c[2] = c[2] + 1 end
+        end
+        mailCache[k] = c
+      end
+    end
+  end
+  local c = mailCache[key]
+  if c then return c[1], c[2] end
+  return 0, 0
+end
+local function hasSell2(P, key)
+  return type(P.sell2) == "table" and #P.sell2 == 26 and type(key) == "string" and key:find("::%d") ~= nil
+end
+NS.HasSell2 = function(key) return hasSell2(type(AHDealsPrices) == "table" and AHDealsPrices or {}, key) end
+local function sellOdds2(P, o, sales, apiN, spread)
+  local B, key = P.sell2, o.key
+  local x = o.x or PRM.VALUE_X
+  local price = (o.price and o.price > 0) and o.price or o.worth
+  local value = o.worth / x -- (the model is fit on the price list before VALUE_X)
+  local ratio = math.log(price / value)
+  local copies, c = o.copies or 2, o.cheapest
+  local hours = o.hours or 24
+  local r = recentOf(P, key) or { ns = 0, ne = 0, fail = 0, sold = {}, exp = {} }
+  local sge, ele = 0, 0
+  for _, p in ipairs(r.sold) do if p >= price * 0.98 then sge = sge + 1 end end
+  for _, p in ipairs(r.exp) do if p <= price * 1.02 then ele = ele + 1 end end
+  local rel = #r.sold > 0 and math.log(price / r.sold[math.floor(#r.sold / 2) + 1]) or 0
+  local item = tonumber(key:match("^(%d+)"))
+  local si, ei = tostring(type(P.ritems) == "table" and P.ritems[item] or ""):match("^(%d+)|(%d+)$")
+  local ourE, ourX = NS.OurMails(key, o.at)
+  -- the copies out: only the cheapest and how many are known here - one under or at the price when the cheapest is
+  local cheaper = (c and copies > 0 and c < price) and 1 or 0
+  local same = (c and copies > 0 and c >= price * 0.99 and c <= price * 1.01) and 1 or 0
+  local f = { 1, math.log(1 + sales), math.log(1 + math.max(0, copies)),
+    (apiN >= 2 and spread and spread > 0.3) and 1 or 0, ratio, math.max(0, ratio),
+    (c and c > 0 and copies > 0) and math.max(0, math.log(price / c)) or 0, copies == 0 and 1 or 0,
+    hours == 2 and 1 or 0, hours == 24 and 1 or 0, paceTerm(hours, o.at or time()),
+    math.log(1 + ourE), math.log(1 + ourX), math.log(1 + r.ns), math.log(1 + r.ne), math.log(1 + sge),
+    math.log(1 + ele), rel, math.log(1 + r.fail), math.log(1 + cheaper), math.min(0, ratio + 0.3),
+    math.max(0, ratio - 0.3), math.max(0, ratio - 0.7), math.log(1 + same), math.log(1 + (tonumber(si) or 0)),
+    math.log(1 + (tonumber(ei) or 0)) }
+  local z = 0
+  for i = 1, 26 do z = z + (tonumber(B[i]) or 0) * f[i] end
+  return 1 / (1 + math.exp(-math.max(-30, math.min(30, z))))
+end
+NS.SellOdds2 = sellOdds2
+end
+
 function NS.SellOdds(info, o)
   o = o or {}
   local c = {}
@@ -2667,6 +2764,7 @@ function NS.SellOdds(info, o)
   local sales, apiN = (c[1] or 0) + (c[3] or 0) + (c[4] or 0), c[3] or 0
   local spread = tonumber(tostring(info):match("|([%d.]*)$") or "")
   local P = type(AHDealsPrices) == "table" and AHDealsPrices or {}
+  if NS.HasSell2(o.key) and o.worth and o.worth > 0 then return NS.SellOdds2(P, o, sales, apiN, spread), sales end
   local B = type(P.sell) == "table" and #P.sell == 11 and P.sell or PRM.SELL_B
   -- (the model is fit on the price list before VALUE_X: the worth without it)
   local ratio = (o.price and o.worth and o.worth > 0 and o.price > 0) and math.log(o.price * (o.x or PRM.VALUE_X) / o.worth) or 0
@@ -2687,7 +2785,8 @@ function NS.BestPost(info, o, durs, dep8)
   for _, h in ipairs(durs) do
     local dep = (dep8 or 0) * (h == 2 and 0.25 or h == 24 and 3 or 1)
     for _, p in ipairs(o.prices or {}) do
-      local q = NS.SellOdds(info, { copies = o.copies, price = p, worth = o.worth, cheapest = o.cheapest, hours = h, x = o.x })
+      local q = NS.SellOdds(info, { copies = o.copies, price = p, worth = o.worth, cheapest = o.cheapest, hours = h, x = o.x,
+        key = o.key })
       if q and q > 0.01 then
         -- (in the post that sells: a quarter of its hours - sales come early, 3.12.2026: of the 24 h posts 35 % sold by
         -- 8 h, 44 % by 12 h)
@@ -2865,11 +2964,14 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
   else r.top, r.src = floorW, "none" end
   r.status = r.status or "ready"
   local prices, seen = {}, {}
-  for _, k in ipairs({ 1, 0.95, 0.9, 0.85, 0.8 }) do
+  -- (down to 0.6 x with the second sell model, which knows when a key keeps running out - 7.12.2026: Peerless Headband
+  -- of the Tiger ran out 5 times at 0.8-1.1 x its worth and sold at 0.78 x)
+  for _, k in ipairs(NS.HasSell2(key) and { 1, 0.95, 0.9, 0.85, 0.8, 0.75, 0.7, 0.65, 0.6 } or { 1, 0.95, 0.9, 0.85, 0.8 }) do
     local p = math.min(r.top, math.max(1, math.floor(worth * k)))
     if not seen[p] then seen[p] = true; prices[#prices + 1] = p end
   end
-  local best = NS.BestPost(info, { copies = copies, worth = worth, cheapest = cheapest, prices = prices, x = NS.ValueX(key, id) },
+  local best = NS.BestPost(info, { copies = copies, worth = worth, cheapest = cheapest, prices = prices, x = NS.ValueX(key, id),
+    key = key },
     durs or { SELL_HOURS }, NS.Deposit8(vendor))
   if best then
     r.price, r.hours, r.odds, r.e = best.price, best.hours, best.odds, best.e
@@ -2894,7 +2996,7 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     if p > r.price and (not cheapest or p <= cheapest) then
       r.price, r.src, r.arm = p, "lift", case .. ":" .. PRM.SELL_LIFT
       r.odds = NS.SellOdds(info, { copies = copies, price = p, worth = worth, cheapest = cheapest, hours = r.hours,
-        x = NS.ValueX(key, id) }) or r.odds
+        x = NS.ValueX(key, id), key = key }) or r.odds
     end
   end
   return r
@@ -2963,7 +3065,7 @@ end
 -- post (what the Sell page's Auto mostly picks)
 local function dealOdds(r)
   return { copies = r.all and math.max(0, #r.all - (r.qty or 1)) or nil, price = r.sell, worth = r.worth, cheapest = r.next,
-    hours = r.hours or 8, x = NS.ValueX(r.key, r.g and r.g.id) } -- (the duration the sell analysis chose - NS.SellPlan)
+    hours = r.hours or 8, x = NS.ValueX(r.key, r.g and r.g.id), key = r.key } -- (the duration the sell analysis chose - NS.SellPlan)
 end
 
 local function rowTooltip(self)

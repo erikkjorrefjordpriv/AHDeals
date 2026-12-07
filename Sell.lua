@@ -547,7 +547,7 @@ end
 local function sellAsk(st)
   local db = NS.DB()
   return { copies = st.liveN, price = st.price, worth = st.worth, cheapest = st.live,
-    hours = st.hours or HOURS[db.duration or 2] or 24, x = NS.ValueX and NS.ValueX(st.key, st.id) }
+    hours = st.hours or HOURS[db.duration or 2] or 24, x = NS.ValueX and NS.ValueX(st.key, st.id), key = st.key }
 end
 
 local function info(st)
