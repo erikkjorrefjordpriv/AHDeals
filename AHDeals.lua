@@ -1244,6 +1244,7 @@ local function baseOf(kind, slot, level)
   local t = type(db.bases) == "table" and db.bases[realmKey()]
   return t and t[kind .. "|" .. (slot or "") .. "|" .. level] or nil
 end
+NS.ScanBaseOf = baseOf -- (the tools: the base from the scans against the one from sales)
 
 -- what an item is worth by the model - sets g.ix, g.ixBy, g.expected, g.worth, g.worthBy, g.soldN, g.soldBy
 -- ctx: suffixes (db.suffix of the realm), sales, today

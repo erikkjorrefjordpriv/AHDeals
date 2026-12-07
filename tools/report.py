@@ -89,7 +89,7 @@ def make(day=None):
     extra = private.script('pricing.py')  # (the owner's private tools, if there: Prices.lua)
     if extra:
         lines += ['', "## The market's sales for the price list (private pricing.py - Prices.lua, used after /reload)", '',
-                  '```', run(extra), '```']
+                  '```', run(extra, 3600), '```']  # (7.12.2026: with sell model 2 it takes ~30 minutes)
     extra = private.script('release.py')  # (the owner's: the shared price list on GitHub, from the price list above)
     if extra:
         lines += ['', '## The shared price list (private release.py - the GitHub release)', '', '```', run(extra), '```']
