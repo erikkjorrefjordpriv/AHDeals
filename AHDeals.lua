@@ -3416,7 +3416,7 @@ local function buildWindow()
   win = CreateFrame("Frame", "AHDealsFrame", UIParent)
   -- (the status bar of Stats.lua under the pages: the window that much taller, the pages above it in win.body)
   local barH = NS.Stats and NS.Stats.BAR_H or 0
-  -- the Deals page from the top: the tabs (26), the search (Sweep, Search.lua), the rules, the list's titles, the list
+  -- the Deals page from the top: the tabs (26), the rules, the search (Sweep, Search.lua), the list's titles, the list
   local LIST_Y = 104
   win:SetSize(WIDTH, LIST_Y + ROWS * ROW_H + 10 + barH)
   win:SetFrameStrata("HIGH")
@@ -3481,7 +3481,7 @@ local function buildWindow()
   local page = CreateFrame("Frame", nil, win)
   page:SetAllPoints(body)
   win.page, win.view = page, "deals"
-  -- the Deals page: the search on top (Search.lua), the rules under it, then its deals
+  -- the Deals page: the rules on top (right), the search under them (Search.lua), then its deals
   if NS.BuildSearchBar then NS.BuildSearchBar(win, page, 4 + BUY_X, BUY_W) end -- (Sweep above the Buy buttons)
 
   local function cells(parent, font)
@@ -3552,18 +3552,18 @@ local function buildWindow()
   win.empty = page:CreateFontString(nil, "OVERLAY", "GameFontDisable")
   win.empty:SetPoint("TOP", page, "TOP", 0, -(LIST_Y + 60))
 
-  -- the rules, between the search and the list (8.12.2026; at the bottom before, with the Scan button - gone, the
+  -- the rules, at the top right above the search (8.12.2026; at the bottom before, with the Scan button - gone, the
   -- prices come from Blizzard's snapshots: /ahdeals scan still scans): Min profit, Min ROI, Max price (empty: none)
-  local fx = 10
   local function setting(label, width, unit, tip, get, set)
     local l = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    l:SetPoint("LEFT", page, "TOPLEFT", fx, -71); l:SetText(label)
+    l:SetText(label)
     local eb = CreateFrame("EditBox", nil, page, "InputBoxTemplate")
-    eb:SetSize(width, 18); eb:SetAutoFocus(false); eb:SetPoint("LEFT", l, "RIGHT", 9, 0)
-    eb:SetFontObject(GameFontHighlightSmall); eb:SetJustifyH("RIGHT")
+    eb:SetSize(width, 20); eb:SetAutoFocus(false) -- (the game's own font and height: the text sits right in the box)
     local u = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-    u:SetPoint("LEFT", eb, "RIGHT", 3, 0); u:SetText(unit)
-    fx = fx + math.floor(l:GetStringWidth() + 9 + width + 3 + u:GetStringWidth() + 20)
+    u:SetText(unit)
+    -- from the right: the unit, the box (its frame reaches 5 px left of it), the label
+    eb:SetPoint("RIGHT", u, "LEFT", -4, 0)
+    l:SetPoint("RIGHT", eb, "LEFT", -10, 0)
     eb:SetText(get())
     eb:SetScript("OnEnterPressed", function(self)
       set(tonumber((self:GetText():gsub(",", "."))))
@@ -3580,16 +3580,21 @@ local function buildWindow()
       GameTooltip:Show()
     end)
     eb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    return l, u
   end
-  setting("Min profit", 40, "g", "The least a deal must make per unit, after the cut. Enter to apply.",
+  local _, u1 = setting("Min profit", 40, "g", "The least a deal must make per unit, after the cut. Enter to apply.",
     function() return tostring(db.minProfit / 10000) end,
     function(v) if v then db.minProfit = math.max(0, math.floor(v * 10000 + 0.5)) end end)
-  setting("Min ROI", 36, "%", "The least a deal must make over its price, in per cent. Enter to apply.",
+  local l2, u2 = setting("Min ROI", 40, "%", "The least a deal must make over its price, in per cent. Enter to apply.",
     function() return tostring(db.minRoi) end,
     function(v) if v then db.minRoi = math.max(0, math.floor(v + 0.5)) end end)
-  setting("Max price", 44, "g", "No deal with a unit dearer than this. Empty: no limit. Enter to apply.",
+  local l3, u3 = setting("Max price", 44, "g", "No deal with a unit dearer than this. Empty: no limit. Enter to apply.",
     function() return db.maxPrice and tostring(db.maxPrice / 10000) or "" end,
     function(v) db.maxPrice = (v and v > 0) and math.floor(v * 10000 + 0.5) or nil end)
+  -- right-aligned with Sweep's right edge, in the row above it
+  u3:SetPoint("RIGHT", page, "TOPRIGHT", -10, -42)
+  u2:SetPoint("RIGHT", l3, "LEFT", -18, 0)
+  u1:SetPoint("RIGHT", l2, "LEFT", -18, 0)
 
   win:EnableMouseWheel(true)
   win:SetScript("OnMouseWheel", function(_, d)
