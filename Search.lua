@@ -89,9 +89,15 @@ local DEAL_HOLD = 1.5
 -- suffix search before its click): a deal looked up again for a click waits READY_HOLD s for it, a Buy button (a row's,
 -- Sweep's) under the mouse HOVER_MAX s at most (from the mouse coming or the last click)
 local READY_HOLD, HOVER_MAX = 4, 3
+-- after a purchase the game sends a query of its own, 0.6-0.8 s after it (8.12.2026: 245 of 264 purchases), answered by
+-- ~1.2 s: a search sent just before it got no answer ("of the Prophet: the auction house did not answer", sent 0.7 s
+-- after the sweep's last deal was bought - BUY_HOLD held only while more deals were left). Nothing is sent for
+-- BID_SETTLE s after a purchase (NS.lastBidT, the hooks by SendBrowseQuery's below), deals left or not.
+local BID_SETTLE = 1.6
 local dealT -- GetTime() of the last deal found
 local function busy()
   if NS.IsBuying and NS.IsBuying() then return true end
+  if NS.lastBidT and GetTime() - NS.lastBidT < BID_SETTLE then return true end
   if not (NS.NextDeal and NS.NextDeal()) then return false end
   local now = GetTime()
   if NS.lastBuyClick and now - NS.lastBuyClick < BUY_HOLD then return true end
@@ -674,7 +680,12 @@ local function searchSuffix(name)
     end)
     if not ok then c.state, c.failed = "done", "send"; timed(c) end
     C_Timer.After(SEARCH_WAIT, function()
-      if cur == c and c.state == "searching" then c.state, c.failed = "done", "no answer"; timed(c); updateUI() end
+      if cur == c and c.state == "searching" then
+        c.state, c.failed = "done", "no answer"; timed(c)
+        -- the sweep's: searched again once, at once (chainStep - 8.12.2026: it went on to the next suffix)
+        if chain and c.chain and not (chain.retried and chain.retried[name]) then chain.retry = name end
+        updateUI()
+      end
     end)
     updateUI()
   end
@@ -712,6 +723,14 @@ local function chainStep()
   if not ahOpen then endChain(); return end
   if running() or busy() or (not ch.all and dealsWaiting()) then return end
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
+  -- a search the auction house did not answer: once more (searchSuffix)
+  if ch.retry then
+    local name = ch.retry
+    ch.retry, ch.retried = nil, ch.retried or {}
+    ch.retried[name], ch.now, ch.last = true, name, name
+    searchSuffix(name)
+    return
+  end
   -- the end of a sweep, short: "Sweep done: 3 deals · 14 suffixes"
   local function done()
     return string.format("Sweep done: %s · %d suffixes", ch.found > 0 and string.format("|cff40ff40%d deal%s|r", ch.found,
@@ -1000,6 +1019,10 @@ if hooksecurefunc and A and A.SendBrowseQuery then
     if NS.Refresh then C_Timer.After(0, NS.Refresh) end
     asked = type(q) == "table" and type(q.searchString) == "string" and q.searchString:lower():match("^%s*(.-)%s*$") or ""
   end)
+  -- a purchase (ours or the game's own window's): the game's query after it (busy, BID_SETTLE)
+  for _, f in ipairs({ "PlaceBid", "ConfirmCommoditiesPurchase" }) do
+    if A[f] then hooksecurefunc(A, f, function() NS.lastBidT = GetTime() end) end
+  end
 end
 
 local ev = CreateFrame("Frame")
