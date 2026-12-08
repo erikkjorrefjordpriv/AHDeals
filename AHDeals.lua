@@ -2212,6 +2212,7 @@ local function startScan()
   if not (C_AuctionHouse and C_AuctionHouse.ReplicateItems) then msg("This client has no full scan."); return end
   db.lastScan = time()
   state = "waiting"; setStatus()
+  if NS.AHTag then NS.AHTag("scan") end
   C_AuctionHouse.ReplicateItems()
   local my = token
   C_Timer.After(WAIT, function()
@@ -2307,18 +2308,21 @@ local buying -- { key, r, name, step, t, left, bought, list, cands, ci, found, i
 --              pending, err, cheapest, why }
 local BUY_WAIT = 8 -- seconds to wait for an answer of the auction house
 NS.BUY_CONFIRM = 2.5 -- seconds for the money or an error to say whether a purchase went through
+NS.BUY_LATE = 1.5 -- seconds the money still counts a purchase the auction house said no to (8.12.2026)
 -- each purchase tried and how it went (6.12.2026, "many purchases fail"): db.buyLog, the last 500 - "time|key|auctionID|
 -- price|outcome|ms to it|the deal's age (s)|the throttle ready at the click (1/0)|error"; outcome: money (bought - the
 -- money went down), error (the auction house said no), look-bought / look-not (neither: looked up again - gone / still
 -- there), no answer; tools/ahdata.py keeps them (blog), tools/timing.py sums them up
-NS.BuyLog = function(b, outcome)
-  local a = b.pending
+-- 8.12.2026: busy (a click the throttle turned away: nothing sent), money-late (bought after all, the money came after
+-- the auction house's error), and a 10th field: the page of the search list its row came on (1, 2.. - RequestMore)
+NS.BuyLog = function(b, outcome, a)
+  a = a or b.pending
   if not (db and a) then return end
   if type(db.buyLog) ~= "table" then db.buyLog = {} end
   local L = db.buyLog
-  L[#L + 1] = string.format("%d|%s|%s|%d|%s|%d|%d|%d|%s", time(), b.key or "?", tostring(a.id), a.price or 0, outcome,
+  L[#L + 1] = string.format("%d|%s|%s|%d|%s|%d|%d|%d|%s|%s", time(), b.key or "?", tostring(a.id), a.price or 0, outcome,
     math.floor(1000 * (GetTime() - (b.clickT or GetTime())) + 0.5), b.age or -1, b.thr and 1 or 0,
-    (tostring(b.err or ""):gsub("|", "/")))
+    (tostring(b.err or ""):gsub("|", "/")), tostring(b.r and b.r.page or ""))
   if #L > 550 then
     local drop = #L - 500
     for i = 1, #L - drop do L[i] = L[i + drop] end
@@ -2382,6 +2386,7 @@ local function searchKey(b)
     local order = Enum and Enum.AuctionHouseSortOrder
     local price, buyout = { sortOrder = order and order.Price or 0, reverseSort = false }, { sortOrder = order and order.Buyout or 4, reverseSort = false }
     local sorts = b.commodity == true and { price } or b.commodity == false and { buyout } or { price, buyout }
+    if NS.AHTag then NS.AHTag("buylook") end
     if not pcall(A.SendSearchQuery, b.itemKey, sorts, true) then
       b.step, b.why = "fail", "the search failed"; refresh()
     end
@@ -2488,6 +2493,8 @@ notBought = function(b)
   local a = b.pending
   NS.BuyLog(b, "error")
   note("Not bought" .. (b.err and (": " .. b.err) or "") .. ".")
+  -- the money may still say it went through (PLAYER_MONEY, NS.BUY_LATE s): then it counts after all
+  b.late = a and b.money0 and { a = a, money0 = b.money0, t = GetTime() } or nil
   b.pending, b.err = nil, nil
   for i, x in ipairs(b.list or {}) do if a and x.id == a.id then table.remove(b.list, i); break end end
   b.step = (b.left > 0 and b.list and #b.list > 0) and "ready" or (b.bought > 0 and "done" or "none")
@@ -2513,6 +2520,7 @@ local function buyClick(r)
   if BUY_BUSY[b.step] then return end -- waiting for the auction house (the button shows "...")
   if b.step == "ready" and b.commodity then
     if GetMoney() < b.expect then note("Not enough gold."); return end
+    if NS.AHTag then NS.AHTag("cbuy") end
     if pcall(A.StartCommoditiesPurchase, r.g.id, b.n) then waitFor(b, "pricing") else b.step, b.why = "fail", "the purchase failed" end
   elseif b.step == "ready" then
     local a = b.list[1]
@@ -2521,10 +2529,17 @@ local function buyClick(r)
     -- (the auction house still busy with the last query: this click would be dropped - click again in a moment)
     local thr = not A.IsThrottledMessageSystemReady or A.IsThrottledMessageSystemReady()
     NS.lastBuyClick = GetTime()
-    if not thr then note("The auction house is busy - click again."); return end
+    if not thr then
+      -- (logged since 8.12.2026: such clicks were not counted)
+      b.clickT, b.thr, b.age = GetTime(), false, time() - (r.at or time())
+      NS.BuyLog(b, "busy", a)
+      note("The auction house is busy - click again.")
+      return
+    end
     lastSearch = { key = b.key, t = GetTime() }
-    b.pending, b.err, b.money0, b.clickT, b.thr, b.age = a, nil, GetMoney(), GetTime(), thr, time() - (r.at or time())
+    b.pending, b.err, b.money0, b.clickT, b.thr, b.age, b.late = a, nil, GetMoney(), GetTime(), thr, time() - (r.at or time()), nil
     waitFor(b, "buying")
+    if NS.AHTag then NS.AHTag("bid") end
     pcall(A.PlaceBid, a.id, a.price) -- this auction at this price, nothing else
     -- neither the money nor an error said it: look again - whether it was bought, and what is left
     C_Timer.After(NS.BUY_CONFIRM, function()
@@ -2534,6 +2549,7 @@ local function buyClick(r)
   elseif b.step == "confirm" then
     if GetMoney() < b.total then note("Not enough gold."); return end
     waitFor(b, "buying")
+    if NS.AHTag then NS.AHTag("cconfirm") end
     if not pcall(A.ConfirmCommoditiesPurchase, r.g.id, b.n) then b.step, b.why = "fail", "the purchase failed" end
   end
   refresh()
@@ -2590,13 +2606,29 @@ buyEv:SetScript("OnEvent", function(_, e, a1, a2)
       searchKey(b) -- what is left
       refresh()
     end
-  elseif e == "AUCTION_HOUSE_SHOW_ERROR" or e == "UI_ERROR_MESSAGE" then
+  elseif e == "AUCTION_HOUSE_SHOW_ERROR" then
+    -- not bought, at once (8.12.2026: before, after BUY_CONFIRM - 2.5 s; 23 of 24 such auctions were never seen again,
+    -- gone to someone else); its code in the buy log. (The money still counts it for NS.BUY_LATE s - PLAYER_MONEY.)
+    if b.step == "buying" and b.pending then
+      b.err = "the auction house said no (" .. tostring(a1) .. ")"
+      notBought(b)
+    end
+  elseif e == "UI_ERROR_MESSAGE" then
     if b.step == "buying" and b.pending then b.err = type(a2) == "string" and a2 or "the auction house said no" end
   elseif e == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then
     if b.step == "buying" and b.pending then b.err = "dropped by the auction house's throttle" end
   elseif e == "PLAYER_MONEY" then
     if b.step == "buying" and b.pending and b.money0 and not b.commodity and GetMoney() <= b.money0 - b.pending.price then
       boughtOne(b)
+    elseif b.late and b.step ~= "buying" and GetTime() - b.late.t < NS.BUY_LATE and GetMoney() <= b.late.money0 - b.late.a.price then
+      -- bought after all: the error was not this purchase's
+      local L = b.late
+      b.late = nil
+      b.bought, b.left = b.bought + L.a.q, b.left - L.a.q
+      b.r.bought, b.r.left = b.bought, b.left
+      if b.left <= 0 then b.step = "done" end
+      NS.BuyLog(b, "money-late", L.a)
+      refresh()
     end
   end
 end)
@@ -2639,7 +2671,11 @@ NS.MainLabel = function(sweeping, canSweep)
     local c = r.list[1].price
     local p = c >= 10000 and string.format("%dg%02d", math.floor(c / 10000), math.floor(c / 100) % 100)
       or c >= 100 and (math.floor(c / 100) .. "s") or (c .. "c")
-    return "Buy " .. p .. (n > 1 and (" (" .. n .. ")") or ""), true
+    -- grey while the game's throttle is busy - a click then would be turned away (8.12.2026; Record.lua tells the
+    -- button when it goes free)
+    local A = C_AuctionHouse
+    local free = not (A and A.IsThrottledMessageSystemReady) or A.IsThrottledMessageSystemReady()
+    return "Buy " .. p .. (n > 1 and (" (" .. n .. ")") or ""), free and true or false
   end
   if sweeping then return "Sweeping...", false end
   return "Sweep", canSweep and true or false
@@ -2664,6 +2700,7 @@ local function showItem(r)
   -- the item's page does not ask for its auctions by itself (3.12.2026: the page came, its list stayed empty)
   whenReady(function()
     local order = Enum and Enum.AuctionHouseSortOrder
+    if NS.AHTag then NS.AHTag("show") end
     pcall(C_AuctionHouse.SendSearchQuery, key, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true)
   end)
 end
@@ -3343,11 +3380,41 @@ end
 -- db.owned[realm] = { t = when read, list = { [auctionID] = "key|name|qty|price each|status|seconds left" } }
 -- (status 0 running, 1 sold). A sale is logged when it is first seen: "X", a = price each, b = auctionID - with its key,
 -- an hour before the money comes by mail (S). A post gets its auctionID in the log ([13]) from here, by item and price.
+-- 8.12.2026: sent only when nothing else wants the throttle - free, no purchase on its way or just clicked, no deal
+-- just found, no post in the last OWNED_QUIET s (after a post it waits for the posting to stop: before, 2 s after
+-- each post, it held the throttle when Post next was clicked again); one at a time, given up after a minute (the
+-- ticker asks again). Before, it stopped at the first purchase until the auction house closed ("buying" stays set).
 local ownedTicker
-local function queryOwned()
-  local A = C_AuctionHouse
-  if not (ahOpen and A and A.QueryOwnedAuctions) or buying then return end
-  pcall(A.QueryOwnedAuctions, {})
+local queryOwned
+do
+  local OWNED_QUIET, pending = 8, false
+  local function quiet()
+    local A, now = C_AuctionHouse, GetTime()
+    if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then return false end
+    if NS.IsBuying and NS.IsBuying() then return false end
+    if NS.lastBuyClick and now - NS.lastBuyClick < 3 then return false end
+    if NS.LastPost and now - NS.LastPost < OWNED_QUIET then return false end
+    -- a deal just found waits for its click (Search.lua NS.LastDealT)
+    return not (NS.LastDealT and now - NS.LastDealT < 3 and NS.NextDeal and NS.NextDeal())
+  end
+  queryOwned = function()
+    if pending then return end
+    pending = true
+    local tries = 0
+    local function try()
+      local A = C_AuctionHouse
+      if not (ahOpen and A and A.QueryOwnedAuctions) then pending = false; return end
+      if not quiet() then
+        tries = tries + 1
+        if tries < 120 then C_Timer.After(0.5, try) else pending = false end
+        return
+      end
+      pending = false
+      if NS.AHTag then NS.AHTag("owned") end
+      pcall(A.QueryOwnedAuctions, {})
+    end
+    try()
+  end
 end
 -- an auction already logged sold ("X" with its auctionID)
 local function xLogged(rk, id)

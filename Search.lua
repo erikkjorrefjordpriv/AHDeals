@@ -58,7 +58,8 @@ local note -- a message to show for a while instead of the search's state: { tex
 local asked -- the text of the last search sent to the auction house, not answered yet ("" without one)
 local chain -- the sweep: { left = searches it may still do, i = searches sent, found = deals, done = suffixes searched,
 -- now = the suffix searched, last, wait }
-local CHAIN_GAP = 0.3 -- seconds between two searches of the sweep
+local CHAIN_GAP = 0 -- seconds between two searches of the sweep (8.12.2026: 0.3 -> 0, the next one goes when the last is
+-- done - report() - and the game's throttle lets it; the sweep's searches were 1.5 s apart on 6.12)
 local CAP_X = 1.2
 
 local function getDB() return NS.DB and NS.DB() end
@@ -77,9 +78,19 @@ local function dealsWaiting()
     if a and (r.gen or 0) == gen and (r.left or r.qty) > 0 and a.price <= money and time() - (r.at or 0) <= 600 then return true end
   end
 end
+-- a deal just found: the look-ups wait DEAL_HOLD s for its first click, so that the click finds the throttle free
+-- (8.12.2026: a deal was clicked 1 s after it came, median - into the next look-up, which holds the throttle ~0.8 s of
+-- every 0.9 s; purchases sent 3-15 s after the last click failed 7-9 %, within 2 s 0 %). In Sweep all only while the
+-- player buys (a click in the last minute): there the deals may wait for later.
+local DEAL_HOLD = 1.5
+local dealT -- GetTime() of the last deal found
 local function busy()
   if NS.IsBuying and NS.IsBuying() then return true end
-  return NS.lastBuyClick ~= nil and GetTime() - NS.lastBuyClick < BUY_HOLD and NS.NextDeal ~= nil and NS.NextDeal() ~= nil
+  if not (NS.NextDeal and NS.NextDeal()) then return false end
+  local now = GetTime()
+  if NS.lastBuyClick and now - NS.lastBuyClick < BUY_HOLD then return true end
+  return dealT ~= nil and now - dealT < DEAL_HOLD
+    and (not (chain and chain.all) or (NS.lastBuyClick ~= nil and now - NS.lastBuyClick < 60))
 end
 local function rules()
   local d = getDB() or {}
@@ -279,8 +290,7 @@ local function fillPanel()
   p:SetSize(16 + math.max(1, math.ceil(#list / PANEL_ROWS)) * ENTRY_W, 32 + math.min(math.max(#list, 1), PANEL_ROWS) * ENTRY_H)
 end
 
-local function updateUI()
-  if not ui then return end
+local function updateButtons()
   -- the one button (AHDeals.lua NS.MainLabel): Buy the next deal, "..." while buying, Sweeping, Sweep
   local text, on
   if NS.MainLabel then text, on = NS.MainLabel(chain ~= nil, ahOpen and current() ~= nil) end
@@ -288,6 +298,10 @@ local function updateUI()
   ui.sweep:SetEnabled(on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false)
   ui.all:SetText(chain and chain.all and "Stop" or "Sweep all")
   ui.all:SetEnabled(ahOpen and (chain ~= nil or current() ~= nil) or false)
+end
+local function updateUI()
+  if not ui then return end
+  updateButtons()
   ui.pick:SetText(current() or "-")
   ui.status:SetText(statusText())
   fillPanel()
@@ -295,6 +309,8 @@ end
 
 -- a message (of the Buy button) in the status line for 10 seconds
 NS.SearchUpdate = function() updateUI() end
+-- the game's throttle went free or busy (Record.lua): the one button (Buy waits for it to be free)
+NS.SearchThrottle = function() if ui and ui.page and ui.page:IsShown() then updateButtons() end end
 NS.SetStatus = function(text)
   note = { text = text, t = GetTime() }
   updateUI()
@@ -462,7 +478,11 @@ local function addDeal(key, f, v, how, res, conf, info)
   local c = cur
   local typeName, level, typeOrder = NS.ItemInfo(f.id)
   local r = { key = key, itemKey = f.itemKey, rowKey = f.rowKey, all = f.all, worth = v, how = how, conf = conf, info = info, typeName = typeName, typeOrder = typeOrder, search = c.name:lower(),
-    at = time(), gen = NS.BrowseGen or 0, g = { id = f.id, link = f.link, name = f.name, tex = f.tex, quality = f.quality, reqLevel = level } }
+    at = time(), gen = NS.BrowseGen or 0, page = f.page, g = { id = f.id, link = f.link, name = f.name, tex = f.tex, quality = f.quality, reqLevel = level } }
+  dealT = GetTime()
+  NS.LastDealT = dealT -- (AHDeals.lua: the query of our own auctions waits for its click)
+  -- (the search list's row came on a later page - RequestMoreBrowseResults: db.searchTimes' last field, the buy log's)
+  if (f.page or 1) > 1 then c.st.deals2 = (c.st.deals2 or 0) + 1 end
   for k, x in pairs(res) do r[k] = x end
   for i = #deals, 1, -1 do
     if deals[i].key == key then
@@ -508,7 +528,7 @@ end
 -- all - tools/timing.py, "/ahdeals timing"): "end time|suffix|in a sweep (1/0)|rows|candidates|looked up|answered|
 -- timed out|deals|seconds in all|to send the search (the game's throttle)|its answer (to the first rows)|ms on the rows|
 -- s before the look-ups (throttle, buying, more rows; .05 s after each answer)|s to their answers|s timed out|ms on the
--- answers|of the wait: throttle|buying|more rows|failed"
+-- answers|of the wait: throttle|buying|more rows|failed|deals from a later page of the list (8.12.2026)"
 local TIMES_MAX = 500
 local function timed(c)
   if not c or c.timed then return end
@@ -519,10 +539,10 @@ local function timed(c)
   if type(d.searchTimes) ~= "table" then d.searchTimes = {} end
   local T, now = d.searchTimes, GetTime()
   local sent = st.tSent and st.tSent - st.t0 or now - st.t0
-  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s", time(),
+  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s|%d", time(),
     c.name, c.chain and 1 or 0, st.rows, st.cands, st.looked, st.got, st.timeout, st.deals, now - st.t0, sent,
     st.tRows and st.tRows - (st.tSent or st.t0) or 0, st.cpuRows, st.wait, st.net, st.netTO, st.cpuJudge, st.throttle,
-    st.busy, st.more, c.failed and tostring(c.failed) or "")
+    st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0)
   if #T > TIMES_MAX + 50 then
     local drop = #T - TIMES_MAX
     for i = 1, #T - drop do T[i] = T[i + drop] end
@@ -543,6 +563,8 @@ local function report()
     if nxt and d then d.sfxAt = nxt; setBox(nxt) end
   end
   updateUI()
+  -- the sweep's next search at once (8.12.2026: before, its ticker found it done up to 0.25 s later, then CHAIN_GAP)
+  if chain and NS.SweepStep then C_Timer.After(0, NS.SweepStep) end
 end
 
 local sendNext
@@ -564,6 +586,7 @@ sendNext = function()
   end
   local job = table.remove(queue, 1)
   local order = Enum and Enum.AuctionHouseSortOrder
+  if NS.AHTag then NS.AHTag("lookup") end
   local ok = pcall(A.SendSearchQuery, job.itemKey, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true)
   if not ok then
     if c then c.checked = c.checked + 1 end
@@ -616,6 +639,7 @@ local function searchSuffix(name)
     local ok = pcall(function()
       if ah.SetDisplayMode and AuctionHouseFrameDisplayMode then ah:SetDisplayMode(AuctionHouseFrameDisplayMode.Buy) end
       ah.SearchBar.SearchBox:SetText(name)
+      if NS.AHTag then NS.AHTag("browse") end
       ah.SearchBar:StartSearch()
     end)
     if not ok then c.state, c.failed = "done", "send"; timed(c) end
@@ -691,6 +715,7 @@ local function startSweep(all)
 end
 NS.Sweep = startSweep -- (for tests)
 NS.StartSweep = startSweep
+NS.SweepStep = chainStep
 NS.StopSweep = function() if chain then endChain("Sweep stopped.") end end
 NS.Sweeping = function() return chain end -- (for tests)
 NS.Deals = function() return deals end
@@ -794,7 +819,7 @@ local function onBrowse(fresh)
         local _, key = keyOf(d, k, info)
         if key then listed[key] = { price, res.totalQuantity or 1, time() } end
       end
-      local job = { itemKey = k, price = price, info = info }
+      local job = { itemKey = k, price = price, info = info, page = c.page or 1 }
       if consider(d, job, st) then queue[#queue + 1] = job end
     end
   end
@@ -804,7 +829,8 @@ local function onBrowse(fresh)
   -- the rest of a long list
   c.more = nil
   if A.HasFullBrowseResults and A.RequestMoreBrowseResults and not A.HasFullBrowseResults() then
-    if pcall(A.RequestMoreBrowseResults) then c.more = GetTime() end
+    if NS.AHTag then NS.AHTag("more") end
+    if pcall(A.RequestMoreBrowseResults) then c.more, c.page = GetTime(), (c.page or 1) + 1 end
   end
   st.cpuRows = st.cpuRows + debugprofilestop() - p0
   updateUI()
@@ -849,7 +875,7 @@ local function onItem(itemKey, how)
       local capped
       v, capped = capValue(key, v)
       local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id)
-      if res then f.rowKey, res.capped = job.itemKey, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
+      if res then f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
     if taught then resolveWaiting(d) end
   end

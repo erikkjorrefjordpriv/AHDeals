@@ -40,6 +40,7 @@ NS.Sell = S
 local ROWS, ROW_H, WIDTH = 14, 20, 600
 local TIMEOUT = 5
 local POST_TRIES = 3 -- posts the game did not take before the row is held back
+local POST_QUIET = 4 -- s after a post: no look-ups but the next row's (8.12.2026)
 local SCAN_FRESH = 30 * 60 -- s: the latest scan's lowest price stands in for a look-up until it is this old
 local LISTING_FRESH = 30 * 60 -- s: a lowest price this old at most is posted at, with no look-up
 -- (6.12.2026: what the Buy page's look-up saw, 15 -> 30 min, and the scan's and the sweep's as well (before: looked up
@@ -314,6 +315,7 @@ local function startSearch(it)
   local sort = it.commodity and (order and order.Price or 0) or (order and order.Buyout or 4)
   searching = { key = it.key, id = it.id, itemKey = itemKey, commodity = it.commodity, t = GetTime() }
   it.st.status = "searching"
+  if NS.AHTag then NS.AHTag("selllook") end
   A.SendSearchQuery(itemKey, { { sortOrder = sort, reverseSort = false } }, false)
   return true
 end
@@ -405,7 +407,10 @@ local function tick()
         elseif not other and not st.liveT then other = it end
       end
     end
-    local want = next2 or noinfo or held or other
+    -- while posting (a post in the last POST_QUIET s) only the row posted next, when its price is too old: the others
+    -- would hold the throttle when Post next is pressed again (8.12.2026)
+    local want = next2
+    if not (NS.LastPost and now - NS.LastPost < POST_QUIET) then want = want or noinfo or held or other end
     if want then
       -- (one the game cannot look up yet waits 10 s: the rows after it go on)
       if startSearch(want) then dirty = true else want.st.failT = now end
@@ -455,6 +460,9 @@ local function post(it, price)
       st.odds and string.format("%.2f", st.odds) or "", st.arm or "" }, "|")
   end)
   st.postCtx = okc and ctx or nil
+  -- (8.12.2026: the look-ups of the rows and the query of our own auctions wait for the posting to stop - NS.LastPost)
+  NS.LastPost = GetTime()
+  if NS.AHTag then NS.AHTag("post") end
   if it.commodity then
     if A.PostCommodity(loc, duration, qty, price) and A.ConfirmPostCommodity then A.ConfirmPostCommodity(loc, duration, qty, price) end
   else
@@ -848,3 +856,5 @@ ev:SetScript("OnEvent", function(_, e, arg, msg2)
   elseif e == "AUCTION_HOUSE_THROTTLED_SYSTEM_READY" then if page and page:IsShown() then refresh() end
   end
 end)
+-- the game's throttle went free or busy (Record.lua, seen every frame): Post next at once (before: the next tick, 0.5 s)
+NS.SellThrottle = function() if page and page:IsShown() then refresh() end end

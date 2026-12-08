@@ -108,6 +108,87 @@ if A and A.GetItemSearchResultInfo and C_Timer then
   end)
 end
 
+-- The auction house's throttle and every query sent to it (8.12.2026, the private plan's "fas 0": what holds the throttle
+-- when a click finds it busy) - db.ahLog, the last AH_KEEP lines "time|ms|what|who|ready": time() and GetTime() in ms;
+-- what:
+--   send     a query or action sent - who: ours named by NS.AHTag (lookup, browse, more, buylook, bid, cbuy, cconfirm,
+--            post, owned, selllook, show, scan), else "other" - then ":" and the call
+--   SENT, RESP, QUEUED, DROPPED, READY  the game's throttle events
+--   ITEM, COMMODITY, BROWSE, BROWSE+, OWNED  answers (who: the item ID); CREATED a post taken; ERR AUCTION_HOUSE_SHOW_ERROR
+--            (who: its code); SHOW / CLOSED the auction house
+--   FREE, BUSY  the throttle seen free / busy (IsThrottledMessageSystemReady, checked every frame while it is open)
+-- ready: the throttle free just before (send) or at the event (1/0, ? not known). tools/ahdata.py keeps them (alog).
+-- The pages are told when it goes free or busy (NS.SellThrottle, NS.SearchThrottle): their buttons at once.
+do
+  local AH_KEEP = 15000
+  local tag -- ours: { who, ready, t } named in the frame it is sent in
+  local free -- the throttle as last seen (nil: not watched)
+  local function ready()
+    local f = A and A.IsThrottledMessageSystemReady
+    if not f then return true end
+    local ok, r = pcall(f)
+    return not ok or r and true or false
+  end
+  local function ahLine(what, who, r)
+    local db = NS.DB and NS.DB() or AHDealsDB
+    if type(db) ~= "table" then return end
+    if type(db.ahLog) ~= "table" then db.ahLog = {} end
+    local L = db.ahLog
+    L[#L + 1] = string.format("%d|%d|%s|%s|%s", time(), math.floor(GetTime() * 1000 + 0.5), what, tostring(who or ""),
+      r == nil and "?" or r and "1" or "0")
+    if #L > AH_KEEP + 1000 then
+      local drop = #L - AH_KEEP
+      for i = 1, #L - drop do L[i] = L[i + drop] end
+      for i = #L, #L - drop + 1, -1 do L[i] = nil end
+    end
+  end
+  function NS.AHTag(who) tag = { who = who, ready = ready(), t = GetTime() } end
+
+  if A and hooksecurefunc then
+    for _, name in ipairs({ "SendBrowseQuery", "RequestMoreBrowseResults", "SendSearchQuery", "SendSellSearchQuery",
+      "RequestMoreItemSearchResults", "RequestMoreCommoditySearchResults", "PlaceBid", "StartCommoditiesPurchase",
+      "ConfirmCommoditiesPurchase", "PostItem", "ConfirmPostItem", "PostCommodity", "ConfirmPostCommodity",
+      "QueryOwnedAuctions", "QueryBids", "CancelAuction", "ReplicateItems", "SearchForFavorites" }) do
+      if type(A[name]) == "function" then
+        hooksecurefunc(A, name, function()
+          local who, r = "other", nil
+          if tag and tag.t == GetTime() then who, r = tag.who, tag.ready end
+          tag = nil
+          ahLine("send", who .. ":" .. name, r)
+        end)
+      end
+    end
+  end
+
+  local EV = { AUCTION_HOUSE_THROTTLED_MESSAGE_SENT = "SENT", AUCTION_HOUSE_THROTTLED_MESSAGE_RESPONSE_RECEIVED = "RESP",
+    AUCTION_HOUSE_THROTTLED_MESSAGE_QUEUED = "QUEUED", AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED = "DROPPED",
+    AUCTION_HOUSE_THROTTLED_SYSTEM_READY = "READY", AUCTION_HOUSE_SHOW_ERROR = "ERR", ITEM_SEARCH_RESULTS_UPDATED = "ITEM",
+    COMMODITY_SEARCH_RESULTS_UPDATED = "COMMODITY", AUCTION_HOUSE_BROWSE_RESULTS_UPDATED = "BROWSE",
+    AUCTION_HOUSE_BROWSE_RESULTS_ADDED = "BROWSE+", OWNED_AUCTIONS_UPDATED = "OWNED", AUCTION_HOUSE_AUCTION_CREATED = "CREATED",
+    AUCTION_HOUSE_SHOW = "SHOW", AUCTION_HOUSE_CLOSED = "CLOSED" }
+  -- the throttle every frame while the auction house is open: FREE / BUSY when it changes, and the pages told
+  local watch = CreateFrame("Frame")
+  watch:Hide()
+  watch:SetScript("OnUpdate", function()
+    local r = ready()
+    if r == free then return end
+    free = r
+    ahLine(r and "FREE" or "BUSY", nil, r)
+    if NS.SellThrottle then NS.SellThrottle(r) end
+    if NS.SearchThrottle then NS.SearchThrottle(r) end
+  end)
+  local f = CreateFrame("Frame")
+  for e in pairs(EV) do pcall(f.RegisterEvent, f, e) end
+  f:SetScript("OnEvent", function(_, e, a1)
+    local who = a1
+    if type(a1) == "table" then who = a1.itemID end
+    ahLine(EV[e], type(who) == "number" and who or nil, ready())
+    if e == "AUCTION_HOUSE_SHOW" then watch:Show()
+    elseif e == "AUCTION_HOUSE_CLOSED" then watch:Hide(); free = nil end
+  end)
+  if AuctionHouseFrame and AuctionHouseFrame.IsShown and AuctionHouseFrame:IsShown() then watch:Show() end -- (a /reload)
+end
+
 -- how many answers are kept (/ahdeals log)
 function NS.SearchCount()
   local db = NS.DB and NS.DB()

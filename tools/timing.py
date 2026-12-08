@@ -66,11 +66,21 @@ def purchases(db, since):
         f = ln.split('|')
         if len(f) >= 9 and f[0].isdigit() and int(f[0]) >= since:
             rs.append(dict(t=int(f[0]), key=f[1], id=f[2], price=int(f[3] or 0), out=f[4], ms=int(f[5] or 0),
-                           age=int(f[6] or -1), thr=f[7] == '1', err=f[8]))
+                           age=int(f[6] or -1), thr=f[7] == '1', err=f[8], page=f[9] if len(f) > 9 else ''))
+    # (from 8.12.2026) clicks the throttle turned away - nothing sent - and the page of the search list a deal came on
+    busy = [r for r in rs if r['out'] == 'busy']
+    rs = [r for r in rs if r['out'] != 'busy']
     if not rs:
         print('purchases: none logged yet (from 6.12.2026)')
         return
-    ok = lambda g: sum(r['out'] in ('money', 'look-bought') for r in g)
+    ok = lambda g: sum(r['out'] in ('money', 'look-bought', 'money-late') for r in g)
+    if busy:
+        print('purchase clicks turned away (the throttle busy, nothing sent): %d' % len(busy))
+    paged = [r for r in rs if r['page']]
+    if paged:
+        late = [r for r in paged if r['page'] not in ('', '1')]
+        print('purchases with the page known: %d, from a later page of the search list %d (%d%%)' % (
+            len(paged), len(late), round(100 * len(late) / len(paged))))
     ids = defaultdict(int)
     for r in rs:
         ids[r['id']] += 1
@@ -130,10 +140,44 @@ def posts(db, since):
         print('  error %dx: %s' % (n, e))
 
 
+def throttle(db, since):
+    """the queries sent and the throttle (alog, Record.lua, from 8.12.2026): per sender how many, how many were sent
+    into a busy throttle, and how long the throttle was busy after each (send -> FREE); the game's throttle events"""
+    rs = []
+    for (ln,) in db.execute('select line from alog'):
+        f = ln.split('|')
+        if len(f) >= 5 and f[0].isdigit() and f[1].isdigit() and int(f[0]) >= since:
+            rs.append((int(f[0]), int(f[1]), f[2], f[3], f[4]))
+    if not rs:
+        print('throttle: nothing logged yet (from 8.12.2026)')
+        return
+    rs.sort()
+    sends, events, errs = defaultdict(list), defaultdict(int), defaultdict(int)
+    for i, (_, ms, what, who, ready) in enumerate(rs):
+        if what == 'send':
+            # busy for: to the next FREE (none within 10 s: not known)
+            free = next((m for _, m, w, _, _ in rs[i + 1:i + 60] if w == 'FREE' and 0 <= m - ms < 10000), None)
+            sends[who].append((ready, free - ms if free is not None else None))
+        else:
+            events[what] += 1
+            if what == 'ERR':
+                errs[who] += 1
+    print('throttle: %d queries sent; events %s' % (sum(len(v) for v in sends.values()),
+                                                   ', '.join('%s %d' % kv for kv in sorted(events.items()))))
+    for who, g in sorted(sends.items(), key=lambda kv: -len(kv[1])):
+        busy = sorted(b for _, b in g if b is not None)
+        print('  %-34s %5d sent, %4d into a busy throttle, busy after it %s' % (
+            who, len(g), sum(r == '0' for r, _ in g),
+            '%d ms (median), %d ms (p90)' % (busy[len(busy) // 2], busy[int(0.9 * len(busy))]) if busy else '-'))
+    if errs:
+        print('  auction house errors by code: ' + ', '.join('%s %d' % kv for kv in sorted(errs.items())))
+
+
 def main():
     db = ahdata.connect()
     purchases(db, time.time() - 7 * 86400)
     posts(db, time.time() - 7 * 86400)
+    throttle(db, time.time() - 7 * 86400)
     rs = lines(db, time.time() - 7 * 86400)
     if not rs:
         print('no searches timed yet (from 5.12.2026: /reload, then search)')

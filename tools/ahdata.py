@@ -46,6 +46,8 @@ Filled by archive.py each time the game writes its saved variables (and by hand:
   blog      each purchase tried and how it went (AHDeals db.buyLog, NS.BuyLog, from 6.12.2026) - tools/timing.py
   plog      each click on Post next and how it went (AHDeals db.postLog, Sell.lua postLog, from 6.12.2026) -
             tools/timing.py
+  alog      every query sent to the auction house and the throttle's events (AHDeals db.ahLog, Record.lua, from
+            8.12.2026): "time|ms|what|who|ready" - what holds the throttle when a click finds it busy
 
 plan (log.plan / flips): "when|scan|sell|path|units|cost|chance|alternatives|price they allow" (AHDeals db.plan)
 
@@ -91,6 +93,7 @@ create table if not exists vals (key text, t integer, value integer, info text, 
 create table if not exists stimes (line text primary key) without rowid;
 create table if not exists blog (line text primary key) without rowid;
 create table if not exists plog (line text primary key) without rowid;
+create table if not exists alog (line text primary key) without rowid;
 '''
 MAIL_DAYS = 30  # an auction house mail runs out 30 days after the event (a sale's mail comes an hour later, the same 30)
 
@@ -182,12 +185,14 @@ def walk(path, wanted):
 def read_sv(path):
     log, stats, deals, scan_t, searches = defaultdict(dict), {}, defaultdict(list), {}, []
     values, info, vendor = {}, {}, {}
-    times, blog, plog = [], [], []
+    times, blog, plog, alog = [], [], [], []
     for keys, key, v in walk(path, [('log',), ('stats',), ('snapshot',), ('pending',), ('searches',), ('values',),
                                     ('valueInfo',), ('vendor',), ('searchTimes',), ('buyLog',),
-                                    ('postLog',)]):
+                                    ('postLog',), ('ahLog',)]):
         if keys == ('searchTimes',) and isinstance(v, str):
             times.append(v)
+        elif keys == ('ahLog',) and isinstance(v, str):
+            alog.append(v)
         elif keys == ('buyLog',) and isinstance(v, str):
             blog.append(v)
         elif keys == ('postLog',) and isinstance(v, str):
@@ -215,7 +220,7 @@ def read_sv(path):
             deals[keys[:-1]].append(v)
     by_t = {scan_t[k]: lines for k, lines in deals.items() if k in scan_t}
     vals = {k: (v, info.get(k)) for k, v in values.items()}
-    return log, stats, by_t, searches, vals, vendor, times, blog, plog
+    return log, stats, by_t, searches, vals, vendor, times, blog, plog, alog
 
 
 def search_rows(realm, line):
@@ -406,10 +411,11 @@ def values_at(t, db=None):
 
 
 def add_sv(db, path):
-    log, stats, deals, searches, vals, vendor, times, blog, plog = read_sv(path)
+    log, stats, deals, searches, vals, vendor, times, blog, plog, alog = read_sv(path)
     db.executemany('insert or ignore into stimes values (?)', [(x,) for x in times])
     db.executemany('insert or ignore into blog values (?)', [(x,) for x in blog])
     db.executemany('insert or ignore into plog values (?)', [(x,) for x in plog])
+    db.executemany('insert or ignore into alog values (?)', [(x,) for x in alog])
     db.executemany('insert or ignore into searches values (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                    [r for realm, line in searches for r in search_rows(realm, line)])
     db.executemany('update items set stats = ? where key = ?', [(v, k) for k, v in stats.items()])
