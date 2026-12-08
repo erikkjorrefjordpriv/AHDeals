@@ -602,7 +602,7 @@ local function readItem(itemKey)
   local fresh, any = {}, false
   for i = 1, n do
     local a = A.GetItemSearchResultInfo(itemKey, i)
-    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem and a.itemLink then
+    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem and a.itemLink and not (NS.IsGone and NS.IsGone(a.auctionID)) then
       local key = NS.VariantKey(a.itemLink)
       if key then
         local f = fresh[key]
