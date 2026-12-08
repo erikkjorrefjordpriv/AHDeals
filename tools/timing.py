@@ -182,11 +182,45 @@ def throttle(db, since):
         print('  the sweep waited: ' + ', '.join('%s %.0f s (%d)' % (k, secs[k], n[k]) for k in sorted(secs, key=lambda k: -secs[k])))
 
 
+def lookups(db, since):
+    """the sweep's look-ups and their verdicts (LOOK lines in alog, Search.lua lookNote, from 8.12.2026): deal, none
+    (turned down), empty, timeout - and same: a row turned down before and still the same, not looked up. Why the
+    turned down ones were: the row's cheapest gone (the answer's cheapest dearer), its key valued lower than the row's
+    (the pre-judging's value key), the next auction under the value, else the sell plan (chance, deposit, waiting)"""
+    n, why = defaultdict(int), defaultdict(int)
+    for (ln,) in db.execute("select line from alog where line like '%|LOOK|%'"):
+        f = ln.split('|')
+        if len(f) < 6 or not f[0].isdigit() or int(f[0]) < since:
+            continue
+        n[f[3]] += 1
+        x = f[5].split(',')
+        if f[3] != 'none' or len(x) < 10:
+            continue
+        price, v, p1, v1, nxt = float(x[1]), float(x[4]), float(x[7]), float(x[8]), float(x[9])
+        if p1 > price * 1.001:
+            why['the row\'s cheapest gone (answer dearer)'] += 1
+        elif v1 < 0.95 * v:
+            why['its key valued lower than the row (%s key)' % ('same' if len(x) > 10 and x[10] == x[3] else 'another')] += 1
+        elif 0 < nxt < v1:
+            why['the next auction under the value'] += 1
+        else:
+            why['the sell plan (chance, deposit, waiting)'] += 1
+    if not n:
+        print('look-ups: nothing logged yet (LOOK, from 8.12.2026)')
+        return
+    looked = sum(v for k, v in n.items() if k != 'same')
+    print('look-ups: %d sent, %d not sent (the row as turned down before) - %s' % (
+        looked, n['same'], ', '.join('%s %d' % kv for kv in sorted(n.items(), key=lambda kv: -kv[1]) if kv[0] != 'same')))
+    for k, c in sorted(why.items(), key=lambda kv: -kv[1]):
+        print('  turned down: %-45s %d' % (k, c))
+
+
 def main():
     db = ahdata.connect()
     purchases(db, time.time() - 7 * 86400)
     posts(db, time.time() - 7 * 86400)
     throttle(db, time.time() - 7 * 86400)
+    lookups(db, time.time() - 7 * 86400)
     rs = lines(db, time.time() - 7 * 86400)
     if not rs:
         print('no searches timed yet (from 5.12.2026: /reload, then search)')

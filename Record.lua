@@ -4,7 +4,9 @@ local ADDON, NS = ...
 -- AHDealsDB.searches[realm], one line per answer (3.12.2026). Unlike the replicate scan it tells each auction's id, bid
 -- and owners. tools/ahdata.py reads the lines into the table searches.
 --
--- line:  t|I or C|itemID|rows in the answer|row;row;...  (the answer as the game had it 1 s after its last update)
+-- line:  t|I or C|itemID|rows in the answer|row;row;...  (the answer as the game has it, its later pages written over
+--        its line for OPEN s - 8.12.2026: kept 1 s after its last update before, and 39 % of the sweep's look-ups
+--        were lost: the next suffix search or purchase had let the game drop them by then)
 -- I row: auctionID,variant key,buyout,bid,minBid,quantity,time left band (0 short .. 3 very long),flags,owners
 -- C row: auctionID,itemID:,unit price,,,quantity,seconds left,flags,owners
 -- flags: m = ours, a = our account's; owners "a/b", "+n" at the end when the game named fewer than there are
@@ -12,9 +14,10 @@ local ADDON, NS = ...
 local MAX_ROWS = 200      -- rows kept of one answer (the cheapest first)
 local KEEP = 6000         -- lines kept per realm (archive.py copies the saved variables out before they go)
 local SAME_FOR = 600      -- the same answer again within 10 minutes: not kept again
+local OPEN = 2            -- seconds an answer's line takes its later pages (more rows; fewer: a new line)
 
 local A = C_AuctionHouse
-local pending, last = {}, {}
+local last, open = {}, {}
 
 local function realmKey()
   if NS.RealmKey then return NS.RealmKey() end
@@ -68,33 +71,35 @@ local function record(kind, arg, tag)
   local ok, n, rows = pcall(kind == "C" and commodityRows or itemRows, arg)
   if not ok or not id or type(rows) ~= "table" or #rows == 0 then return end
   local body, now = table.concat(rows, ";"), time()
-  local l = last[tag]
+  local l, o = last[tag], open[tag]
+  -- a later page of the answer just kept: its line again
+  if o and GetTime() - o.t < OPEN and #rows >= o.n and o.list[o.i] == o.line then
+    if body == l.body then return end
+    o.line, o.n = table.concat({ o.now, kind, id, n, body }, "|"), #rows
+    o.list[o.i], l.body = o.line, body
+    return
+  end
   if l and l.body == body and now - l.t < SAME_FOR then return end
   last[tag] = { body = body, t = now }
   db.searches = type(db.searches) == "table" and db.searches or {}
   local rk = realmKey()
   local list = type(db.searches[rk]) == "table" and db.searches[rk] or {}
   db.searches[rk] = list
-  list[#list + 1] = table.concat({ now, kind, id, n, body }, "|")
+  local line = table.concat({ now, kind, id, n, body }, "|")
+  list[#list + 1] = line
   if #list > KEEP + 500 then
     local keep = {}
     for i = #list - KEEP + 1, #list do keep[#keep + 1] = list[i] end
-    db.searches[rk] = keep
+    db.searches[rk], list = keep, keep
   end
+  open[tag] = { list = list, i = #list, line = line, n = #rows, now = now, t = GetTime() }
 end
 
--- the answer comes in pages (UPDATED, then ADDED): kept once it has been still for a second
+-- the answer comes in pages (UPDATED, then ADDED): kept at once, each page over the line of the first (record)
 local function soon(kind, arg)
   if not arg or (kind == "I" and type(arg) ~= "table") then return end
   local tag = kind .. (kind == "C" and arg or (arg.itemID or "?") .. ":" .. tostring(arg.itemSuffix or "") .. ":" .. tostring(arg.itemLevel or ""))
-  local p = pending[tag]
-  if p then p.n = p.n + 1 else p = { n = 1 }; pending[tag] = p end
-  local mine = p.n
-  C_Timer.After(1, function()
-    if pending[tag] ~= p or p.n ~= mine then return end
-    pending[tag] = nil
-    record(kind, arg, tag)
-  end)
+  record(kind, arg, tag)
 end
 
 if A and A.GetItemSearchResultInfo and C_Timer then
@@ -161,8 +166,8 @@ do
     end
   end
   function NS.AHTag(who) tag = { who = who, ready = ready(), t = GetTime() } end
-  -- a line of ours (8.12.2026: HOLD - Search.lua's busy)
-  function NS.AHNote(what, who) ahLine(what, who and tostring(who):gsub("|", "/") or nil, ready()) end
+  -- a line of ours (8.12.2026: HOLD - Search.lua's busy; LOOK - a look-up's verdict, with what it was about)
+  function NS.AHNote(what, who, tgt) ahLine(what, who and tostring(who):gsub("|", "/") or nil, ready(), tgt) end
 
   if A and hooksecurefunc then
     for _, name in ipairs({ "SendBrowseQuery", "RequestMoreBrowseResults", "SendSearchQuery", "SendSellSearchQuery",
