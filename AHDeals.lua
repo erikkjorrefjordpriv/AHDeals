@@ -2457,8 +2457,13 @@ local function gotItems(b)
     b.pending, b.err = nil, nil
   end
   b.commodity, b.list, b.cheapest, b.why, b.gen = false, list, cheapest, nil, NS.BrowseGen or 0
+  b.r.gen = b.gen -- its auctions as the game holds them now (another deal's click in between keeps them)
   if b.left <= 0 then b.step = "done"
-  elseif #list > 0 then b.step = "ready"
+  elseif #list > 0 then
+    b.step = "ready"
+    -- looked up for a click: the sweep waits for the next one (Search.lua busy - 8.12.2026, Sweep all: its next look-up
+    -- took the throttle or its next suffix search let the auctions go before the click; 3-4 clicks a purchase)
+    NS.buyReadyT = GetTime()
   elseif b.bought > 0 then b.step = "done"
   else
     b.step = "none"
@@ -2531,6 +2536,8 @@ end
 local function buyClick(r)
   local A = C_AuctionHouse
   if not (ahOpen and A and A.SendSearchQuery and A.PlaceBid) then note("Open the auction house first."); return end
+  -- every click, also one that only looks the auctions up again: the sweep's queries wait BUY_HOLD s (Search.lua busy)
+  NS.lastBuyClick = GetTime()
   local b = buying
   if not b or b.key ~= r.key or not (BUY_BUSY[b.step] or b.step == "ready" or b.step == "confirm") then
     if not (r.list and r.list[1] and (r.left or r.qty) > 0) then startBuy(r); return end
@@ -2554,7 +2561,6 @@ local function buyClick(r)
     if GetMoney() < a.price then note("Not enough gold."); return end
     -- (the auction house still busy with the last query: this click would be dropped - click again in a moment)
     local thr = not A.IsThrottledMessageSystemReady or A.IsThrottledMessageSystemReady()
-    NS.lastBuyClick = GetTime()
     if not thr then
       -- (logged since 8.12.2026: such clicks were not counted)
       b.clickT, b.thr, b.age = GetTime(), false, time() - (r.at or time())
@@ -2681,6 +2687,8 @@ NS.NextDeal = function()
       and not (buying and buying.r == r and (buying.step == "none" or buying.step == "fail")) then
       n = n + 1
       local p = ((r.profit or 0) + (r.cost or 0)) / math.max(1, r.qty or 1) - a.unit
+      -- the deal just looked up again for a click first: another one now would be looked up again too (8.12.2026)
+      if buying and buying.r == r and buying.step == "ready" then p = math.huge end
       if not best or p > bp then best, bp = r, p end
     end
   end
@@ -3414,6 +3422,9 @@ local function buildWindow()
     buy:SetNormalFontObject(GameFontNormalSmall); buy:SetHighlightFontObject(GameFontHighlightSmall)
     buy:SetDisabledFontObject(GameFontDisableSmall)
     buy:SetScript("OnClick", function(self) local r = self:GetParent().r; if r then buyClick(r) end end)
+    -- the mouse on it: the sweep's queries wait, so that the click finds the throttle free (Search.lua busy)
+    buy:HookScript("OnEnter", function() NS.buyHover = GetTime() end)
+    buy:HookScript("OnLeave", function() NS.buyHover = nil end)
     row.buy = buy
     row:SetScript("OnEnter", rowTooltip)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)

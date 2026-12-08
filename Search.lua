@@ -34,7 +34,8 @@ local ADDON, NS = ...
 -- sweep, but it does not wait at the deals - every ticked suffix once, the deals piling up in the list (KEEP), bought
 -- from the list or with Sweep when one likes. A deal found before a later suffix search takes two clicks: the game has
 -- let its auction go, the first looks it up again. A click while it runs stops it ("Stop"); a click while a Sweep waits
--- at its deals lets that one go on without waiting.
+-- at its deals lets that one go on without waiting. While the player buys (busy: a click, a deal looked up again for
+-- one, the mouse on a Buy button) it waits too, as Sweep (8.12.2026).
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -83,12 +84,19 @@ end
 -- every 0.9 s; purchases sent 3-15 s after the last click failed 7-9 %, within 2 s 0 %). In Sweep all only while the
 -- player buys (a click in the last minute): there the deals may wait for later.
 local DEAL_HOLD = 1.5
+-- the player buying, in both sweeps (8.12.2026, the owner: in Sweep all a purchase took 3-4 clicks, also after Stop -
+-- the buy log: clicks turned away by the throttle, held by the next look-up; a deal looked up again let go by the next
+-- suffix search before its click): a deal looked up again for a click waits READY_HOLD s for it, a Buy button (a row's,
+-- Sweep's) under the mouse HOVER_MAX s at most (from the mouse coming or the last click)
+local READY_HOLD, HOVER_MAX = 4, 3
 local dealT -- GetTime() of the last deal found
 local function busy()
   if NS.IsBuying and NS.IsBuying() then return true end
   if not (NS.NextDeal and NS.NextDeal()) then return false end
   local now = GetTime()
   if NS.lastBuyClick and now - NS.lastBuyClick < BUY_HOLD then return true end
+  if NS.buyReadyT and now - NS.buyReadyT < READY_HOLD then return true end
+  if NS.buyHover and now - math.max(NS.buyHover, NS.lastBuyClick or 0) < HOVER_MAX then return true end
   return dealT ~= nil and now - dealT < DEAL_HOLD
     and (not (chain and chain.all) or (NS.lastBuyClick ~= nil and now - NS.lastBuyClick < 60))
 end
@@ -638,7 +646,8 @@ local function searchSuffix(name)
   -- sent when the game's throttle lets it (else the auction house may answer nothing), at most 3 s later
   local function send(tries)
     if cur ~= c or c.state ~= "searching" then return end
-    if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() and tries < 15 then
+    -- (the sweep's: not while the player buys - it would let the game forget the auctions being bought)
+    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or c.chain and busy()) and tries < 15 then
       c.waiting = true
       updateUI()
       C_Timer.After(0.2, function() send(tries + 1) end)
@@ -927,6 +936,9 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
     if not page:IsVisible() then return end
     if NS.MainClick then NS.MainClick() elseif not chain then startSweep() end
   end)
+  -- the mouse on it while it buys: the sweep's queries wait (busy)
+  sweepBtn:HookScript("OnEnter", function() NS.buyHover = GetTime() end)
+  sweepBtn:HookScript("OnLeave", function() NS.buyHover = nil end)
   -- Sweep all, left of it ("/click AHDealsSweepAll"): every ticked suffix without waiting at the deals; Stop while it runs
   local allBtn = CreateFrame("Button", "AHDealsSweepAll", page, "UIPanelButtonTemplate")
   allBtn:SetSize(80, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Sweep all")
