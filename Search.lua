@@ -70,6 +70,7 @@ local queue, inflight = {}, nil
 -- same rules and price list. rejected[ikText(row's key)] = { price, qty, t, gen }
 local SAME_FOR = 1800
 local rejected = {}
+local planSeen = {} -- rows the sell plan turned down before the look-up: ikText -> the price logged (LOOK plan, once)
 local cur -- the search: { name, sfx, state = searching / checking / done, seen, st, deals, total, checked, at }
 local deals = {} -- the list, the newest search's deals first
 local ui -- { pick, sweep, status, page, panel } once the Deals page is built
@@ -153,7 +154,8 @@ local function ruleGen()
 end
 
 -- a look-up in the AH log (Record.lua, 8.12.2026 - why look-ups find nothing: the row against the answer):
--- LOOK | verdict (deal, none, empty, timeout; same: not looked up, rejected) |
+-- LOOK | verdict (deal, none, empty, timeout; not looked up: same - turned down before, plan - the sell plan: then
+--   the answer's fields are the row's price and what the plan says a unit brings) |
 --   row's item key, its cheapest, its units, the key valued, the value, its conf, the page[, the answer's cheapest, that
 --   key's value, the next auction of that key (0 none), that key]
 local function lookNote(verdict, job, p1, v1, nxt, k1)
@@ -495,14 +497,14 @@ end
 local function consider(d, job, st)
   local k, info = job.itemKey, job.info
   local nm, key = keyOf(d, k, info)
-  local v, conf, _
+  local v, conf, vinfo, _
   local vkey = key
   if key then
-    v, _, conf = NS.Value(key, k.itemID, info.itemName, info.quality, info.iconFileID)
+    v, _, conf, vinfo = NS.Value(key, k.itemID, info.itemName, info.quality, info.iconFileID)
   elseif nm then
     local b = numberOf(nm)
     vkey = b and (k.itemID .. "::" .. b)
-    if b then v, _, conf = NS.Value(vkey, k.itemID, info.itemName, info.quality, info.iconFileID, true) end
+    if b then v, _, conf, vinfo = NS.Value(vkey, k.itemID, info.itemName, info.quality, info.iconFileID, true) end
   else
     job.unknown, job.rank = true, 2
     st.unknown = st.unknown + 1
@@ -517,6 +519,20 @@ local function consider(d, job, st)
     st.dear = st.dear + 1; return false
   end
   job.v, job.vkey, job.conf = v, vkey, conf
+  -- what a unit brings by the sell plan the look-up's judging uses (NS.SellPlan), at its best - no auction left above
+  -- it, none cheaper: when that leaves no margin, no look-up can find a deal (8.12.2026, the LOOK log: 8 of 15 turned
+  -- down by the plan at 0.455-0.475 x the value, the deals at 0.44 x and under - the plan asks for the chance to sell
+  -- and the deposits, the line above for the cut alone)
+  local plan = NS.SellPlan and NS.SellPlan(vkey, v, vinfo, nil, 0, nil, k.itemID)
+  if plan and plan.e then
+    local pnet = plan.e - job.price
+    if pnet < minProfit or pnet < minRoi * job.price then
+      st.plan = st.plan + 1
+      local s = ikText(k)
+      if planSeen[s] ~= job.price then planSeen[s] = job.price; lookNote("plan", job, job.price, plan.e, 0) end
+      return false
+    end
+  end
   local m = rejected[ikText(k)]
   if m and job.price == m.price and (job.qty or 0) >= m.qty and GetTime() - m.t < SAME_FOR and m.gen == ruleGen() then
     st.same = st.same + 1
@@ -641,7 +657,7 @@ local function begin(name, sfx)
   if chain and chain.now ~= name and chain.last ~= name then chain = nil end
   -- (the timing - db.searchTimes: wait = before each look-up, net / netTO = its answer / the time-outs, cpuRows /
   -- cpuJudge = ms working on the rows / the answers)
-  local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0, same = 0,
+  local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0, same = 0, plan = 0,
     looked = 0, got = 0, timeout = 0, deals = 0, sample = {}, t0 = GetTime(), throttle = 0, busy = 0, more = 0, answers = {},
     wait = 0, net = 0, netTO = 0, cpuRows = 0, cpuJudge = 0 }
   cur = { name = name, sfx = sfx, state = "searching", seen = {}, st = st, deals = 0, total = 0, checked = 0, at = 0, chain = chain ~= nil }

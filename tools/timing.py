@@ -208,9 +208,9 @@ def lookups(db, since):
     if not n:
         print('look-ups: nothing logged yet (LOOK, from 8.12.2026)')
         return
-    looked = sum(v for k, v in n.items() if k != 'same')
-    print('look-ups: %d sent, %d not sent (the row as turned down before) - %s' % (
-        looked, n['same'], ', '.join('%s %d' % kv for kv in sorted(n.items(), key=lambda kv: -kv[1]) if kv[0] != 'same')))
+    looked = sum(v for k, v in n.items() if k not in ('same', 'plan'))
+    print('look-ups: %d sent; not sent: %d the row as turned down before, %d the sell plan at its best (once a row) - %s' % (
+        looked, n['same'], n['plan'], ', '.join('%s %d' % kv for kv in sorted(n.items(), key=lambda kv: -kv[1]) if kv[0] not in ('same', 'plan'))))
     for k, c in sorted(why.items(), key=lambda kv: -kv[1]):
         print('  turned down: %-45s %d' % (k, c))
 
