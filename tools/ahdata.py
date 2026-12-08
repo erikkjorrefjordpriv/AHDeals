@@ -192,7 +192,7 @@ def read_sv(path):
         if keys == ('searchTimes',) and isinstance(v, str):
             times.append(v)
         elif keys == ('ahLog',) and isinstance(v, str):
-            alog.append(v)
+            alog.extend(x for x in v.split('~') if x)  # (Pack.lua joins the lines by ~ at logout, 8.12.2026)
         elif keys == ('buyLog',) and isinstance(v, str):
             blog.append(v)
         elif keys == ('postLog',) and isinstance(v, str):

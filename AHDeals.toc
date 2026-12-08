@@ -10,6 +10,7 @@ Prices.lua
 Base.lua
 Demand.lua
 Turnover.lua
+Pack.lua
 AHDeals.lua
 Sell.lua
 Search.lua

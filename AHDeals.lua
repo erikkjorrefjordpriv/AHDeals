@@ -3921,12 +3921,14 @@ ev:SetScript("OnEvent", function(_, e, arg)
       if #db.pending == 0 then db.pending = nil end
     end
     if db then pcall(trimForDisk) end -- (nothing here may stop the rest of the write)
+    if db and NS.PackDB then pcall(NS.PackDB, db) end -- the biggest tables as a few strings (Pack.lua), last
     return
   end
   if e == "ADDON_LOADED" then
     if arg ~= ADDON then return end
     AHDealsDB = type(AHDealsDB) == "table" and AHDealsDB or {}
     db = AHDealsDB
+    if NS.UnpackDB then pcall(NS.UnpackDB, db) end -- the tables written as strings (Pack.lua), before anything reads them
     db.maxPct, db.stackPrice = nil, nil
     if (db.v or 0) < 3 then db.hist, db.histT = nil, nil end -- the history before v3: stack prices, one number per item
     if (db.v or 0) < 5 then db.suffix = nil end -- the suffix index before v5: not against the base of kind and level
