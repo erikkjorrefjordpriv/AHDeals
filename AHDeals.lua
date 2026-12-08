@@ -2693,14 +2693,18 @@ end
 -- deals are looked up again, one query each, the most profit first - look-ups of other items keep them (6.12.2026) -
 -- and the first click buys. It waits while a search runs or the player buys (NS.SweepBusy, Search.lua), and stops at a
 -- suffix search. A deal its look-up does not find stays as it was: its click looks it up as before.
+-- Auto (Search.lua, 8.12.2026): NS.RelookDeal(r) looks one deal up to keep it fresh - ready or not - and takes it off the
+-- list when it is gone (the listing above the deal's limit, or not found twice in a row); a look-up that finds it
+-- keeps it on the list past NS.BUY_FRESH (r.seenT).
 do
-  local R -- { list = deals left, job = { r, itemKey, t, gen } }
+  local R -- { list = deals left, check = Auto's look-up of one deal, job = { r, itemKey, t, gen, check } }
   local ticker
-  local function stale(r)
+  local function live(r)
     local a = r.list and r.list[1]
     return a and (r.left or r.qty) > 0 and r.itemKey and not (r.g and r.g.commodity)
-      and (r.gen or 0) ~= (NS.BrowseGen or 0) and time() - (r.at or 0) <= NS.BUY_FRESH and a.price <= GetMoney()
+      and time() - math.max(r.at or 0, r.seenT or 0) <= NS.BUY_FRESH and a.price <= GetMoney()
   end
+  local function stale(r) return live(r) and (r.gen or 0) ~= (NS.BrowseGen or 0) end
   local function stop() R = nil; if ticker then ticker:Cancel(); ticker = nil end end
   local function answer(key)
     local j = R and R.job
@@ -2708,8 +2712,16 @@ do
     R.job = nil
     if (NS.BrowseGen or 0) ~= j.gen then return end -- a suffix search in between: let go again
     local r = j.r
-    local ok, list = pcall(takeItems, { key = r.key, itemKey = key, r = r })
-    if ok and type(list) == "table" and #list > 0 then r.list, r.gen = list, j.gen; refresh() end
+    local ok, list, seen = pcall(takeItems, { key = r.key, itemKey = key, r = r })
+    if not (ok and type(list) == "table") then return end
+    if #list > 0 then r.list, r.gen, r.seenT, r.miss = list, j.gen, time(), 0; refresh()
+    elseif j.check then
+      r.miss = (r.miss or 0) + 1
+      if (seen or 0) > 0 or r.miss >= 2 then
+        if NS.DropDeal then NS.DropDeal(r) end
+        refresh()
+      end
+    end
   end
   local function pump()
     if not R then return stop() end
@@ -2727,12 +2739,12 @@ do
     local r
     while R.list[1] and not r do
       local x = table.remove(R.list, 1)
-      if stale(x) and not (buying and buying.r == x) then r = x end
+      if (R.check and live(x) or stale(x)) and not (buying and buying.r == x) then r = x end
     end
     if not r then return stop() end
-    R.job = { r = r, itemKey = r.itemKey, t = GetTime(), gen = NS.BrowseGen or 0 }
+    R.job = { r = r, itemKey = r.itemKey, t = GetTime(), gen = NS.BrowseGen or 0, check = R.check }
     local order = Enum and Enum.AuctionHouseSortOrder
-    if NS.AHTag then NS.AHTag("relook") end
+    if NS.AHTag then NS.AHTag(R.check and "check" or "relook") end
     if not pcall(A.SendSearchQuery, r.itemKey, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true) then R.job = nil end
   end
   local f = CreateFrame("Frame")
@@ -2752,6 +2764,14 @@ do
     if not ticker then ticker = C_Timer.NewTicker(0.2, pump) end
   end
   NS.StopRefresh = stop
+  -- Auto's look-up of one deal (false: a look-up still on its way)
+  NS.RelookDeal = function(r)
+    if R then return false end
+    R = { list = { r }, check = true }
+    if not ticker then ticker = C_Timer.NewTicker(0.2, pump) end
+    return true
+  end
+  NS.LiveDeal = live
 end
 
 -- The one button (6.12.2026, the owner: "one button to sweep and buy - I buy everything we find"; Search.lua's Sweep
@@ -2763,7 +2783,7 @@ NS.NextDeal = function()
   local best, bp, n, now = nil, nil, 0, time()
   for _, r in ipairs(NS.Deals and NS.Deals() or {}) do
     local a = r.list and r.list[1]
-    if a and (r.left or r.qty) > 0 and now - (r.at or 0) <= NS.BUY_FRESH and not r.g.commodity and a.price <= GetMoney()
+    if a and (r.left or r.qty) > 0 and now - math.max(r.at or 0, r.seenT or 0) <= NS.BUY_FRESH and not r.g.commodity and a.price <= GetMoney()
       and not (buying and buying.r == r and (buying.step == "none" or buying.step == "fail")) then
       n = n + 1
       local p = ((r.profit or 0) + (r.cost or 0)) / math.max(1, r.qty or 1) - a.unit

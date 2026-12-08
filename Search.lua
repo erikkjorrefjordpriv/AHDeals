@@ -36,6 +36,17 @@ local ADDON, NS = ...
 -- let its auction go, the first looks it up again. A click while it runs stops it ("Stop"); a click while a Sweep waits
 -- at its deals lets that one go on without waiting. While the player buys (busy: a click, a deal looked up again for
 -- one, the mouse on a Buy button) it waits too, as Sweep (8.12.2026).
+-- Auto - what Sweep all became (8.12.2026, the owner: "our system needs me quite active - fill the list and keep it
+-- fresh, so that I only act now and then"; started by the player being away: "I sweep by hand a while, tab out to
+-- write something, come back to a list of deals"): on and off with its button (db.autoSweep). While the mouse has not
+-- moved for AUTO_IDLE s (the Deals page showing, the auction house open, nothing being bought): fewer than AUTO_LOW
+-- deals to buy -> a sweep of every ticked suffix without stopping at deals (a sweep of the player's that runs goes on
+-- that way) until AUTO_FILL deals or the last suffix - its end looks the deals up again (AHDeals.lua NS.RefreshDeals),
+-- so a click buys; enough deals -> one looked up every AUTO_GAP s, the one looked at longest ago (NS.RelookDeal: gone
+-- ones off the list, found ones kept past NS.BUY_FRESH). Look-ups of items keep each other - only a suffix search lets
+-- them go - so the list stays ready while it is checked. A sweep that ended short waits AUTO_REST s before the next.
+-- The mouse moving (or a click) ends an Auto sweep - its deals looked up again - and the checking. After AUTO_MAX s
+-- without the player it rests until the player is back. (Searches without a click: the owner's choice, 8.12.2026.)
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -64,6 +75,12 @@ local CHAIN_GAP = 0 -- seconds between two searches of the sweep (8.12.2026: 0.3
 local CAP_X = 1.2
 
 local function getDB() return NS.DB and NS.DB() end
+-- Auto (see the top)
+local AUTO_IDLE, AUTO_LOW, AUTO_FILL, AUTO_GAP, AUTO_REST, AUTO_MAX = 5, 5, 20, 3, 120, 1800
+local away = { t = GetTime() } -- the cursor as last seen (x, y) and when the player last did something (t)
+local autoRest, autoNext = 0, 0 -- no Auto sweep before autoRest; the next look-up at autoNext (GetTime())
+local function autoOn() local d = getDB(); return d and d.autoSweep and true or false end
+local function noteInput() away.t = GetTime() end
 local function ikText(k) return string.format("%d:%d:%d", k.itemID or 0, k.itemSuffix or 0, k.itemLevel or 0) end
 -- buying goes first: a purchase on its way, or purchases being clicked (the last click BUY_HOLD s ago at most, more
 -- deals ready) - the sweep's queries wait, so that a click finds the game's throttle free (6.12.2026: a purchase sent
@@ -251,7 +268,8 @@ end
 local function statusText()
   if note and GetTime() - note.t < 10 then return note.text end
   local ch = chain
-  return (ch and string.format("|cff80c0ff%d/%d|r  ", math.max(1, ch.i), ch.i + ch.left) or "") .. statusCore()
+  return (ch and string.format("|cff80c0ff%s%d/%d|r  ", ch.auto and "Auto " or "", math.max(1, ch.i), ch.i + ch.left) or "")
+    .. statusCore()
 end
 
 local function fillPanel()
@@ -326,8 +344,7 @@ local function updateButtons()
   on = on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false
   ui.sweep:SetText(text)
   ui.sweep:SetEnabled(on)
-  ui.all:SetText(chain and chain.all and "Stop" or "Sweep all")
-  ui.all:SetEnabled(ahOpen and (chain ~= nil or current() ~= nil) or false)
+  ui.all:SetText(autoOn() and "|cff40ff40Auto: on|r" or "Auto: off")
 end
 local function updateUI()
   if not ui then return end
@@ -740,21 +757,30 @@ local function chainStep()
     searchSuffix(name)
     return
   end
+  -- Auto's: enough deals - it ends (their look-ups again, endChain) and Auto checks them
+  if ch.auto then
+    local _, n = NS.NextDeal and NS.NextDeal()
+    if (n or 0) >= AUTO_FILL then endChain(string.format("|cff80c0ffAuto:|r %d deals - checking them", n)); return end
+  end
   -- the end of a sweep, short: "Sweep done: 3 deals · 14 suffixes"
   local function done()
     return string.format("Sweep done: %s · %d suffixes", ch.found > 0 and string.format("|cff40ff40%d deal%s|r", ch.found,
       ch.found == 1 and "" or "s") or "|cff909090no deals|r", ch.i)
   end
-  if ch.left <= 0 then endChain(done()); return end
+  if ch.left <= 0 then if ch.auto then autoRest = GetTime() + AUTO_REST end; endChain(done()); return end
   if GetTime() < (ch.wait or 0) then return end
   local name = nextSuffix(ch.done)
-  if not name then endChain(ch.i == 0 and "|cff909090No suffixes ticked|r" or done()); return end
+  if not name then
+    if ch.auto then autoRest = GetTime() + AUTO_REST end
+    endChain(ch.i == 0 and "|cff909090No suffixes ticked|r" or done())
+    return
+  end
   ch.left, ch.i, ch.now, ch.last, ch.done[name] = ch.left - 1, ch.i + 1, name, name, true
   searchSuffix(name)
 end
 
--- the Sweep button; all: Sweep all (it does not wait at the deals)
-local function startSweep(all)
+-- the Sweep button; all: it does not wait at the deals; auto: Auto's (it ends when the player is back)
+local function startSweep(all, auto)
   if chain then
     if all then chain.all = true; updateUI() end
     return
@@ -763,7 +789,7 @@ local function startSweep(all)
   local d, n = getDB() or {}, 0
   local now = current()
   for _, e in ipairs(suffixList()) do if isOn(d, e) or e[1] == now then n = n + 1 end end
-  local ch = { left = n, i = 0, found = 0, done = {}, all = all or nil }
+  local ch = { left = n, i = 0, found = 0, done = {}, all = all or nil, auto = auto or nil }
   chain = ch
   if ui and ui.panel then ui.panel:Hide() end
   local t
@@ -777,6 +803,48 @@ NS.SweepStep = chainStep
 NS.StopSweep = function() if chain then endChain("Sweep stopped.") end end
 NS.Sweeping = function() return chain end -- (for tests)
 NS.Deals = function() return deals end
+-- a deal gone (Auto's look-up, AHDeals.lua): off the list
+NS.DropDeal = function(r) for i = #deals, 1, -1 do if deals[i] == r then table.remove(deals, i) end end end
+
+-- Auto, four times a second (see the top)
+local function autoTick()
+  local x, y = GetCursorPosition()
+  local now = GetTime()
+  if x ~= away.x or y ~= away.y then away.x, away.y, away.t = x, y, now end
+  if NS.lastBuyClick and NS.lastBuyClick > away.t then away.t = NS.lastBuyClick end
+  local idle, ch = now - away.t, chain
+  -- the player is back (or Auto off): an Auto sweep ends - its deals looked up again
+  if ch and ch.auto and (idle < AUTO_IDLE or not autoOn()) then endChain("|cff80c0ffAuto:|r paused - you are back"); return end
+  if not (autoOn() and ahOpen and ui and ui.page and ui.page:IsVisible()) or idle < AUTO_IDLE or idle > AUTO_MAX then return end
+  if ch then
+    if not ch.auto then ch.auto, ch.all = true, true; updateUI() end -- the player's sweep: on without waiting at deals
+    return
+  end
+  -- (the mouse resting on a Buy button is a click on its way, however long - busy's HOVER_MAX is for the sweeps)
+  if NS.buyHover or running() or busy() then return end
+  local _, n = NS.NextDeal and NS.NextDeal()
+  n = n or 0
+  if n < AUTO_LOW and now >= autoRest then startSweep(true, true); return end
+  -- the list fresh: the deal looked at longest ago
+  if now < autoNext or not (NS.RelookDeal and NS.LiveDeal) then return end
+  local best, bt
+  for _, r in ipairs(deals) do
+    if NS.LiveDeal(r) then
+      local t = math.max(r.at or 0, r.seenT or 0)
+      if not best or t < bt then best, bt = r, t end
+    end
+  end
+  if best and NS.RelookDeal(best) then
+    autoNext = now + AUTO_GAP
+    note = { text = string.format("|cff80c0ffAuto:|r %d deal%s, checked one at a time", n, n == 1 and "" or "s"), t = now }
+    updateUI()
+  end
+end
+C_Timer.NewTicker(0.25, autoTick)
+do -- a click anywhere is the player too
+  local f = CreateFrame("Frame")
+  if pcall(f.RegisterEvent, f, "GLOBAL_MOUSE_DOWN") then f:SetScript("OnEvent", noteInput) end
+end
 
 -- "/ahdeals timing": where the searches of the last 2 hours spent their time (db.searchTimes; tools/timing.py the same
 -- over all kept)
@@ -972,18 +1040,36 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   sweepBtn:SetSize(buyW or 112, 24); sweepBtn:SetPoint("TOPLEFT", page, "TOPLEFT", buyX or 478, -56); sweepBtn:SetText("Sweep")
   sweepBtn:SetScript("OnClick", function()
     if not page:IsVisible() then return end
+    noteInput()
     if NS.MainClick then NS.MainClick() elseif not chain then startSweep() end
   end)
   -- the mouse on it while it buys: the sweep's queries wait (busy)
   sweepBtn:HookScript("OnEnter", function() NS.buyHover = GetTime() end)
   sweepBtn:HookScript("OnLeave", function() NS.buyHover = nil end)
-  -- Sweep all, left of it ("/click AHDealsSweepAll"): every ticked suffix without waiting at the deals; Stop while it runs
+  -- Auto, left of it ("/click AHDealsSweepAll" - it was Sweep all): on / off
   local allBtn = CreateFrame("Button", "AHDealsSweepAll", page, "UIPanelButtonTemplate")
-  allBtn:SetSize(76, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Sweep all")
+  allBtn:SetSize(76, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Auto: off")
   allBtn:SetScript("OnClick", function()
     if not page:IsVisible() then return end
-    if chain and chain.all then NS.StopSweep() else startSweep(true) end
+    noteInput()
+    local d = getDB()
+    if not d then return end
+    d.autoSweep = not d.autoSweep or nil
+    if not d.autoSweep and chain and chain.auto then endChain() end
+    NS.SetStatus(d.autoSweep and string.format("|cff80c0ffAuto:|r on - leave the mouse %d s and it fills the list", AUTO_IDLE)
+      or "|cff80c0ffAuto:|r off")
   end)
+  allBtn:HookScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("Auto", 1, 0.82, 0)
+    GameTooltip:AddLine(string.format("When the mouse has been still %d s: fewer than %d deals - it sweeps the ticked suffixes "
+      .. "until %d; else it looks the deals up one at a time, so they stay ready to buy and gone ones leave the list.",
+      AUTO_IDLE, AUTO_LOW, AUTO_FILL), 1, 1, 1, true)
+    GameTooltip:AddLine(string.format("It stops when you move the mouse, and rests after %d minutes alone.", AUTO_MAX / 60),
+      0.7, 0.7, 0.7, true)
+    GameTooltip:Show()
+  end)
+  allBtn:HookScript("OnLeave", function() GameTooltip:Hide() end)
   local pick = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
   pick:SetSize(140, 24); pick:SetPoint("RIGHT", allBtn, "LEFT", -6, 0)
   pick:HookScript("OnEnter", function(self)
@@ -1009,7 +1095,7 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   bg:SetColorTexture(0.05, 0.05, 0.07, 0.98); bg:SetAllPoints()
   local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   hint:SetPoint("TOPLEFT", 10, -8)
-  hint:SetText("Click a suffix to search it now; Sweep searches the ticked ones (Sweep all: without stopping at deals). By each: deals found, time since the last.")
+  hint:SetText("Click a suffix to search it now; Sweep searches the ticked ones (Auto: when you leave the mouse, without stopping at deals). By each: deals found, time since the last.")
   panel.entries = {}
   pick:SetScript("OnClick", function()
     if panel:IsShown() then panel:Hide() else panel:Show(); fillPanel() end
