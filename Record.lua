@@ -151,7 +151,8 @@ do
     if type(db) ~= "table" then return end
     if type(db.ahLog) ~= "table" then db.ahLog = {} end
     local L = db.ahLog
-    L[#L + 1] = string.format("%d|%d|%s|%s|%s", time(), math.floor(GetTime() * 1000 + 0.5), what, tostring(who or ""),
+    -- (ms with %.0f: %d stops at 2^31 - GetTime() is the computer's uptime, 2^31 ms = 25 days; 8.12.2026)
+    L[#L + 1] = string.format("%d|%.0f|%s|%s|%s", time(), GetTime() * 1000, what, tostring(who or ""),
       r == nil and "?" or r and "1" or "0") .. (tgt and ("|" .. tostring(tgt):gsub("|", "/")) or "")
     if #L > AH_KEEP + 1000 then
       local drop = #L - AH_KEEP
