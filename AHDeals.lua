@@ -3434,8 +3434,15 @@ local function buildWindow()
   local bg = win:CreateTexture(nil, "BACKGROUND", nil, 0)
   bg:SetColorTexture(0.05, 0.05, 0.07, 0.96); bg:SetAllPoints()
 
-  local title = win:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  title:SetPoint("TOPLEFT", 10, -8); title:SetText("AHDeals")
+  -- the name, apart from the tabs (8.12.2026, the owner: gold like the tab shown, it read as one): a coin, white, and a
+  -- line between it and the tabs
+  local coin = win:CreateTexture(nil, "ARTWORK")
+  coin:SetSize(16, 16); coin:SetPoint("TOPLEFT", 8, -5); coin:SetTexture("Interface\\Icons\\INV_Misc_Coin_01")
+  coin:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+  local title = win:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
+  title:SetPoint("LEFT", coin, "RIGHT", 5, 0); title:SetText("AHDeals")
+  local sep = win:CreateTexture(nil, "BORDER")
+  sep:SetColorTexture(0.45, 0.38, 0.2, 0.8); sep:SetSize(1, 16); sep:SetPoint("TOPLEFT", 94, -5)
   local close = CreateFrame("Button", nil, win, "UIPanelCloseButton")
   close:SetPoint("TOPRIGHT", 2, 2)
   close:SetScript("OnClick", function() toggle(false) end)
@@ -3452,7 +3459,7 @@ local function buildWindow()
     if on then b.text:SetTextColor(1, 0.82, 0) else b.text:SetTextColor(0.6, 0.6, 0.6) end
     b.line:SetShown(on); b.bg:SetShown(on)
   end
-  local tabX = 80
+  local tabX = 102
   local function tab(text, view)
     local b = CreateFrame("Button", "AHDeals_" .. text, win)
     b.text = b:CreateFontString(nil, "OVERLAY", "GameFontNormal")
