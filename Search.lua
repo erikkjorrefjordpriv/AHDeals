@@ -28,8 +28,17 @@ local ADDON, NS = ...
 -- else it starts a sweep: each ticked suffix searched once in turn, the deals piling up in the list while the next
 -- ones are searched (buying goes first: the look-ups wait for it). No Stop: a click on a suffix in the menu, a search
 -- of the player's own or the auction house closing ends it. Nothing is searched that a click did not start (as
--- Auctionator: one click, several searches). It searches what Search would: the suffix on the menu, then the next
--- ticked one round the menu - the next Sweep goes on where the last one stopped.
+-- Auctionator: one click, several searches). Which suffix next - by weight (8.12.2026, the owner: "the sweep should
+-- search my most profitable suffixes more often - a very valuable one several times in a full sweep"): a search finds
+-- the deals that came since the last search of that suffix, and they go (bought, expired) as time passes - 5.12-8.12.2026,
+-- 3,300 searches: 0.28 deals a search 1-3 min after the last, 0.46 at 3-10, 0.94 at 10-30, best fit c x (1 - e^(-dt/T))
+-- with T = W_T s. So a search of suffix i now is worth w_i x grow(dt_i), w_i = deals per unit of growth (its own,
+-- weighed with W_K units of the sweep's score - AHDealsPrices.sweep, which follows our own deals a search at 0.96) x
+-- the profit of its deals (its own with W_M deals of the mean), per second its searches take (0.6 - 5.3 s; not the
+-- wait for the player buying). The sweep
+-- searches the ticked one worth most each time; one it searched already again (at most as many times more as there are
+-- suffixes ticked, W_GAP s after the last) - it is over when each was searched once. (db.sfxFound[name]: g / dg = the
+-- growth and deals since the search before, v / vn = profit and deals, sec / sn = seconds and searches.)
 -- Sweep all (6.12.2026, the owner: "some want to sweep and buy all they see, some sweep long and buy a few"): the same
 -- sweep, but it does not wait at the deals - every ticked suffix once, the deals piling up in the list (KEEP), bought
 -- from the list or with Sweep when one likes. A deal found before a later suffix search takes two clicks: the game has
@@ -52,6 +61,9 @@ local ADDON, NS = ...
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
 
 local SFX_MIN = 1.3 -- 2.12.2026: 23 of 44 suffixes, from of Shadow Wrath (11.6) to of the Bandit (1.33)
+-- the sweep's weights (see the top): T s; s before a suffix again; the weight of the score / the mean profit; s a search
+local W_T, W_GAP, W_K, W_M, W_SECS = 600, 30, 5, 5, 2.5
+local function grow(dt) return 1 - math.exp(-math.max(0, dt) / W_T) end
 local QUEUE_MAX, TIMEOUT, SEARCH_WAIT, KEEP = 250, 3, 6, 100 -- look-ups a search, seconds to wait, deals kept
 -- (3.12.2026: twice the auction house's search found nothing - "No items found" - right after a purchase: the button
 -- stayed grey 15 s. Now the search waits for the game's throttle, and nothing back, an empty list or a failure ends it
@@ -188,17 +200,53 @@ end
 
 -- a search of a suffix over, in db.sfxFound ("empty", nothing found, counts as a search without deals; one the auction
 -- house did not answer or that closing it cut off not at all)
-local function addRun(d, name, t, n)
+-- (the weights' counts: since the search before; v: the profit of its deals; secs: how long it took)
+local function addGrowth(r, dt, n, secs)
+  if dt and dt > 0 then r.g, r.dg = (r.g or 0) + grow(dt), (r.dg or 0) + n end
+  if secs then r.sec, r.sn = (r.sec or 0) + secs, (r.sn or 0) + 1 end
+end
+local function addRun(d, name, t, n, v, secs)
   d.sfxFound = type(d.sfxFound) == "table" and d.sfxFound or {}
   local r = d.sfxFound[name]
   if type(r) ~= "table" then r = { n = 0, s = 0 }; d.sfxFound[name] = r end
+  addGrowth(r, r.t and t - r.t, n, secs)
+  if v then r.v, r.vn = (r.v or 0) + v, (r.vn or 0) + n end
   r.n, r.s, r.t = (tonumber(r.n) or 0) + n, (tonumber(r.s) or 0) + 1, t
   if n > 0 then r.lt = t end
 end
 local function recordRun(c)
   local d = getDB()
   if not (d and c and c.sfx) or (c.failed and c.failed ~= "empty") then return end
-  addRun(d, c.sfx, time(), c.st and c.st.deals or 0)
+  local st = c.st or {}
+  addRun(d, c.sfx, time(), st.deals or 0, c.val or 0, st.t0 and GetTime() - st.t0 - (st.busy or 0))
+end
+
+-- what a search of each suffix of the list brings per unit of growth and second (see the top): name -> weight
+local function weights(list)
+  local d = getDB() or {}
+  local F = type(d.sfxFound) == "table" and d.sfxFound or {}
+  local sg, sd, gs, ds, sv, svn, ss, ns = 0, 0, 0, 0, 0, 0, 0, 0
+  for _, e in ipairs(list) do
+    local r = F[e[1]]
+    if e[3] then ss, ns = ss + e[3], ns + 1 end
+    if type(r) == "table" then
+      sg, sd, sv, svn = sg + (r.g or 0), sd + (r.dg or 0), sv + (r.v or 0), svn + (r.vn or 0)
+      if e[3] then gs, ds = gs + (r.g or 0) * e[3], ds + (r.dg or 0) end
+    end
+  end
+  local R = sg > 0 and sd / sg or 1 -- deals a unit of growth, all suffixes
+  local a = gs > 0 and ds / gs or (ss > 0 and R * ns / ss) or 0 -- the same a point of the score
+  local V = svn > 0 and sv / svn or 1 -- the profit of a deal, all suffixes
+  local W = {}
+  for _, e in ipairs(list) do
+    local r = F[e[1]]
+    r = type(r) == "table" and r or {}
+    local rate = ((r.dg or 0) + W_K * (e[3] and a * e[3] or R)) / ((r.g or 0) + W_K)
+    local each = ((r.v or 0) + W_M * V) / ((r.vn or 0) + W_M)
+    local secs = ((r.sec or 0) + 3 * W_SECS) / ((r.sn or 0) + 3)
+    W[e[1]] = rate * each / math.max(0.5, secs)
+  end
+  return W
 end
 
 -- "12m", "3h", "2d" since t
@@ -315,6 +363,15 @@ local function fillPanel()
           if r.t then GameTooltip:AddLine("Last search: " .. ago(r.t) .. " ago", 0.7, 0.7, 0.7) end
         else
           GameTooltip:AddLine("Not searched yet", 0.7, 0.7, 0.7)
+        end
+        -- its weight in the sweep, against the middle one of those ticked
+        local list = suffixList()
+        local W, on = weights(list), {}
+        for _, e in ipairs(list) do if isOn(db, e) then on[#on + 1] = W[e[1]] end end
+        table.sort(on)
+        local mid = on[math.floor((#on + 1) / 2)]
+        if mid and mid > 0 and W[en.name] then
+          GameTooltip:AddLine(string.format("Sweep weight: x%.1f the middle suffix", W[en.name] / mid), 0.5, 0.75, 1)
         end
         GameTooltip:Show()
       end)
@@ -555,6 +612,7 @@ local function addDeal(key, f, v, how, res, conf, info)
   c.at = c.at + 1
   table.insert(deals, c.at, r)
   c.deals = c.deals + 1
+  c.val = (c.val or 0) + math.max(0, tonumber(r.profit) or 0)
   c.st.deals = c.deals
   if NS.NoteDeal then NS.NoteDeal(key, r.sell, r.qty, r.cost, r.next or false, r.others) end
   if NS.Refresh then NS.Refresh() end
@@ -721,15 +779,25 @@ NS.SearchSuffix = function(name) searchSuffix(name) end
 NS.StatusText = function() return statusText() end -- (for tests)
 
 -- the sweep ---------------------------------------------------------------------------------------------------------
--- the suffix on the menu, or the next ticked one round the menu not searched by this sweep yet (nil: all were)
-local function nextSuffix(done)
-  local name, list = current()
-  for _ = 0, #list do
-    if not name or not done[name] then return name end
-    local nx = nextOn(name)
-    if not nx or nx == name then return nil end
-    name = nx
+-- the sweep's next suffix (see the top): of its own (ch.set) the one worth most now - not searched by it yet, or
+-- searched W_GAP s ago or more while it has repeats left (ch.extra); nil: none
+local function pickSuffix(ch)
+  local list, d = suffixList(), getDB() or {}
+  local F = type(d.sfxFound) == "table" and d.sfxFound or {}
+  local W, now = weights(list), time()
+  local best, bs
+  for _, e in ipairs(list) do
+    local name = e[1]
+    if ch.set[name] then
+      local r = F[name]
+      local dt = type(r) == "table" and r.t and now - r.t or 1e9
+      if not ch.done[name] or (ch.extra > 0 and dt >= W_GAP) then
+        local x = (W[name] or 0) * grow(dt)
+        if not best or x > bs then best, bs = name, x end
+      end
+    end
   end
+  return best
 end
 
 local function endChain(text)
@@ -769,13 +837,14 @@ local function chainStep()
   end
   if ch.left <= 0 then if ch.auto then autoRest = GetTime() + AUTO_REST end; endChain(done()); return end
   if GetTime() < (ch.wait or 0) then return end
-  local name = nextSuffix(ch.done)
+  local name = pickSuffix(ch)
   if not name then
     if ch.auto then autoRest = GetTime() + AUTO_REST end
     endChain(ch.i == 0 and "|cff909090No suffixes ticked|r" or done())
     return
   end
-  ch.left, ch.i, ch.now, ch.last, ch.done[name] = ch.left - 1, ch.i + 1, name, name, true
+  if ch.done[name] then ch.extra = ch.extra - 1 else ch.left = ch.left - 1 end
+  ch.i, ch.now, ch.last, ch.done[name] = ch.i + 1, name, name, true
   searchSuffix(name)
 end
 
@@ -786,10 +855,10 @@ local function startSweep(all, auto)
     return
   end
   if not (ahOpen and AuctionHouseFrame and AuctionHouseFrame:IsShown()) then NS.SetStatus("Open the auction house first."); return end
-  local d, n = getDB() or {}, 0
+  local d, n, set = getDB() or {}, 0, {}
   local now = current()
-  for _, e in ipairs(suffixList()) do if isOn(d, e) or e[1] == now then n = n + 1 end end
-  local ch = { left = n, i = 0, found = 0, done = {}, all = all or nil, auto = auto or nil }
+  for _, e in ipairs(suffixList()) do if isOn(d, e) or e[1] == now then n, set[e[1]] = n + 1, true end end
+  local ch = { left = n, extra = n, set = set, i = 0, found = 0, done = {}, all = all or nil, auto = auto or nil }
   chain = ch
   if ui and ui.panel then ui.panel:Hide() end
   local t
@@ -1135,14 +1204,30 @@ ev:SetScript("OnEvent", function(_, e, a1)
       d.top, d.showLeft, d.sort = nil, nil, nil
       -- db.sfxFound starts from the searches kept (db.searchTimes); db.sfxRuns (the ticks that set themselves) goes
       d.sfxRuns = nil
+      if type(d.sfxFound) ~= "table" then d.sfxW = 1 end
       if type(d.sfxFound) ~= "table" and type(d.searchTimes) == "table" then
         for _, l in ipairs(d.searchTimes) do
           local f = type(l) == "string" and { strsplit("|", l) } or {}
           local t, name, n = tonumber(f[1]), f[2], tonumber(f[9])
           if t and n and name and name:match("^of ") and (f[21] == nil or f[21] == "" or f[21] == "empty") then
-            addRun(d, name, t, n)
+            addRun(d, name, t, n, nil, (tonumber(f[10]) or 0) - (tonumber(f[19]) or 0))
           end
         end
+        d.sfxW = 1
+      end
+      -- the sweep's weights (8.12.2026): their counts from the searches kept, once
+      if d.sfxW ~= 1 and type(d.sfxFound) == "table" and type(d.searchTimes) == "table" then
+        local last = {}
+        for _, l in ipairs(d.searchTimes) do
+          local f = type(l) == "string" and { strsplit("|", l) } or {}
+          local t, name, n = tonumber(f[1]), f[2], tonumber(f[9])
+          local r = name and d.sfxFound[name]
+          if t and n and type(r) == "table" and (f[21] == nil or f[21] == "" or f[21] == "empty") then
+            addGrowth(r, last[name] and t - last[name], n, (tonumber(f[10]) or 0) - (tonumber(f[19]) or 0))
+            last[name] = t
+          end
+        end
+        d.sfxW = 1
       end
     end
     return
