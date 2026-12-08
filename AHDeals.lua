@@ -284,6 +284,7 @@ local function itemMeta(id)
   end
   return kind, level, sell, slot, quality
 end
+NS.ItemMeta = itemMeta -- Stats.lua: the profit by item type and level
 -- the type shown in the list ("Ring", "Plate Head", "1h Sword", "Trade Goods") and its place when sorted by type
 local TYPE_ORDER = { neck = 1, ring = 2, trinket = 3, cloak = 4, plate = 5, mail = 6, leather = 7, cloth = 8, shield = 9,
   ["off-hand"] = 10, shirt = 11, ["1h"] = 12, ["2h"] = 13, ranged = 14, staff = 15, wand = 16 }

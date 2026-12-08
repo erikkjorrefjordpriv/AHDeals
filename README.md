@@ -21,7 +21,7 @@ for fresh prices. (A copy of the repository works too, without the price list un
 - **Scan** (bottom right) reads the whole auction house, at most once per 15 minutes (the game's limit). The scans are
   the price data: the more you scan, the better the prices.
 - **Sell:** your bags' gear with a suggested price and duration; post one by one. **Price test** (off by default) posts a first copy now and then at 1.1-1.35 x its worth to learn which price pays; `/ahdeals selltest` shows how it goes.
-- **Stats:** profit per day (or per hour today), what sold and was bought, the time from buying to selling, when things sell (by hour, auction length and price) and the best and worst items - for today, 7 or 14 days. Profit is counted when an item sells: what it brought after the cut, less what it cost, less the deposits.
+- **Stats:** profit per day (or per hour today) or by item type, level range and suffix, what sold and was bought, the time from buying to selling, when things sell (by hour), the margin of the sales, how much sells by price and the best and worst items - for today, 7 or 14 days. Profit is counted when an item sells: what it brought after the cut, less what it cost, less the deposits.
 - **Status bar** (under every page): your active auctions with what they cost and bring if all sell, the ones sold with the gold on its way, and today's profit. Click it for the Stats page.
 - **Macros:** `/click AHDeals_Deals`, `/click AHDeals_Sell`, `/click AHDeals_Stats` switch page; `/click AHDealsGo` and `/click AHDealsSweepAll` sweep; `/run AHDeals_PostNext()` posts the next item on the Sell page.
 - **Mailbox:** opening it takes everything the auction house sent (bought, sold, expired, cancelled, outbid) - never

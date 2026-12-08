@@ -14,8 +14,11 @@ St.BAR_H = BAR_H
 local CUT = 0.05 -- the auction house's cut of a sale
 local MAIL_LIFE = 30 * 86400 -- an auction house mail runs out 30 days after it came (the log keeps when it runs out)
 local MAIL_DELAY = 3600 -- the gold of a sale comes an hour after it
-local DUR_FROM = 1796083200 -- 1.12.2026 0:00 UTC: before, the log's hours were 12/24/48 for auctions of 2/8/24 h
 local LIST_ROWS = 7
+-- the steps of the margin chart: a sale's profit (after the cut) against what its units cost
+local MARGIN = { { "loss", "Sold for less than it cost, after the cut" }, { "0-25%", "Profit up to a quarter of the cost" },
+  { "25-50%", "Profit a quarter to a half of the cost" }, { "50-100%", "Profit a half to all of the cost" },
+  { "100%+", "Profit more than the cost: sold for twice or more" } }
 
 local GREEN, RED, GOLD, BLUE, GREY = { 0.30, 0.78, 0.40 }, { 0.86, 0.32, 0.28 }, { 0.95, 0.75, 0.25 },
   { 0.35, 0.60, 0.92 }, { 0.62, 0.55, 0.78 }
@@ -72,7 +75,8 @@ end
 -- sales  { when, brought after the cut, deposit back, cost of its units, name, key, units, units with a cost, bought }
 -- buys   { when, paid, units }
 -- posts  { when, deposit, name }
--- ends   { when, sold, name, hours of the auction (2/8/24, nil: not known), price bin (under/over/none, nil) }
+-- ends   { when, sold, name, price bin (under/over/none, nil) }
+-- keyOf  the key of an item by its name
 -- Q      the units bought and not sold, by key: { h = the first with units left, { cost each, units left, when } ... }
 local cache
 local function readLog()
@@ -126,21 +130,18 @@ local function readLog()
     -- a sold or expired mail ends the first open post of its name (as sellCurve in AHDeals.lua); a cancel too
     if (kind == "S" or kind == "E") and name then
       local pe = open[name] and table.remove(open[name], 1)
-      local hours, bin
+      local bin
       if pe then
-        local left = tonumber(pe[14])
-        if left and left > 0 then hours = left <= 2.2 * 3600 and 2 or left <= 8.5 * 3600 and 8 or 24
-        elseif (tonumber(pe[2]) or 0) >= DUR_FROM then hours = tonumber(pe[7]) end
         local r = pe[11]
         if type(r) == "number" then bin = r <= 0 and "none" or r <= 1.0001 and "under" or "over" end
       end
-      ends[#ends + 1] = { when, kind == "S", name, hours, bin }
+      ends[#ends + 1] = { when, kind == "S", name, bin }
     elseif kind == "C" and name and open[name] then
       table.remove(open[name], 1)
     end
   end
   cache = { rk = rk, n = n, last = log[n], log = log, Q = Q, sales = sales, buys = buys, posts = posts, ends = ends,
-            deposits = deposits, first = first }
+            deposits = deposits, first = first, keyOf = byName }
   return cache
 end
 
@@ -193,7 +194,8 @@ local function summary(L, days)
     for i = #cols, 1, -1 do if t >= cols[i].from then return cols[i] end end
   end
   local s = { cols = cols, days = days, sold = 0, back = 0, cost = 0, dep = 0, n = 0, free = 0, bought = 0, nb = 0,
-              S = 0, E = 0, hours = {}, byHours = {}, byBin = {}, items = {} }
+              S = 0, E = 0, hours = {}, byBin = {}, items = {},
+              margin = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }, mn = 0 }
   local items, waits = s.items, {}
   local function item(name)
     local it = items[name]
@@ -207,6 +209,13 @@ local function summary(L, days)
       s.sold, s.back, s.cost, s.n = s.sold + x[2], s.back + x[3], s.cost + x[4], s.n + 1
       if x[8] < x[7] then s.free = s.free + 1 end
       if x[9] and x[8] >= x[7] and x[1] >= x[9] then waits[#waits + 1] = (x[1] - x[9]) / 3600 end
+      -- the margin of a sale whose units all have a cost: what it made after the cut over what it cost (the deposit
+      -- comes back with a sale), in the steps of MARGIN
+      if x[8] >= x[7] and x[4] > 0 then
+        local r = (x[2] - x[4]) / x[4]
+        local g = s.margin[r < 0 and 1 or r < 0.25 and 2 or r < 0.5 and 3 or r < 1 and 4 or 5]
+        g[1], g[2], s.mn = g[1] + 1, g[2] + x[2] - x[4], s.mn + 1
+      end
       local h = tonumber(date("%H", x[1])) or 0
       s.hours[h] = (s.hours[h] or 0) + 1
       local it = item(x[5])
@@ -229,13 +238,8 @@ local function summary(L, days)
     if x[1] >= from and x[1] < to then
       if x[2] then s.S = s.S + 1 else s.E = s.E + 1; local it = item(x[3]); it.E = it.E + 1 end
       if x[4] then
-        local g = s.byHours[x[4]] or { 0, 0 }
-        s.byHours[x[4]] = g
-        g[1], g[2] = g[1] + 1, g[2] + (x[2] and 1 or 0)
-      end
-      if x[5] then
-        local g = s.byBin[x[5]] or { 0, 0 }
-        s.byBin[x[5]] = g
+        local g = s.byBin[x[4]] or { 0, 0 }
+        s.byBin[x[4]] = g
         g[1], g[2] = g[1] + 1, g[2] + (x[2] and 1 or 0)
       end
     end
@@ -256,6 +260,77 @@ local function summaryOf(L, days)
   local s = summary(L, days)
   sumCache[days] = { L = L, t = now, s = s }
   return s
+end
+
+-- the profit by item type, level range or suffix: the period's items summed in groups -------------------------------
+local KIND_NAME = { cloth = "Cloth", leather = "Leather", mail = "Mail", plate = "Plate", cloak = "Cloak",
+  shield = "Shield", ["1h"] = "1h", ["2h"] = "2h", ranged = "Ranged", staff = "Staff", wand = "Wand" }
+local JEWEL_NAME = { neck = "Amulet", ring = "Ring", trinket = "Trinket", ["off-hand"] = "Off-hand", shirt = "Shirt" }
+local MAX_GROUPS = 12 -- bars: more groups, and the ones nearest 0 go together in "Rest"
+
+-- an item's group: its name, its place (level ranges keep their order) and the label under its bar
+local function groupOf(by, key, name)
+  if by == "suffix" then
+    local sfx = (key and NS.SuffixName and NS.SuffixName(key)) or (name and name:match("^.+ (of .+)$"))
+    if not sfx then return "No suffix", nil, "none" end
+    return sfx, nil, (sfx:gsub("^of the ", ""):gsub("^of ", ""))
+  end
+  local id = key and tonumber(tostring(key):match("^(%d+)"))
+  if not (id and NS.ItemMeta) then return "Not known", 99, "?" end
+  local kind, level, _, slot = NS.ItemMeta(id)
+  if by == "level" then
+    local band = NS.LevelBand and NS.LevelBand(level)
+    local a, b = tostring(band):match("^(%d+)-(%d+)$")
+    if not a then return "No required level", 98, "none" end
+    local lab = a == b and a or band
+    return "Level " .. lab, tonumber(a), lab
+  end
+  local t = kind == "jewelry" and (JEWEL_NAME[slot] or "Jewelry") or KIND_NAME[kind]
+  if not t then
+    local instant = (C_Item and C_Item.GetItemInfoInstant) or GetItemInfoInstant
+    t = instant and select(2, instant(id)) or nil
+    if type(t) ~= "string" or t == "" then t = "Other" end
+  end
+  return t, nil, t
+end
+
+local function addTo(g, it)
+  g.sold, g.back, g.cost, g.dep = g.sold + it.sold, g.back + it.back, g.cost + it.cost, g.dep + it.dep
+  g.n, g.E, g.items = g.n + it.n, g.E + it.E, g.items + (it.items or 1)
+end
+local function newGroup(name, order, lab)
+  return { name = name, order = order, label = lab, sold = 0, back = 0, cost = 0, dep = 0, n = 0, E = 0, items = 0 }
+end
+
+-- the groups of a period, for the profit chart: level ranges in order, the rest by profit (the best first)
+local function groups(s, L, by)
+  local byName, list = {}, {}
+  for name, it in pairs(s.items) do
+    local gname, order, lab = groupOf(by, it.key or L.keyOf[name], name)
+    local g = byName[gname]
+    if not g then g = newGroup(gname, order, lab); byName[gname] = g; list[#list + 1] = g end
+    addTo(g, it)
+    if not g.best or it.profit > g.best.profit then g.best = it end
+    if not g.worst or it.profit < g.worst.profit then g.worst = it end
+  end
+  for _, g in ipairs(list) do g.profit = g.sold + g.back - g.cost - g.dep end
+  if by == "level" then
+    table.sort(list, function(a, b) return a.order < b.order end)
+    return list
+  end
+  local rest
+  if #list > MAX_GROUPS then
+    table.sort(list, function(a, b) return math.abs(a.profit) > math.abs(b.profit) end)
+    rest = newGroup("The rest", nil, "rest")
+    for i = #list, MAX_GROUPS, -1 do addTo(rest, list[i]); list[i] = nil end
+    rest.profit = rest.sold + rest.back - rest.cost - rest.dep
+  end
+  table.sort(list, function(a, b)
+    if a.profit ~= b.profit then return a.profit > b.profit end
+    return a.name < b.name
+  end)
+  list[#list + 1] = rest
+  return list
 end
 
 -- our auctions now --------------------------------------------------------------------------------------------------
@@ -388,6 +463,7 @@ local function setChart(c, bars, o)
       col.val:SetPoint("BOTTOM", col, "BOTTOM", 0, zero - B + (b.v > 0 and px or 0) + 2)
       col.val:SetText(b.text or "")
       col.lab:SetPoint("TOP", col, "BOTTOM", 0, -3)
+      col.lab:SetWidth(n <= 16 and slot - 2 or 0); col.lab:SetWordWrap(false) -- a long name cut, not over the next
       col.lab:SetText(b.label or "")
       col.tip = b.tip
       col:Show()
@@ -418,12 +494,16 @@ end
 -- the Stats page ----------------------------------------------------------------------------------------------------
 local page
 
--- what the page shows: the period (1 today, 7, 14 days), the small chart (hour, length, price), the list (worst or best)
+-- what the page shows: the period (1 today, 7, 14 days), the profit chart (day, type, level, suffix), the small chart
+-- (hour, margin, price), the list (worst or best)
 local function prefs()
   local db = NS.DB and NS.DB()
-  if not db then return { days = 7, mode = "hour" } end
-  if type(db.statsView) ~= "table" then db.statsView = { days = 7, mode = "hour" } end
-  return db.statsView
+  if not db then return { days = 7, mode = "hour", profit = "day" } end
+  if type(db.statsView) ~= "table" then db.statsView = { days = 7, mode = "hour", profit = "day" } end
+  local p = db.statsView
+  if p.mode ~= "margin" and p.mode ~= "price" then p.mode = "hour" end -- "length" until 8.12.2026
+  if p.profit ~= "type" and p.profit ~= "level" and p.profit ~= "suffix" then p.profit = "day" end
+  return p
 end
 
 local function itemIcon(key)
@@ -449,6 +529,7 @@ local function refresh()
   local s = summaryOf(L, days)
   for d, b in pairs(page.periods) do b:SetEnabled(d ~= days) end
   for m, b in pairs(page.modes) do b:SetEnabled(m ~= p.mode) end
+  for m, b in pairs(page.views) do b:SetEnabled(m ~= p.profit) end
   page.note:SetText(L.first and ("From your auction house mail, kept 14 days - since " .. date("%d %b", L.first)) or "")
 
   -- the four numbers
@@ -465,9 +546,33 @@ local function refresh()
   T[4].sub:SetText("buy to sale, the middle one")
   page.s = s
 
-  -- profit per day (per hour today)
+  -- profit per day (per hour today), or by item type, level range or suffix
   local bars = {}
-  for i, col in ipairs(s.cols) do
+  if p.profit ~= "day" then
+    for i, g in ipairs(groups(s, L, p.profit)) do
+      bars[i] = { v = g.profit, label = g.label, text = minus(g.profit), color = g.profit >= 0 and GREEN or RED,
+        tip = function(tt)
+          tt:AddLine(g.name, 1, 0.82, 0)
+          tipMoney(tt, string.format("Sold %d, after the cut", g.n), g.sold)
+          tipMoney(tt, "Deposits back", g.back)
+          tipMoney(tt, "What the sold items cost", -g.cost, true)
+          tipMoney(tt, "Deposits paid", -g.dep, true)
+          tipMoney(tt, "Profit", g.profit, true)
+          if g.E > 0 then tt:AddLine(string.format("Expired %d times", g.E), 0.9, 0.5, 0.4) end
+          if g.best and g.best.profit > 0 then
+            tt:AddDoubleLine("Best: " .. g.best.name, signed(g.best.profit), 0.6, 0.6, 0.6, 1, 1, 1)
+          end
+          if g.worst and g.worst.profit < 0 then
+            tt:AddDoubleLine("Worst: " .. g.worst.name, signed(g.worst.profit), 0.6, 0.6, 0.6, 1, 1, 1)
+          end
+          tt:AddLine(string.format("%d different items", g.items), 0.5, 0.5, 0.5)
+        end }
+    end
+    page.chart:Set(bars, { fmt = minus, empty = "No sales in this period yet" })
+    page.chartTitle:SetText(p.profit == "type" and "Profit by item type" or p.profit == "level" and "Profit by level range"
+      or "Profit by suffix")
+  end
+  for i, col in ipairs(p.profit == "day" and s.cols or {}) do
     bars[i] = { v = col.profit, label = col.label, color = col.profit >= 0 and GREEN or RED, tip = function(tt)
       tt:AddLine(col.name, 1, 0.82, 0)
       tipMoney(tt, string.format("Sold %d, after the cut", col.n), col.sold)
@@ -480,8 +585,10 @@ local function refresh()
       tt:AddLine("(a purchase counts when it sells)", 0.5, 0.5, 0.5)
     end }
   end
-  page.chart:Set(bars, { fmt = minus, empty = "No sales in this period yet" })
-  page.chartTitle:SetText(days == 1 and "Profit per hour, today" or "Profit per day")
+  if p.profit == "day" then
+    page.chart:Set(bars, { fmt = minus, empty = "No sales in this period yet" })
+    page.chartTitle:SetText(days == 1 and "Profit per hour, today" or "Profit per day")
+  end
 
   -- the small chart
   local small, o = {}, { max = 100, fmt = function(v) return math.floor(v + 0.5) .. "%" end, empty = "Nothing ended in this period yet" }
@@ -494,9 +601,19 @@ local function refresh()
         if n < 10 then tt:AddLine("Few auctions yet: a rough figure.", 0.6, 0.6, 0.6) end
       end }
   end
-  if p.mode == "length" then
-    page.smallTitle:SetText("Sold by auction length")
-    for _, h in ipairs({ 2, 8, 24 }) do small[#small + 1] = share(s.byHours[h], h .. " h", h .. " hour auctions") end
+  if p.mode == "margin" then
+    page.smallTitle:SetText("Margin of the sales")
+    for i, m in ipairs(MARGIN) do
+      local g = s.margin[i]
+      small[i] = { v = s.mn > 0 and g[1] / s.mn * 100 or 0, text = g[1] > 0 and (pct(g[1], s.mn) .. "%") or "",
+        label = m[1], color = i == 1 and RED or GOLD,
+        tip = function(tt)
+          tt:AddLine(m[2], 1, 0.82, 0)
+          tt:AddLine(string.format("%d sold (%d%% of the sales with a known cost)", g[1], pct(g[1], s.mn)), 1, 1, 1)
+          tipMoney(tt, "Profit, before deposits", g[2], true)
+        end }
+    end
+    o = { fmt = o.fmt, empty = "No sales of bought items in this period yet" }
   elseif p.mode == "price" then
     page.smallTitle:SetText("Sold by price")
     small[1] = share(s.byBin.under, "cheapest", "Posted at or under the cheapest other auction")
@@ -570,6 +687,17 @@ local function hoverTip(f, fill)
   f:SetScript("OnLeave", function() GameTooltip:Hide() end)
 end
 
+-- a tooltip on a button, also while it is grey (the view shown)
+local function tipOn(b, text)
+  b:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine(text, 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  if b.SetMotionScriptsWhileDisabled then b:SetMotionScriptsWhileDisabled(true) end
+end
+
 local function build(win)
   page = CreateFrame("Frame", nil, win)
   page:SetAllPoints(win.body or win)
@@ -640,30 +768,37 @@ local function build(win)
   -- profit per day
   page.chartTitle = page:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   page.chartTitle:SetPoint("TOPLEFT", 10, -116)
-  local hint = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
-  hint:SetPoint("TOPRIGHT", page, "TOPRIGHT", -12, -118); hint:SetText("Hover a bar for what it is made of")
+  page.views = {}
+  local viewTips = {
+    day = "Profit per day (per hour for Today).",
+    type = "Profit by the kind of item: cloth, leather, rings, 1h ... The ones nearest 0 go together when there are many.",
+    level = "Profit by the items' required level.",
+    suffix = "Profit by suffix (of the Bear ...). The ones nearest 0 go together when there are many.",
+  }
+  local views = { { "day", "Day" }, { "type", "Type" }, { "level", "Level" }, { "suffix", "Suffix" } }
+  for i, m in ipairs(views) do
+    local b = smallButton(page, m[2], 48, function() prefs().profit = m[1]; refresh() end)
+    b:SetPoint("TOPRIGHT", page, "TOPRIGHT", -8 - (#views - i) * 50, -114)
+    tipOn(b, viewTips[m[1]])
+    page.views[m[1]] = b
+  end
   page.chart = newChart(page, 584, 128, 40)
   page.chart:SetPoint("TOPLEFT", 8, -132)
 
-  -- the small chart: when things sell, and how much sells by auction length and by price
+  -- the small chart: when things sell, the margin of the sales, and how much sells by price
   page.smallTitle = page:CreateFontString(nil, "OVERLAY", "GameFontNormal")
   page.smallTitle:SetPoint("TOPLEFT", 10, -270)
   page.modes = {}
   local modeTips = {
     hour = "When your auctions sold, by the hour of the day (from the mail: an hour before the gold came).",
-    length = "The share of your auctions that sold, by how long they were posted for.",
+    margin = "How much the sales of bought items made over what they cost, after the cut: the share of the sales in "
+      .. "each step. Loss: sold for less than it cost.",
     price = "The share of your auctions that sold, by their price against the cheapest other auction when posted.",
   }
-  for i, m in ipairs({ { "hour", "Hour" }, { "length", "Length" }, { "price", "Price" } }) do
+  for i, m in ipairs({ { "hour", "Hour" }, { "margin", "Margin" }, { "price", "Price" } }) do
     local b = smallButton(page, m[2], 48, function() prefs().mode = m[1]; refresh() end)
     b:SetPoint("TOPLEFT", 148 + (i - 1) * 50, -268)
-    b:SetScript("OnEnter", function(self)
-      GameTooltip:SetOwner(self, "ANCHOR_TOP")
-      GameTooltip:AddLine(modeTips[m[1]], 1, 1, 1, true)
-      GameTooltip:Show()
-    end)
-    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
-    if b.SetMotionScriptsWhileDisabled then b:SetMotionScriptsWhileDisabled(true) end
+    tipOn(b, modeTips[m[1]])
     page.modes[m[1]] = b
   end
   page.small = newChart(page, 288, 140, 30)
