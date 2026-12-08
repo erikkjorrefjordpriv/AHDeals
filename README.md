@@ -21,6 +21,8 @@ for fresh prices. (A copy of the repository works too, without the price list un
 - **Scan** (bottom right) reads the whole auction house, at most once per 15 minutes (the game's limit). The scans are
   the price data: the more you scan, the better the prices.
 - **Sell:** your bags' gear with a suggested price and duration; post one by one. **Price test** (off by default) posts a first copy now and then at 1.1-1.35 x its worth to learn which price pays; `/ahdeals selltest` shows how it goes.
+- **Stats:** profit per day (or per hour today), what sold and was bought, the time from buying to selling, when things sell (by hour, auction length and price) and the best and worst items - for today, 7 or 14 days. Profit is counted when an item sells: what it brought after the cut, less what it cost, less the deposits.
+- **Status bar** (under every page): your active auctions with what they cost and bring if all sell, the ones sold with the gold on its way, and today's profit. Click it for the Stats page.
 - **Mailbox:** opening it takes everything the auction house sent (bought, sold, expired, cancelled, outbid) - never
   a player's mail or cash on delivery. Hold Shift while opening it to take nothing.
 
@@ -30,7 +32,7 @@ is kept in `WTF/Account/<account>/SavedVariables/AHDeals.lua`.
 ## Files
 
 - `AHDeals.lua` the price list, the Deals page, the scan; `Search.lua` suffix searches and buying; `Sell.lua` the Sell
-  page; `Record.lua` keeps every item search; `Mail.lua` empties the auction house mail; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
+  page; `Stats.lua` the Stats page and the status bar; `Record.lua` keeps every item search; `Mail.lua` empties the auction house mail; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
 - `Market.lua`, `Prices.lua`, `Wanted.lua` are made by the tools below and are not in git. Without them the addon uses
   its built-in defaults.
 - `Base.lua` the shared price list: one player's price list (a value per item, the sales behind it and their spread -

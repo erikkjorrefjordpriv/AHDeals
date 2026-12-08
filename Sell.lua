@@ -802,7 +802,7 @@ end
 local function build(win)
   local db = NS.DB()
   page = CreateFrame("Frame", nil, win)
-  page:SetAllPoints()
+  page:SetAllPoints(win.body or win) -- (above the status bar, Stats.lua)
   page:Hide()
 
   local A, lacks = C_AuctionHouse, {}

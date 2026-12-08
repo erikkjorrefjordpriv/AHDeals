@@ -15,3 +15,4 @@ Sell.lua
 Search.lua
 Record.lua
 Mail.lua
+Stats.lua

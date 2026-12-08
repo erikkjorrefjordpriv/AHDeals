@@ -3413,7 +3413,9 @@ local toggle
 local function buildWindow()
   if win then return end
   win = CreateFrame("Frame", "AHDealsFrame", UIParent)
-  win:SetSize(WIDTH, 78 + ROWS * ROW_H + 36)
+  -- (the status bar of Stats.lua under the pages: the window that much taller, the pages above it in win.body)
+  local barH = NS.Stats and NS.Stats.BAR_H or 0
+  win:SetSize(WIDTH, 78 + ROWS * ROW_H + 36 + barH)
   win:SetFrameStrata("HIGH")
   win:SetClampedToScreen(true)
   win:EnableMouse(true); win:SetMovable(true); win:RegisterForDrag("LeftButton")
@@ -3435,7 +3437,7 @@ local function buildWindow()
   close:SetPoint("TOPRIGHT", 2, 2)
   close:SetScript("OnClick", function() toggle(false) end)
 
-  -- two pages: Deals (here) and Sell (Sell.lua)
+  -- three pages: Deals (here), Sell (Sell.lua) and Stats (Stats.lua - a new file: there after the game is restarted)
   local function tab(text, x, view)
     local b = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
     b:SetSize(64, 20); b:SetPoint("TOPLEFT", x, -5); b:SetText(text)
@@ -3443,9 +3445,14 @@ local function buildWindow()
     return b
   end
   win.tabDeals, win.tabSell = tab("Deals", 90, "deals"), tab("Sell", 158, "sell")
+  if NS.Stats then win.tabStats = tab("Stats", 226, "stats") end
   win.tabDeals:SetEnabled(false)
+  local body = CreateFrame("Frame", nil, win)
+  body:SetPoint("TOPLEFT"); body:SetPoint("BOTTOMRIGHT", 0, barH)
+  win.body = body
+  if NS.Stats then NS.Stats.BuildBar(win) end
   local page = CreateFrame("Frame", nil, win)
-  page:SetAllPoints()
+  page:SetAllPoints(body)
   win.page, win.view = page, "deals"
   -- the Deals page: the search on top (Search.lua), its deals under it, the rules and the scan (price data) at the bottom
   if NS.BuildSearchBar then NS.BuildSearchBar(win, page, 4 + BUY_X, BUY_W) end -- (Sweep above the Buy buttons)
@@ -3554,7 +3561,7 @@ local function buildWindow()
 
   win:EnableMouseWheel(true)
   win:SetScript("OnMouseWheel", function(_, d)
-    if win.view == "sell" then NS.Sell.Wheel(d) else offset = offset - d * 3; refresh() end
+    if win.view == "sell" then NS.Sell.Wheel(d) elseif win.view == "deals" then offset = offset - d * 3; refresh() end
   end)
   local acc = 0
   win:SetScript("OnUpdate", function(_, el)
@@ -4048,12 +4055,14 @@ end
 
 function NS.ShowView(view)
   if not win then return end
-  local sell = view == "sell"
-  win.view = sell and "sell" or "deals"
-  if sell then win.page:Hide() else win.page:Show() end
-  NS.Sell.Show(win, sell)
-  win.tabDeals:SetEnabled(sell); win.tabSell:SetEnabled(not sell)
-  if not sell then setStatus(); refresh() end
+  if view ~= "sell" and not (view == "stats" and NS.Stats) then view = "deals" end
+  win.view = view
+  if view == "deals" then win.page:Show() else win.page:Hide() end
+  NS.Sell.Show(win, view == "sell")
+  if NS.Stats then NS.Stats.Show(win, view == "stats") end
+  win.tabDeals:SetEnabled(view ~= "deals"); win.tabSell:SetEnabled(view ~= "sell")
+  if win.tabStats then win.tabStats:SetEnabled(view ~= "stats") end
+  if view == "deals" then setStatus(); refresh() end
 end
 
 -- the log -------------------------------------------------------------------------------------------------------------
