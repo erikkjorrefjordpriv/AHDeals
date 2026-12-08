@@ -22,8 +22,9 @@ for fresh prices. (A copy of the repository works too, without the price list un
   the price list; a scan adds your own data.
 - **Sell:** your bags' gear with a suggested price and duration; post one by one. **Price test** (off by default) posts a first copy now and then at 1.1-1.35 x its worth to learn which price pays; `/ahdeals selltest` shows how it goes.
 - **Stats:** profit per day (or per hour today) or by item type, level range and suffix, what sold and was bought, the time from buying to selling, when things sell (by hour), the margin of the sales, how much sells by price and the best and worst items - for today, 7 or 14 days. Profit is counted when an item sells: what it brought after the cut, less what it cost, less the deposits.
+- **History:** every purchase and sale of the last 14 days - bought, sold or all - with the time, what was paid, what it sold for after the cut, the profit and ROI (a purchase shows what its units sold for; hover a row for the whole story). Filter by name, price and day; click a column title to sort.
 - **Status bar** (under every page): your active auctions with what they cost and bring if all sell, the ones sold with the gold on its way, and today's profit. Click it for the Stats page.
-- **Macros:** `/click AHDeals_Deals`, `/click AHDeals_Sell`, `/click AHDeals_Stats` switch page; `/click AHDealsGo` and `/click AHDealsSweepAll` sweep; `/run AHDeals_PostNext()` posts the next item on the Sell page.
+- **Macros:** `/click AHDeals_Deals`, `/click AHDeals_Sell`, `/click AHDeals_Stats`, `/click AHDeals_History` switch page; `/click AHDealsGo` and `/click AHDealsSweepAll` sweep; `/run AHDeals_PostNext()` posts the next item on the Sell page.
 - **Mailbox:** opening it takes everything the auction house sent (bought, sold, expired, cancelled, outbid) - never
   a player's mail or cash on delivery. Hold Shift while opening it to take nothing.
 
@@ -33,7 +34,7 @@ is kept in `WTF/Account/<account>/SavedVariables/AHDeals.lua`.
 ## Files
 
 - `AHDeals.lua` the price list, the Deals page, the scan; `Search.lua` suffix searches and buying; `Sell.lua` the Sell
-  page; `Stats.lua` the Stats page and the status bar; `Record.lua` keeps every item search; `Mail.lua` empties the auction house mail; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
+  page; `Stats.lua` the Stats page and the status bar; `History.lua` the History page; `Record.lua` keeps every item search; `Mail.lua` empties the auction house mail; `Demand.lua`, `Turnover.lua` who buys what, how fast it sells.
 - `Market.lua`, `Prices.lua`, `Wanted.lua` are made by the tools below and are not in git. Without them the addon uses
   its built-in defaults.
 - `Base.lua` the shared price list: one player's price list (a value per item, the sales behind it and their spread -

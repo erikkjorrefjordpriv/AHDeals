@@ -16,3 +16,4 @@ Search.lua
 Record.lua
 Mail.lua
 Stats.lua
+History.lua

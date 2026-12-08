@@ -82,7 +82,11 @@ end
 -- posts  { when, deposit, name }
 -- ends   { when, sold, name, price bin (under/over/none, nil) }
 -- keyOf  the key of an item by its name
--- Q      the units bought and not sold, by key: { h = the first with units left, { cost each, units left, when } ... }
+-- Q      the units bought and not sold, by key: { h = the first with units left, { cost each, units left, when,
+--        its purchase in hist } ... }
+-- hist   every purchase and sale, in order (History.lua): { kind = "B", when, name, key, qty, paid, soldQty, soldNet
+--        (what its units sold for after the cut), soldAt } and { kind = "S", when, name, key, qty, net (after the cut),
+--        gross, cut, back (deposit), cost, known (units with a cost), bought (when the first was bought) }
 local cache
 local function readLog()
   local db = NS.DB and NS.DB()
@@ -92,7 +96,7 @@ local function readLog()
   local n = #log
   if cache and cache.rk == rk and cache.n == n and cache.last == log[n] then return cache end
   local Q, byName, open = {}, {}, {}
-  local sales, buys, posts, ends, deposits = {}, {}, {}, {}, {}
+  local sales, buys, posts, ends, deposits, hist = {}, {}, {}, {}, {}, {}
   local first
   for i = 1, n do
     local e = log[i]
@@ -103,11 +107,13 @@ local function readLog()
     first = first or when
     if kind == "B" then
       if not key and name then key = byName[name] end
+      local rec = { kind = "B", when = when, name = name or "?", key = key, qty = qty, paid = a, soldQty = 0, soldNet = 0 }
+      hist[#hist + 1] = rec
       if key then
         if name then byName[name] = key end
         local q = Q[key]
         if not q then q = { h = 1 }; Q[key] = q end
-        q[#q + 1] = { a / qty, qty, when }
+        q[#q + 1] = { a / qty, qty, when, rec }
       end
       buys[#buys + 1] = { when, a, qty }
     elseif kind == "P" then
@@ -129,8 +135,14 @@ local function readLog()
         bought = bought or u[3]
         u[2] = u[2] - take
         if u[2] <= 0 then q.h = q.h + 1 end
+        local rec = u[4] -- the purchase: what its units sold for
+        if rec then
+          rec.soldQty, rec.soldNet, rec.soldAt = rec.soldQty + take, rec.soldNet + (a - c) * take / qty, when
+        end
       end
       sales[#sales + 1] = { when, a - c, b, cost, name or "?", key, qty, known, bought }
+      hist[#hist + 1] = { kind = "S", when = when, name = name or "?", key = key, qty = qty, net = a - c, gross = a,
+                          cut = c, back = b, cost = cost, known = known, bought = bought }
     end
     -- a sold or expired mail ends the first open post of its name (as sellCurve in AHDeals.lua); a cancel too
     if (kind == "S" or kind == "E") and name then
@@ -146,9 +158,10 @@ local function readLog()
     end
   end
   cache = { rk = rk, n = n, last = log[n], log = log, Q = Q, sales = sales, buys = buys, posts = posts, ends = ends,
-            deposits = deposits, first = first, keyOf = byName }
+            deposits = deposits, first = first, keyOf = byName, hist = hist }
   return cache
 end
+St.ReadLog = readLog -- (History.lua)
 
 -- the cost of qty units of a key not sold yet (after the units already taken), without taking them from Q
 local function peek(Q, key, qty, taken)
@@ -522,6 +535,8 @@ local function itemIcon(key)
   local qc = q and ITEM_QUALITY_COLORS and ITEM_QUALITY_COLORS[q]
   return icon, qc
 end
+-- for History.lua: the same money, days and icons
+St.ItemIcon, St.Gold, St.Signed, St.DayStart, St.Pct = itemIcon, gold, signed, dayStart, pct
 
 local function tipMoney(tt, text, c, sign)
   tt:AddDoubleLine(text, sign and signed(c) or gold(c), 0.85, 0.85, 0.85, 1, 1, 1)

@@ -3451,8 +3451,9 @@ local function buildWindow()
   rule:SetColorTexture(0.45, 0.38, 0.2, 0.8); rule:SetHeight(1)
   rule:SetPoint("TOPLEFT", 0, -26); rule:SetPoint("TOPRIGHT", 0, -26)
 
-  -- three pages: Deals (here), Sell (Sell.lua) and Stats (Stats.lua - a new file: there after the game is restarted);
-  -- named for macros: /click AHDeals_Deals, /click AHDeals_Sell, /click AHDeals_Stats. Tabs (8.12.2026, the owner:
+  -- four pages: Deals (here), Sell (Sell.lua), Stats (Stats.lua) and History (History.lua - a new file: there after the
+  -- game is restarted);
+  -- named for macros: /click AHDeals_Deals, _Sell, _Stats, _History. Tabs (8.12.2026, the owner:
   -- "make the main tabs clearer"): the page shown in gold with a gold line on the rule, the others grey; the one shown
   -- is disabled (a click on it does nothing), so its look follows OnEnable / OnDisable
   local function tabLook(b, on)
@@ -3480,6 +3481,7 @@ local function buildWindow()
   end
   win.tabDeals, win.tabSell = tab("Deals", "deals"), tab("Sell", "sell")
   if NS.Stats then win.tabStats = tab("Stats", "stats") end
+  if NS.History and NS.Stats then win.tabHistory = tab("History", "history") end
   win.tabDeals:SetEnabled(false)
   local body = CreateFrame("Frame", nil, win)
   body:SetPoint("TOPLEFT"); body:SetPoint("BOTTOMRIGHT", 0, barH)
@@ -3605,7 +3607,8 @@ local function buildWindow()
 
   win:EnableMouseWheel(true)
   win:SetScript("OnMouseWheel", function(_, d)
-    if win.view == "sell" then NS.Sell.Wheel(d) elseif win.view == "deals" then offset = offset - d * 3; refresh() end
+    if win.view == "sell" then NS.Sell.Wheel(d) elseif win.view == "history" then NS.History.Wheel(d)
+    elseif win.view == "deals" then offset = offset - d * 3; refresh() end
   end)
   win:Hide()
   place()
@@ -4088,13 +4091,17 @@ end
 
 function NS.ShowView(view)
   if not win then return end
-  if view ~= "sell" and not (view == "stats" and NS.Stats) then view = "deals" end
+  if view ~= "sell" and not (view == "stats" and NS.Stats) and not (view == "history" and NS.History and NS.Stats) then
+    view = "deals"
+  end
   win.view = view
   if view == "deals" then win.page:Show() else win.page:Hide() end
   NS.Sell.Show(win, view == "sell")
   if NS.Stats then NS.Stats.Show(win, view == "stats") end
+  if NS.History then NS.History.Show(win, view == "history") end
   win.tabDeals:SetEnabled(view ~= "deals"); win.tabSell:SetEnabled(view ~= "sell")
   if win.tabStats then win.tabStats:SetEnabled(view ~= "stats") end
+  if win.tabHistory then win.tabHistory:SetEnabled(view ~= "history") end
   if view == "deals" then setStatus(); refresh() end
 end
 
