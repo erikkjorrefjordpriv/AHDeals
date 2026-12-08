@@ -171,6 +171,15 @@ def throttle(db, since):
             '%d ms (median), %d ms (p90)' % (busy[len(busy) // 2], busy[int(0.9 * len(busy))]) if busy else '-'))
     if errs:
         print('  auction house errors by code: ' + ', '.join('%s %d' % kv for kv in sorted(errs.items())))
+    # why the sweep waited (HOLD, Search.lua busy - 8.12.2026): seconds per reason, to the next HOLD line (60 s at most)
+    holds = [(ms, who) for _, ms, what, who, _ in rs if what == 'HOLD']
+    secs, n = defaultdict(float), defaultdict(int)
+    for (ms, who), (ms2, _) in zip(holds, holds[1:]):
+        if who:
+            secs[who] += min(60000, max(0, ms2 - ms)) / 1000
+            n[who] += 1
+    if secs:
+        print('  the sweep waited: ' + ', '.join('%s %.0f s (%d)' % (k, secs[k], n[k]) for k in sorted(secs, key=lambda k: -secs[k])))
 
 
 def main():

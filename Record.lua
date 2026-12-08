@@ -118,9 +118,12 @@ end
 --            (who: its code); SHOW / CLOSED the auction house
 --   FREE, BUSY  the throttle seen free / busy (IsThrottledMessageSystemReady, checked every frame while it is open)
 -- ready: the throttle free just before (send) or at the event (1/0, ? not known). tools/ahdata.py keeps them (alog).
+-- 8.12.2026, a 6th field - what it was about: send: the item key ("itemID:suffix:level"), the search text, the auctionID or
+-- the item ID of the call; ITEM: the answer's item key. And HOLD (Search.lua busy): why the sweep waits - who: buying,
+-- settle (after a purchase), click, ready, hover, deal; "" when it stops waiting.
 -- The pages are told when it goes free or busy (NS.SellThrottle, NS.SearchThrottle): their buttons at once.
 do
-  local AH_KEEP = 15000
+  local AH_KEEP = 30000 -- (8.12.2026: 15000 -> 30000 - about an hour of sweeping, kept only at a /reload or logout)
   local tag -- ours: { who, ready, t } named in the frame it is sent in
   local free -- the throttle as last seen (nil: not watched)
   local function ready()
@@ -129,13 +132,24 @@ do
     local ok, r = pcall(f)
     return not ok or r and true or false
   end
-  local function ahLine(what, who, r)
+  local function ikText(k)
+    return type(k) == "table" and string.format("%d:%d:%d", k.itemID or 0, k.itemSuffix or 0, k.itemLevel or 0) or nil
+  end
+  -- what a call was about (the 6th field)
+  local function target(name, a1)
+    if name == "SendBrowseQuery" then
+      return type(a1) == "table" and type(a1.searchString) == "string" and a1.searchString:sub(1, 40) or nil
+    end
+    if type(a1) == "table" then return ikText(a1) end
+    if type(a1) == "number" then return tostring(a1) end
+  end
+  local function ahLine(what, who, r, tgt)
     local db = NS.DB and NS.DB() or AHDealsDB
     if type(db) ~= "table" then return end
     if type(db.ahLog) ~= "table" then db.ahLog = {} end
     local L = db.ahLog
     L[#L + 1] = string.format("%d|%d|%s|%s|%s", time(), math.floor(GetTime() * 1000 + 0.5), what, tostring(who or ""),
-      r == nil and "?" or r and "1" or "0")
+      r == nil and "?" or r and "1" or "0") .. (tgt and ("|" .. tostring(tgt):gsub("|", "/")) or "")
     if #L > AH_KEEP + 1000 then
       local drop = #L - AH_KEEP
       for i = 1, #L - drop do L[i] = L[i + drop] end
@@ -143,7 +157,7 @@ do
     end
   end
   function NS.AHTag(who) tag = { who = who, ready = ready(), t = GetTime() } end
-  -- a line of ours (8.12.2026: BTN - the Sweep button's text and state when they change, "1:Buy 5s (3)" / "0:...")
+  -- a line of ours (8.12.2026: HOLD - Search.lua's busy)
   function NS.AHNote(what, who) ahLine(what, who and tostring(who):gsub("|", "/") or nil, ready()) end
 
   if A and hooksecurefunc then
@@ -152,11 +166,11 @@ do
       "ConfirmCommoditiesPurchase", "PostItem", "ConfirmPostItem", "PostCommodity", "ConfirmPostCommodity",
       "QueryOwnedAuctions", "QueryBids", "CancelAuction", "ReplicateItems", "SearchForFavorites" }) do
       if type(A[name]) == "function" then
-        hooksecurefunc(A, name, function()
+        hooksecurefunc(A, name, function(a1)
           local who, r = "other", nil
           if tag and tag.t == GetTime() then who, r = tag.who, tag.ready end
           tag = nil
-          ahLine("send", who .. ":" .. name, r)
+          ahLine("send", who .. ":" .. name, r, target(name, a1))
         end)
       end
     end
@@ -184,7 +198,7 @@ do
   f:SetScript("OnEvent", function(_, e, a1)
     local who = a1
     if type(a1) == "table" then who = a1.itemID end
-    ahLine(EV[e], type(who) == "number" and who or nil, ready())
+    ahLine(EV[e], type(who) == "number" and who or nil, ready(), type(a1) == "table" and ikText(a1) or nil)
     if e == "AUCTION_HOUSE_SHOW" then watch:Show()
     elseif e == "AUCTION_HOUSE_CLOSED" then watch:Hide(); free = nil end
   end)

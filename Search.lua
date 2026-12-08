@@ -95,16 +95,24 @@ local READY_HOLD, HOVER_MAX = 4, 3
 -- BID_SETTLE s after a purchase (NS.lastBidT, the hooks by SendBrowseQuery's below), deals left or not.
 local BID_SETTLE = 1.6
 local dealT -- GetTime() of the last deal found
-local function busy()
-  if NS.IsBuying and NS.IsBuying() then return true end
-  if NS.lastBidT and GetTime() - NS.lastBidT < BID_SETTLE then return true end
-  if not (NS.NextDeal and NS.NextDeal()) then return false end
+-- why the sweep waits now (nil: it does not): buying, settle, click, ready, hover, deal
+local function holdReason()
+  if NS.IsBuying and NS.IsBuying() then return "buying" end
+  if NS.lastBidT and GetTime() - NS.lastBidT < BID_SETTLE then return "settle" end
+  if not (NS.NextDeal and NS.NextDeal()) then return nil end
   local now = GetTime()
-  if NS.lastBuyClick and now - NS.lastBuyClick < BUY_HOLD then return true end
-  if NS.buyReadyT and now - NS.buyReadyT < READY_HOLD then return true end
-  if NS.buyHover and now - math.max(NS.buyHover, NS.lastBuyClick or 0) < HOVER_MAX then return true end
-  return dealT ~= nil and now - dealT < DEAL_HOLD
-    and (not (chain and chain.all) or (NS.lastBuyClick ~= nil and now - NS.lastBuyClick < 60))
+  if NS.lastBuyClick and now - NS.lastBuyClick < BUY_HOLD then return "click" end
+  if NS.buyReadyT and now - NS.buyReadyT < READY_HOLD then return "ready" end
+  if NS.buyHover and now - math.max(NS.buyHover, NS.lastBuyClick or 0) < HOVER_MAX then return "hover" end
+  if dealT ~= nil and now - dealT < DEAL_HOLD
+    and (not (chain and chain.all) or (NS.lastBuyClick ~= nil and now - NS.lastBuyClick < 60)) then return "deal" end
+end
+-- (in db.ahLog when the reason changes, as it is asked - 8.12.2026, to see what each hold costs: HOLD reason / "")
+local holdWas
+local function busy()
+  local why = holdReason()
+  if why ~= holdWas then holdWas = why; if NS.AHNote then NS.AHNote("HOLD", why or "") end end
+  return why ~= nil
 end
 -- Min profit (copper), Min ROI (a share), Max price of a unit (copper, nil: none)
 local function rules()
@@ -314,9 +322,6 @@ local function updateButtons()
   on = on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false
   ui.sweep:SetText(text)
   ui.sweep:SetEnabled(on)
-  -- (in db.ahLog when it changes - 8.12.2026, the owner: "it greys now and then while I idle")
-  local s = (on and "1:" or "0:") .. text
-  if s ~= ui.btnWas then ui.btnWas = s; if NS.AHNote then NS.AHNote("BTN", s) end end
   ui.all:SetText(chain and chain.all and "Stop" or "Sweep all")
   ui.all:SetEnabled(ahOpen and (chain ~= nil or current() ~= nil) or false)
 end
