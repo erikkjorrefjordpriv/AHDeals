@@ -2562,6 +2562,11 @@ local function buyClick(r)
   refresh()
 end
 
+-- the Sell page (8.12.2026): a cheaper auction of a key we sell, bought before ours goes up - r as a deal of the list
+-- (key, itemKey, list, qty, hi, gen, g), one purchase a click
+NS.BuyClick = function(r) buyClick(r) end
+NS.BuyingRow = function() return buying and buying.r, buying and buying.step end
+
 local function buyLabel(r)
   local b = buying
   if not (b and b.key == r.key) then

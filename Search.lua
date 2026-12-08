@@ -445,6 +445,16 @@ local function judge(all, v, minProfit, minRoi, maxQty, key, info, id)
   end
 end
 
+-- the Sell page (8.12.2026): which of a key's auctions (cheapest first) to buy before ours goes up - the cheapest that
+-- are deals by the rules here (Min profit, Min ROI, the copies its sales allow less have: those bought so already)
+NS.JudgeAuctions = function(all, key, v, conf, info, id, have)
+  local minProfit, minRoi = rules()
+  v = v and capValue(key, v)
+  local maxQty = maxCopies(info) - (have or 0)
+  if not (v and all and all[1]) or maxQty < 1 then return nil end
+  return judge(all, v, minProfit, roiFor(minRoi, conf), maxQty, key, info, id)
+end
+
 -- the auctions of an item the game has, by our key (not ours; the cheapest first)
 local function readItem(itemKey)
   local n = A.GetNumItemSearchResults and A.GetNumItemSearchResults(itemKey) or 0

@@ -19,6 +19,8 @@ local ADDON, NS = ...
 --   2. nothing listed: the worth
 --   3. held back (red) when the lowest buyout is far below the worth (SELL_GUARD) - wait for that one to go - or when
 --      a vendor pays about as much
+--   (8.12.2026: cheaper copies a look-up saw that are deals by the Buy page's rules are bought first - Post next buys
+--   them one a click, then posts ours at the price without them: buyFirst)
 --   4. not looked up yet (unchecked rows, no fresh scan): its worth, in grey - looked up when checked, before posting
 --   then down to 80 % of the worth when the sell model says a faster sale pays for it, and the duration
 --   that pays the most (always: 3.12.2026) (NS.BestPost: the chance it sells against the deposits and the waiting); the row
@@ -122,6 +124,52 @@ local function readBoxes()
   return v > 0 and math.floor(v) or nil
 end
 
+-- 8.12.2026, the owner: "cheaper ones that came up when we sell - buy them when they are deals too, so ours goes up at
+-- the price we want after": of the auctions a look-up saw (st.auctions), the cheapest of the row's key that are deals
+-- by the Buy page's rules (NS.JudgeAuctions: Min profit, Min ROI, the copies its sales allow) are bought first - one a
+-- click on Post next (NS.BuyClick, as the Buy button) - and ours is priced against what is left. Once a look-up: what a
+-- purchase took (bought, or gone to someone else) comes off, no new judging until the next look-up.
+local boughtHere = {} -- [key] = copies bought so on this page this session (they count against the copies allowed)
+local function buyFirst(key, st, worth, conf, info)
+  local all = st.auctions
+  if not all then return st.live, st.liveN, nil end
+  local r = st.buyR
+  if r then
+    local still = {}
+    for _, a in ipairs(r.list or {}) do still[a.id] = true end
+    for i = #all, 1, -1 do
+      if r.ids[all[i].id] and not still[all[i].id] then table.remove(all, i) end
+    end
+    boughtHere[key] = r.have + (r.bought or 0)
+  elseif worth and NS.JudgeAuctions and NS.BuyClick then
+    local same = {}
+    for _, a in ipairs(all) do if a.same then same[#same + 1] = a end end
+    local res = NS.JudgeAuctions(same, key, worth, conf, info, st.id, boughtHere[key])
+    if res then
+      r = { key = key, itemKey = st.itemKey, list = {}, ids = {}, qty = res.qty, left = res.qty, hi = res.hi, gen = st.lookGen,
+        at = time(), have = boughtHere[key] or 0, sell = res.sell, cost = res.cost, next = res.next, others = res.others,
+        g = { id = st.id, name = st.name, tex = st.tex, quality = st.quality } }
+      for i, a in ipairs(res.list) do r.list[i], r.ids[a.id] = a, true end
+      st.buyR = r
+    end
+  end
+  -- the cheapest and how many as the look-up saw them, less what is gone; and once the purchases are made
+  local toBuy, n = {}, 0
+  if r then
+    for _, a in ipairs(r.list or {}) do
+      if n >= (r.left or 0) then break end
+      toBuy[a.id], n = true, n + 1
+    end
+  end
+  local low, after, afterN = nil, nil, 0
+  for _, a in ipairs(all) do
+    low = low or a.unit
+    if not toBuy[a.id] then after, afterN = after or a.unit, afterN + 1 end
+  end
+  st.live, st.liveN = low and math.floor(low) or nil, #all
+  return after and math.floor(after) or nil, afterN, n > 0 and n or nil
+end
+
 -- the price of a row from what is known about it
 local function decide(key, st)
   st.note, st.prov, st.arm = nil, nil, nil
@@ -145,8 +193,10 @@ local function decide(key, st)
   end
   -- the one sell analysis, as the Buy page judged it (NS.SellPlan): the price and duration with the most expected
   local db = NS.DB()
+  local live, liveN, buyN = buyFirst(key, st, worth, conf, info)
+  st.buyN, st.buyNote = buyN, nil
   -- (first: none of ours ran out since its last sale - the sell test's higher price is for a first post only)
-  local plan = NS.SellPlan and NS.SellPlan(key, worth, info, st.live, st.liveN, st.vendor, st.id,
+  local plan = NS.SellPlan and NS.SellPlan(key, worth, info, live, liveN, st.vendor, st.id,
     db.duration ~= 4 and { HOURS[db.duration or 2] } or nil, not (st.hist and (st.hist.since or 0) > 0))
   if not plan then st.price, st.src, st.status, st.note = nil, nil, "hold", "not known - type a price"; return end
   st.worth = plan.worth
@@ -155,7 +205,7 @@ local function decide(key, st)
     -- far under its worth: that one is a deal, soon bought (1.12.2026: ours under 0.7 x the usual price sold no more
     -- often) - wait for it to go
     st.src, st.status, st.hours, st.odds = lowest, "hold", nil, nil
-    st.note = "the cheapest (" .. money(st.live) .. ") is far below its worth (" .. money(plan.worth) .. ") - wait for it to go"
+    st.note = "the cheapest (" .. money(live) .. ") is far below its worth (" .. money(plan.worth) .. ") - wait for it to go"
   elseif plan.src == "faster" then
     st.src = string.format("%d%% of its worth (sells faster)", math.floor(100 * plan.price / plan.worth + 0.5))
   elseif plan.src == "test" then
@@ -173,6 +223,8 @@ local function decide(key, st)
   if plan.status == "vendor" then
     st.status, st.note = "hold", "sell to a vendor (" .. money(plan.vendor) .. ") - " .. money(st.price) .. " on the AH is too close"
   end
+  -- cheaper deals to buy first (buyFirst): Post next buys them, then posts ours at this price (or holds it back)
+  if buyN then st.buyNote, st.status = st.status == "hold" and (st.note or "held back") or nil, "buy" end
 end
 
 S.Decide = decide -- (for tests)
@@ -344,6 +396,22 @@ local function lowest(s)
   return low and math.floor(low) or nil, n
 end
 
+-- 8.12.2026: the answer's auctions that are not ours (gear), the cheapest first - same: of the row's own key (those
+-- Post next may buy before ours goes up - buyFirst)
+local function auctionsOf(s)
+  local A, list = C_AuctionHouse, {}
+  for i = 1, math.min(A.GetNumItemSearchResults(s.itemKey) or 0, 50) do
+    local r = A.GetItemSearchResultInfo(s.itemKey, i)
+    if r and not r.containsOwnerItem and r.auctionID and r.buyoutAmount and r.buyoutAmount > 0 then
+      local q = (r.quantity and r.quantity > 0) and r.quantity or 1
+      list[#list + 1] = { id = r.auctionID, price = r.buyoutAmount, q = q, unit = r.buyoutAmount / q,
+        same = r.itemLink and NS.variantKey(r.itemLink) == s.key or false }
+    end
+  end
+  table.sort(list, function(x, y) return x.unit < y.unit end)
+  return list
+end
+
 local function searchAnswer(commodity, arg)
   local s = searching
   if not s or s.commodity ~= commodity then return end
@@ -355,6 +423,9 @@ local function searchAnswer(commodity, arg)
   if st then
     local ok, low, n = pcall(lowest, s)
     st.live, st.liveN, st.liveT, st.tries, st.status = ok and low or nil, ok and n or nil, GetTime(), 0, nil
+    local ok2, all = false, nil
+    if not commodity then ok2, all = pcall(auctionsOf, s) end
+    st.auctions, st.buyR, st.itemKey, st.lookGen = ok2 and all or nil, nil, s.itemKey, NS.BrowseGen or 0
     decide(s.key, st)
   end
   refresh()
@@ -387,8 +458,21 @@ local function tick()
       else posting = true end
     end
   end
+  -- a purchase of buyFirst moved on (bought, gone, being bought): the row again
+  local bR, bStep = nil, nil
+  if NS.BuyingRow then bR, bStep = NS.BuyingRow() end
+  for _, it in ipairs(items) do
+    local st, r = it.st, it.st.buyR
+    if r then
+      local sig = #(r.list or {}) .. ":" .. (r.bought or 0) .. ":" .. (r.left or 0) .. ":" .. (bR == r and bStep or "")
+      if sig ~= st.buySig then
+        st.buySig, dirty = sig, true
+        if st.status ~= "posting" and st.status ~= "searching" and not st.manual then decide(it.key, st) end
+      end
+    end
+  end
   if page.waitThr and throttleReady() then dirty = true end
-  if not searching and not posting and throttleReady() then
+  if not searching and not posting and throttleReady() and not (NS.IsBuying and NS.IsBuying()) then
     -- what to look up: the row posted next and the one after it when their price is about to be too old (the next 10 s,
     -- the one after it 30 s before LISTING_FRESH - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
     -- cheap one may be gone), then the unchecked rows once (a price to see on every row); the others go by the scan
@@ -475,7 +559,7 @@ end
 local function nextRow()
   for _, it in ipairs(items) do
     local st = it.st
-    if st.checked and (st.status == "searching" or (st.status == "ready" and st.price)) then return it end
+    if st.checked and (st.status == "searching" or ((st.status == "ready" or st.status == "buy") and st.price)) then return it end
   end
 end
 
@@ -483,11 +567,20 @@ end
 local function postNext()
   if not ahOpen or missing then return end
   local it = nextRow()
-  if not it or it.st.status ~= "ready" then return end -- its price is being looked up again: wait for it
+  if not it or (it.st.status ~= "ready" and it.st.status ~= "buy") then return end -- its price is being looked up again: wait for it
   local st = it.st
   -- never at a price older than LISTING_FRESH: look it up, the next click posts
   if not freshEnough(st) then
     if not searching and throttleReady() and startSearch(it) then postLog(it.key, "look-up"); refresh() end
+    return
+  end
+  if st.status == "buy" then
+    -- a cheaper deal first (buyFirst): one purchase a click, as the Buy button - the next click the next, then ours
+    if NS.IsBuying and NS.IsBuying() then return end -- the last purchase still waits for its answer
+    local r = st.buyR
+    if not r.noted and NS.NoteDeal then r.noted = true; NS.NoteDeal(it.key, r.sell, r.qty, r.cost, r.next or false, r.others) end
+    NS.BuyClick(r)
+    refresh()
     return
   end
   if not throttleReady() then postLog(it.key, "busy"); return end -- sent now it would be dropped
@@ -570,6 +663,14 @@ local function info(st)
   if st.status == "posting" then return "posting..." end
   if st.status == "searching" then return "|cffa0a0a0looking up the price...|r" end
   if st.status == "hold" then return "|cffff4040" .. (st.note or "held back") .. "|r" end
+  if st.status == "buy" then
+    local r, bR, bStep = st.buyR, nil, nil
+    if NS.BuyingRow then bR, bStep = NS.BuyingRow() end
+    if bR == r and (bStep == "buying" or bStep == "search") then return "|cffffd000buying the cheaper one...|r" end
+    local a = r and r.list and r.list[1]
+    return string.format("|cffffd000buy %d cheaper first (a deal at %s)|r - then %s", st.buyN or 1, a and money(a.price) or "?",
+      st.buyNote and "|cffff4040held back|r" or ("posts at " .. money(st.price or 0)))
+  end
   if st.status == "ready" then
     return (st.postFails and "|cffffa040not posted - Post next tries again|r  " or "")
       .. (st.checked and "|cff40ff40" or "|cff808080") .. (st.src or "") .. "|r"
@@ -594,7 +695,11 @@ local function rowTooltip(self)
   local target = NS.SellPrice(it.key)
   if target then GameTooltip:AddDoubleLine("Planned when bought", money(target), 1, 0.82, 0, 1, 1, 1) end
   if st.price then GameTooltip:AddDoubleLine("Posted for (each)", money(st.price), 0.3, 1, 0.3, 1, 1, 1) end
-  if st.note then GameTooltip:AddLine(st.note, 1, 0.3, 0.3, true) end
+  if st.status == "buy" then
+    GameTooltip:AddLine(string.format("Cheaper ones that are deals too: Post next buys %d (up to %s each) first, then posts yours.",
+      st.buyN or 1, money(st.buyR and st.buyR.hi or 0)), 1, 0.82, 0, true)
+    if st.buyNote then GameTooltip:AddLine("Then: " .. st.buyNote, 1, 0.3, 0.3, true) end
+  elseif st.note then GameTooltip:AddLine(st.note, 1, 0.3, 0.3, true) end
   local h = st.hist
   if h then
     GameTooltip:AddLine(string.format("Posted by you %d x: %d sold, %d expired%s.", h.P, h.S, h.E,
@@ -637,7 +742,7 @@ refresh = function()
     local st = it.st
     if st.checked then
       checked = checked + 1
-      if st.status == "ready" then ready = ready + 1 end
+      if st.status == "ready" or st.status == "buy" then ready = ready + 1 end
     end
     if st.status == "posting" then posting = true end
   end
@@ -665,12 +770,14 @@ refresh = function()
   end
   local thr = throttleReady()
   page.waitThr = not thr -- (tick: refreshed when it is free again)
-  page.post:SetEnabled(ahOpen and not missing and ready > 0 and not posting and thr)
+  page.post:SetEnabled(ahOpen and not missing and ready > 0 and not posting and thr and not (NS.IsBuying and NS.IsBuying()))
   page.postSel:SetEnabled(ahOpen and not missing and selected ~= nil and not posting)
   if missing then page.status:SetText("|cffff4040This client lacks: " .. missing .. "|r")
   elseif not ahOpen then page.status:SetText("Open the auction house first.")
   elseif nxt then
-    page.status:SetText(string.format("%d ready - next: %s %s", ready, nxt.link, nxt.st.price and money(nxt.st.price) or ""))
+    local b = nxt.st.status == "buy" and nxt.st.buyR and nxt.st.buyR.list and nxt.st.buyR.list[1]
+    if b then page.status:SetText(string.format("%d ready - next: buy a cheaper %s for %s", ready, nxt.link, money(b.price)))
+    else page.status:SetText(string.format("%d ready - next: %s %s", ready, nxt.link, nxt.st.price and money(nxt.st.price) or "")) end
   else page.status:SetText(string.format("%d checked, %d ready to post", checked, ready)) end
   page.selName:SetText(selected and selectedLink or "|cff808080click a row to change its price|r")
   if n == 0 then page.footer:SetText("Nothing in the bags can be auctioned.")
