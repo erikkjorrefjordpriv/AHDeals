@@ -143,6 +143,8 @@ do
     end
   end
   function NS.AHTag(who) tag = { who = who, ready = ready(), t = GetTime() } end
+  -- a line of ours (8.12.2026: BTN - the Sweep button's text and state when they change, "1:Buy 5s (3)" / "0:...")
+  function NS.AHNote(what, who) ahLine(what, who and tostring(who):gsub("|", "/") or nil, ready()) end
 
   if A and hooksecurefunc then
     for _, name in ipairs({ "SendBrowseQuery", "RequestMoreBrowseResults", "SendSearchQuery", "SendSellSearchQuery",

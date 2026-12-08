@@ -2674,6 +2674,73 @@ NS.IsBuying = function() -- searching or buying now (not done, failed or waiting
   return st == "search" or st == "buying" or st == "pricing" or st == "confirm"
 end
 
+-- The sweep's last step (8.12.2026, the owner: "after Sweep all nearly every purchase takes two clicks - Sweep always
+-- buys at the first"): each suffix search lets the game forget the auctions looked up before it (r.gen), so the deals
+-- of every suffix but the last were looked up again by their first click. Now, when a sweep ends or is stopped, those
+-- deals are looked up again, one query each, the most profit first - look-ups of other items keep them (6.12.2026) -
+-- and the first click buys. It waits while a search runs or the player buys (NS.SweepBusy, Search.lua), and stops at a
+-- suffix search. A deal its look-up does not find stays as it was: its click looks it up as before.
+do
+  local R -- { list = deals left, job = { r, itemKey, t, gen } }
+  local ticker
+  local function stale(r)
+    local a = r.list and r.list[1]
+    return a and (r.left or r.qty) > 0 and r.itemKey and not (r.g and r.g.commodity)
+      and (r.gen or 0) ~= (NS.BrowseGen or 0) and time() - (r.at or 0) <= NS.BUY_FRESH and a.price <= GetMoney()
+  end
+  local function stop() R = nil; if ticker then ticker:Cancel(); ticker = nil end end
+  local function answer(key)
+    local j = R and R.job
+    if not (j and type(key) == "table" and key.itemID == j.itemKey.itemID) then return end
+    R.job = nil
+    if (NS.BrowseGen or 0) ~= j.gen then return end -- a suffix search in between: let go again
+    local r = j.r
+    local ok, list = pcall(takeItems, { key = r.key, itemKey = key, r = r })
+    if ok and type(list) == "table" and #list > 0 then r.list, r.gen = list, j.gen; refresh() end
+  end
+  local function pump()
+    if not R then return stop() end
+    local A = C_AuctionHouse
+    if not (ahOpen and A and A.SendSearchQuery) then return stop() end
+    if R.job then
+      if GetTime() - R.job.t < 1 then return end
+      local n = A.GetNumItemSearchResults and A.GetNumItemSearchResults(R.job.itemKey) or 0
+      if n > 0 then answer(R.job.itemKey) end -- (a list may come without an event - Search.lua POLL)
+      if R.job and GetTime() - R.job.t < 3 then return end
+      R.job = nil
+    end
+    if NS.SweepBusy and NS.SweepBusy() or buying and BUY_BUSY[buying.step] then return end
+    if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then return end
+    local r
+    while R.list[1] and not r do
+      local x = table.remove(R.list, 1)
+      if stale(x) and not (buying and buying.r == x) then r = x end
+    end
+    if not r then return stop() end
+    R.job = { r = r, itemKey = r.itemKey, t = GetTime(), gen = NS.BrowseGen or 0 }
+    local order = Enum and Enum.AuctionHouseSortOrder
+    if NS.AHTag then NS.AHTag("relook") end
+    if not pcall(A.SendSearchQuery, r.itemKey, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true) then R.job = nil end
+  end
+  local f = CreateFrame("Frame")
+  f:RegisterEvent("ITEM_SEARCH_RESULTS_UPDATED")
+  f:SetScript("OnEvent", function(_, _, key) answer(key) end)
+  NS.RefreshDeals = function()
+    local list = {}
+    for _, r in ipairs(NS.Deals and NS.Deals() or {}) do
+      if stale(r) then
+        list[#list + 1] = r
+        r.relook = ((r.profit or 0) + (r.cost or 0)) / math.max(1, r.qty or 1) - r.list[1].unit
+      end
+    end
+    if #list == 0 then return end
+    table.sort(list, function(x, y) return x.relook > y.relook end)
+    R = { list = list }
+    if not ticker then ticker = C_Timer.NewTicker(0.2, pump) end
+  end
+  NS.StopRefresh = stop
+end
+
 -- The one button (6.12.2026, the owner: "one button to sweep and buy - I buy everything we find"; Search.lua's Sweep
 -- button): a deal ready to buy -> its cheapest auction, as the row's Buy button would (a click a purchase); else a sweep.
 -- The deal: of those found in the last NS.BUY_FRESH s with an auction left, the most profit on its next auction (what a
@@ -3558,18 +3625,22 @@ end
 local ownedTicker
 local queryOwned
 do
-  local OWNED_QUIET, pending = 8, false
+  -- (8.12.2026: while a deal waits to be bought - Buy on the Sweep button - every OWNED_DEALS s at most, never with the
+  -- mouse on a Buy button: each one holds the throttle ~0.7 s, the button grey)
+  local OWNED_QUIET, OWNED_DEALS, pending, lastOwned = 8, 300, false, nil
   local function quiet()
     local A, now = C_AuctionHouse, GetTime()
     if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then return false end
+    if NS.buyHover then return false end
     if NS.IsBuying and NS.IsBuying() then return false end
     if NS.lastBuyClick and now - NS.lastBuyClick < 3 then return false end
     if NS.LastPost and now - NS.LastPost < OWNED_QUIET then return false end
     -- a deal just found waits for its click (Search.lua NS.LastDealT)
     return not (NS.LastDealT and now - NS.LastDealT < 3 and NS.NextDeal and NS.NextDeal())
   end
-  queryOwned = function()
+  queryOwned = function(always)
     if pending then return end
+    if not always and lastOwned and GetTime() - lastOwned < OWNED_DEALS and NS.NextDeal and NS.NextDeal() then return end
     pending = true
     local tries = 0
     local function try()
@@ -3580,7 +3651,7 @@ do
         if tries < 120 then C_Timer.After(0.5, try) else pending = false end
         return
       end
-      pending = false
+      pending, lastOwned = false, GetTime()
       if NS.AHTag then NS.AHTag("owned") end
       pcall(A.QueryOwnedAuctions, {})
     end
@@ -3887,16 +3958,16 @@ ev:SetScript("OnEvent", function(_, e, arg)
     end
     if db.open then toggle(true) else setStatus() end
     if C_Timer and C_Timer.After then
-      C_Timer.After(2, queryOwned)
+      C_Timer.After(2, function() queryOwned(true) end)
       if ownedTicker then ownedTicker:Cancel() end
-      ownedTicker = C_Timer.NewTicker(60, queryOwned)
+      ownedTicker = C_Timer.NewTicker(60, function() queryOwned() end) -- (a ticker passes itself)
     end
   elseif e == "OWNED_AUCTIONS_UPDATED" then
     readOwned()
   elseif e == "AUCTION_HOUSE_AUCTION_CREATED" then
     -- our own auctions again: readOwned gives the new post its auctionID by item and price (the event comes before the
     -- post is logged, so the ID cannot go to the post here)
-    if C_Timer and C_Timer.After then C_Timer.After(2, queryOwned) end
+    if C_Timer and C_Timer.After then C_Timer.After(2, function() queryOwned(true) end) end
   elseif e == "AUCTION_HOUSE_CLOSED" then
     ahOpen = false
     if ownedTicker then ownedTicker:Cancel(); ownedTicker = nil end

@@ -302,8 +302,13 @@ local function updateButtons()
   -- the one button (AHDeals.lua NS.MainLabel): Buy the next deal, "..." while buying, Sweeping, Sweep
   local text, on
   if NS.MainLabel then text, on = NS.MainLabel(chain ~= nil, ahOpen and current() ~= nil) end
-  ui.sweep:SetText(text or (chain and "Sweeping..." or "Sweep"))
-  ui.sweep:SetEnabled(on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false)
+  text = text or (chain and "Sweeping..." or "Sweep")
+  on = on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false
+  ui.sweep:SetText(text)
+  ui.sweep:SetEnabled(on)
+  -- (in db.ahLog when it changes - 8.12.2026, the owner: "it greys now and then while I idle")
+  local s = (on and "1:" or "0:") .. text
+  if s ~= ui.btnWas then ui.btnWas = s; if NS.AHNote then NS.AHNote("BTN", s) end end
   ui.all:SetText(chain and chain.all and "Stop" or "Sweep all")
   ui.all:SetEnabled(ahOpen and (chain ~= nil or current() ~= nil) or false)
 end
@@ -522,6 +527,7 @@ end
 -- a new search: the list keeps the deals of other searches not bought or gone yet (greyed), the newest on top
 local function begin(name, sfx)
   queue, inflight = {}, nil
+  if NS.StopRefresh then NS.StopRefresh() end -- (the sweep's last look-ups: a new search lets them go anyway)
   -- a search of the player's own ends the sweep's run (not the answer to its last search, come late)
   if chain and chain.now ~= name and chain.last ~= name then chain = nil end
   -- (the timing - db.searchTimes: wait = before each look-up, net / netTO = its answer / the time-outs, cpuRows /
@@ -688,7 +694,11 @@ local function endChain(text)
   local ch = chain
   chain = nil
   if text then NS.SetStatus(text) else updateUI() end
+  -- its last step: the deals of the earlier suffixes looked up again, so that their first click buys (AHDeals.lua)
+  if ch and ahOpen and NS.RefreshDeals then NS.RefreshDeals() end
 end
+-- a search, the sweep or the player buying (AHDeals.lua NS.RefreshDeals waits for them)
+NS.SweepBusy = function() return running() or chain ~= nil or busy() end
 
 -- the next search of the sweep, once the last is over (four times a second while it runs)
 local function chainStep()
