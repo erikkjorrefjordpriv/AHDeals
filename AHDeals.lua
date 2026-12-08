@@ -1491,7 +1491,7 @@ local function valueOf(g, key)
     g.ix and string.format("%.2f", g.ix) or "", conf, n, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], cnt[8],
     latest,
     cap and tostring(math.floor(cap + 0.5)) or "", capN or "", capBy or "", apiSpread and string.format("%.2f", apiSpread) or "")
-  return math.exp(lv), how, info
+  return math.exp(lv), how, info, obs -- (obs: { log price, weight, source } - what the tooltip shows it is made of)
 end
 
 -- a group for a key the scan did not have (from a search): what the game and the history know of it, no auctions
@@ -1860,6 +1860,25 @@ NS.Value = function(key, id, name, quality, tex, noCache)
   v = math.floor(v * x + 0.5) -- (what it sells for - see VALUE_X)
   -- before 3.12.2026 the info was "how|index": made by the old rules, which kept only what they were fairly sure of
   return v, info:match("^(%a*)"), info:match("^%a*|[^|]*|(%a+)") or "mid", info, x
+end
+-- what a key's value is made of, for the tooltip (8.12.2026): worked out again (not kept) - by source (valueOf's: own,
+-- api, sold, hist, prior, unsold, alt, fam, base) { share = of the weight, price = what it says }; nil when not known
+NS.ValueSources = function(key, id, name, quality)
+  local rk = realmKey()
+  local today = math.floor(time() / 86400)
+  local g = ghostGroup(key, id, name, quality, nil, today, db.hist[rk] or {})
+  worthOf(key, g, { suffixes = db.suffix[rk] or {}, sales = db.sales[rk] or { key = {}, seg = {} }, today = today })
+  local _, _, _, obs = valueOf(g, key)
+  if type(obs) ~= "table" or #obs == 0 then return nil end
+  local tot, w, s, out = 0, {}, {}, {}
+  for _, o in ipairs(obs) do
+    tot, w[o[3]], s[o[3]] = tot + o[2], (w[o[3]] or 0) + o[2], (s[o[3]] or 0) + o[2] * o[1]
+  end
+  if tot <= 0 then return nil end
+  for src, ww in pairs(w) do
+    if ww > 0 then out[src] = { share = ww / tot, price = math.exp(s[src] / ww) } end
+  end
+  return out
 end
 -- what the price list is multiplied by for a key (VALUE_X): its segment's (Prices.lua vx - the narrowest of kind|slot|
 -- level band, kind|band, band), else all of it (PRM.VALUE_X); kept by key
@@ -3127,49 +3146,129 @@ function NS.OddsColor(p)
   return 0.95 - 1.4 * (t - 0.5), 0.82 + 0.1 * (t - 0.5), 0.2 + 0.2 * (t - 0.5)
 end
 
--- the price list's lines of a tooltip (the Deals and the Sell page): the value, where it has it from, how sure it is,
--- the alternatives (valueOf's info; how: the old price list's source letter)
-function NS.ValueLines(worth, info, how, o)
-  GameTooltip:AddDoubleLine("Worth (price list)", worth and money(worth) or "not known", 1, 0.82, 0, 1, 1, 1)
-  local _, _, conf, n, spread, cnt, latest, cap, capN, capBy =
-    tostring(info or ""):match("^(%a*)|([^|]*)|(%a+)|([%d.]+)|([%d.]+)|([%d/]+)|(%d+)|?(%d*)|?(%d*)|?([^|]*)")
-  if conf then
-    local c = {}
-    for x in cnt:gmatch("%d+") do c[#c + 1] = x end
-    local parts = {}
-    for i, what in ipairs({ "own sales", "own unsold", "API sales", "scan sales", "scans", "API unsold", "other-suffix sales",
-      "shared-list sales" }) do
-      local k = tonumber(c[i]) or 0
-      if k > 0 then parts[#parts + 1] = k .. " " .. (k == 1 and what:gsub("s$", "") or what) end
+-- The tooltip's lines on the value (the Deals and the Sell page - 8.12.2026, cleaned up): the worth, what it is made of
+-- (each source's share of the weight, x its segment's VALUE_X), then one line per source - what it sold for (lowest -
+-- highest, the median in brackets), how many and over how long. o: what NS.SellOdds is asked, and key, id, link.
+do
+  local SRC_NAME = { api = "API", own = "own", sold = "scan sales", hist = "asks", prior = "model", unsold = "API unsold",
+    alt = "alternatives", fam = "other suffixes", base = "shared list" }
+  local SURE = { high = "sure", mid = "fair", low = "guess" }
+  local shown -- lines added
+  local function span(t)
+    local n = #t
+    if n == 0 then return "?" end
+    table.sort(t)
+    if n == 1 then return money(t[1]) end
+    local med = n % 2 == 1 and t[(n + 1) / 2] or (t[n / 2] + t[n / 2 + 1]) / 2
+    return money(t[1]) .. " - " .. money(t[n]) .. "  (" .. money(med) .. ")"
+  end
+  local function line(left, right)
+    GameTooltip:AddDoubleLine(left, right, 1, 0.82, 0, 1, 1, 1)
+    shown = shown + 1
+  end
+  local function counts(sold, unsold)
+    return "(" .. sold .. " sold" .. (unsold > 0 and (", " .. unsold .. " unsold") or "") .. ")"
+  end
+
+  function NS.ValueLines(worth, info, how, o)
+    o, shown = o or {}, 0
+    local key = o.key
+    local rk = realmKey()
+    local _, _, conf, _, _, _, _, cap, capN =
+      tostring(info or ""):match("^(%a*)|([^|]*)|(%a+)|([%d.]+)|([%d.]+)|([%d/]+)|(%d+)|?(%d*)|?(%d*)")
+    GameTooltip:AddDoubleLine("Worth" .. (SURE[conf or ""] and (" (" .. SURE[conf] .. ")") or ""),
+      worth and money(worth) or "not known", 1, 0.82, 0, 1, 1, 1)
+    if not conf then -- the price list from before 3.12.2026 (worked out again at the next scan)
+      local HOW = { h = "earlier scans", s = "scan sales", x = "its suffix" }
+      if how and worth then GameTooltip:AddLine("from " .. (HOW[how] or "?") .. " (old price list)", 0.6, 0.6, 0.6) end
+      return
     end
-    if #parts == 0 then parts[1] = "its suffix only" end
-    GameTooltip:AddDoubleLine("From", table.concat(parts, ", "), 1, 0.82, 0, 1, 1, 1)
-    local age = time() - (tonumber(latest) or 0)
-    local ago = (tonumber(latest) or 0) == 0 and "" or age < 7200 and string.format(", latest %d min ago", age / 60)
-      or age < 172800 and string.format(", latest %d h ago", age / 3600) or string.format(", latest %d days ago", age / 86400)
-    -- o: what NS.SellOdds is asked (a price, the copies, the cheapest other, the hours) - by default at the worth
-    o = o or {}
-    local odds, sales = NS.SellOdds(info, o)
-    if odds then
-      local copies = o.copies
-      local day = NS.DayOdds(odds, o.hours or 24)
-      GameTooltip:AddDoubleLine("Sells within a day", string.format("%d%% (%d h posts, %d%% each; %d sale%s seen, %s other%s out)%s",
-        math.floor(day * 100 + 0.5), o.hours or 24, math.floor(odds * 100 + 0.5), sales, sales == 1 and "" or "s",
-        copies and tostring(copies) or "?", copies == 1 and "" or "s", ago), 1, 0.82, 0, NS.OddsColor(day))
+    -- what it is made of: the share of each source
+    local sh
+    if key and NS.ValueSources then
+      local name, quality
+      if o.link and GetItemInfo then
+        local n, _, q = GetItemInfo(o.link)
+        name, quality = n, q
+      end
+      local ok, r = pcall(NS.ValueSources, key, o.id or tonumber(tostring(key):match("^(%d+)")), name, quality)
+      sh = ok and r or nil
     end
+    if sh then
+      local list, parts = {}, {}
+      for src, s in pairs(sh) do list[#list + 1] = { src, s.share } end
+      table.sort(list, function(a, b) return a[2] > b[2] end)
+      for _, x in ipairs(list) do
+        if x[2] >= 0.02 then parts[#parts + 1] = string.format("%d%% %s", math.floor(x[2] * 100 + 0.5), SRC_NAME[x[1]] or x[1]) end
+      end
+      local x = o.x or (NS.ValueX and NS.ValueX(key))
+      if #parts > 0 then
+        GameTooltip:AddLine(table.concat(parts, " + ") .. (x and string.format(", x%.2f", x) or ""), 0.6, 0.6, 0.6)
+      end
+    end
+    local function uses(src) return not sh or sh[src] ~= nil end
+    -- the API: the last 48 h (Prices.lua recent: the newest 10 sold), then the price list (30 days, the newest weigh most)
+    local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
+    if P and key then
+      local rec = type(P.recent) == "table" and P.recent[key]
+      local ns, ne, _, sp, ep = tostring(rec or ""):match("^(%d+)|(%d+)|(%d+)|([%d,]*)|([%d,]*)$")
+      ns, ne = tonumber(ns) or 0, tonumber(ne) or 0
+      if ns + ne > 0 then
+        local sold, gone = {}, {}
+        for v in sp:gmatch("%d+") do sold[#sold + 1] = tonumber(v) end
+        for v in ep:gmatch("%d+") do gone[#gone + 1] = tonumber(v) end
+        line("API 48 h " .. counts(ns, ne), ns > 0 and span(sold) or ("unsold at " .. span(gone)))
+      end
+      local f = {}
+      for v in (tostring(P.keys[key] or "") .. "|"):gmatch("([^|]*)|") do f[#f + 1] = v end
+      local ap, an, up, un = tonumber(f[1]), tonumber(f[4]) or 0, tonumber(f[6]), tonumber(f[8]) or 0
+      local days = P.t and P.since and math.max(1, math.floor((P.t - P.since) / 86400 + 0.5)) or 30
+      if ap or up then
+        line("API " .. days .. " d " .. counts(an, un), ap and money(ap) or ("unsold from " .. money(up)))
+      end
+      local fp, fn = tonumber(f[12]), tonumber(f[14]) or 0
+      if fp and uses("fam") then line("Other suffixes (" .. fn .. " sold)", money(fp)) end
+    end
+    -- our own (the mails: sold, and ran out at the price posted)
+    local own = key and ownSales(rk)[key]
+    if type(own) == "table" and #own > 0 then
+      local sold, gone, oldest = {}, {}, time()
+      for _, x in ipairs(own) do
+        if x[3] == "S" then sold[#sold + 1] = x[1] else gone[#gone + 1] = x[1] end
+        if x[2] < oldest then oldest = x[2] end
+      end
+      local d = math.max(1, math.ceil((time() - oldest) / 86400))
+      line("Own " .. d .. " d " .. counts(#sold, #gone), #sold > 0 and span(sold) or ("unsold at " .. span(gone)))
+    end
+    -- the scans: each day's asking price (used while fresh)
+    local hl = key and type(db.hist) == "table" and type(db.hist[rk]) == "table" and db.hist[rk][key]
+    if type(hl) == "table" and #hl > 0 and uses("hist") then
+      local t = {}
+      for i = 1, #hl do t[i] = tonumber(hl[i]) or 0 end
+      line("Asks (" .. #t .. " scans)", span(t))
+    end
+    if sh and sh.sold then line("Scan sales", money(sh.sold.price)) end
+    -- the shared price list (no Prices.lua)
+    local B = not P and key and type(AHDealsBase) == "table" and type(AHDealsBase.keys) == "table" and AHDealsBase.keys[key]
+    if B then
+      local bv, bn = tostring(B):match("^(%d+)|?(%d*)")
+      if tonumber(bv) then line("Shared list (" .. (tonumber(bn) or 0) .. " sold)", money(tonumber(bv))) end
+    end
+    if sh and sh.prior then line("Model (its suffix)", money(sh.prior.price)) end
     cap = tonumber(cap)
-    if cap and cap > 0 then
-      -- what other gear of its kind sells it down to: the auction (or steady price) that set it, and its name
-      local id = capBy and tonumber(capBy:match("^(%d+):"))
-      local by = id and ((C_Item and C_Item.GetItemNameByID and C_Item.GetItemNameByID(id)) or (GetItemInfo and GetItemInfo(id)))
-      local sfx = by and NS.SuffixName(capBy)
-      if by and sfx then by = by .. " " .. sfx end
-      GameTooltip:AddDoubleLine("Alternatives", string.format("about %s (%d like it%s)", money(cap), tonumber(capN) or 0,
-        by and (", " .. by) or ""), 1, 0.82, 0, 1, 1, 1)
-    end
-  elseif how and worth then -- the price list from before 3.12.2026 (worked out again at the next scan)
-    local HOW = { h = "earlier scans", s = "scan sales", x = "its suffix" }
-    GameTooltip:AddDoubleLine("From", (HOW[how] or "?") .. " (old price list)", 1, 0.82, 0, 1, 1, 1)
+    if cap and cap > 0 and uses("alt") then line("Alternatives (" .. (tonumber(capN) or 0) .. " like it)", "about " .. money(cap)) end
+    if shown == 0 then GameTooltip:AddLine("from its suffix only", 0.6, 0.6, 0.6) end
+  end
+
+  -- how likely it sells within a day at o.price (posted again as it runs out)
+  function NS.OddsLine(info, o)
+    o = o or {}
+    local odds = NS.SellOdds(info, o)
+    if not odds then return end
+    local day = NS.DayOdds(odds, o.hours or 24)
+    GameTooltip:AddDoubleLine("Sells within a day", string.format("%d%%  (%d h posts%s)", math.floor(day * 100 + 0.5),
+      o.hours or 24, o.copies and (", " .. o.copies .. " other" .. (o.copies == 1 and "" or "s") .. " out") or ""),
+      1, 0.82, 0, NS.OddsColor(day))
   end
 end
 
@@ -3186,12 +3285,28 @@ local function rowTooltip(self)
   GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
   if r.g.link then GameTooltip:SetHyperlink(r.g.link) else GameTooltip:AddLine(dealName(r) or "?") end
   GameTooltip:AddLine(" ")
-  NS.ValueLines(r.worth, r.info, r.how, dealOdds(r))
-  if r.next and r.sell < r.worth then
-    GameTooltip:AddDoubleLine("Sell price", "just under the next one (" .. money(r.next) .. ")", 1, 0.82, 0, 1, 1, 1)
+  local o = dealOdds(r)
+  o.link, o.id = r.g.link, r.g.id
+  local vendor = r.kind == "vendor"
+  if not vendor then
+    NS.ValueLines(r.worth, r.info, r.how, o)
+    GameTooltip:AddLine(" ")
   end
-  GameTooltip:AddDoubleLine("To buy", string.format("%d for %s, profit %s", r.qty, money(r.cost), money(r.profit)), 1, 0.82, 0, 1, 1, 1)
-  GameTooltip:AddLine("Click: its auctions in the auction house. Shift-click: link in the chat", 0.6, 0.6, 0.6)
+  GameTooltip:AddDoubleLine("Buy " .. (r.qty or 1), money(r.cost or 0), 1, 0.82, 0, 1, 1, 1)
+  local each = (r.qty or 1) > 1 and " each" or ""
+  if r.sell then
+    if vendor then GameTooltip:AddDoubleLine("Sell to a vendor", money(r.sell) .. each, 1, 0.82, 0, 1, 1, 1)
+    else
+      GameTooltip:AddDoubleLine("Sell at", money(r.sell) .. each
+        .. (r.next and r.sell < (r.worth or 0) and ("  (under " .. money(r.next) .. ")") or ""), 1, 0.82, 0, 1, 1, 1)
+      NS.OddsLine(r.info, o)
+    end
+  end
+  local p = r.profit or 0
+  GameTooltip:AddDoubleLine("Profit", (p < 0 and "-" or "+") .. moneyPlain(math.abs(p))
+    .. (r.roi and string.format("  (%d%%)", math.floor(r.roi * 100 + 0.5)) or ""),
+    1, 0.82, 0, p < 0 and 1 or 0.3, p < 0 and 0.3 or 1, 0.3)
+  GameTooltip:AddLine("Click: its auctions.  Shift-click: link in the chat.", 0.5, 0.5, 0.5)
   GameTooltip:Show()
 end
 

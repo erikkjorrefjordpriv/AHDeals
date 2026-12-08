@@ -683,36 +683,51 @@ local function info(st)
   return ""
 end
 
+-- the row's tooltip (8.12.2026, cleaned up): the worth and its sources (NS.ValueLines), then the post - the lowest
+-- listed, our price, how likely it sells, what it makes us - and our posts of it before
 local function rowTooltip(self)
   local it = self.it
   if not it then return end
   local st = it.st
+  local function line(l, r, rr, rg, rb) GameTooltip:AddDoubleLine(l, r, 1, 0.82, 0, rr or 1, rg or 1, rb or 1) end
   GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
   GameTooltip:SetHyperlink(it.link)
   GameTooltip:AddLine(" ")
-  if NS.ValueLines then NS.ValueLines(st.worth, st.info, nil, sellAsk(st)) end
-  if st.liveT then GameTooltip:AddDoubleLine("Lowest on the auction house", st.live and money(st.live) or "none listed", 1, 0.82, 0, 1, 1, 1) end
-  local target = NS.SellPrice(it.key)
-  if target then GameTooltip:AddDoubleLine("Planned when bought", money(target), 1, 0.82, 0, 1, 1, 1) end
-  if st.price then GameTooltip:AddDoubleLine("Posted for (each)", money(st.price), 0.3, 1, 0.3, 1, 1, 1) end
-  if st.status == "buy" then
-    GameTooltip:AddLine(string.format("Cheaper ones that are deals too: Post next buys %d (up to %s each) first, then posts yours.",
-      st.buyN or 1, money(st.buyR and st.buyR.hi or 0)), 1, 0.82, 0, true)
-    if st.buyNote then GameTooltip:AddLine("Then: " .. st.buyNote, 1, 0.3, 0.3, true) end
-  elseif st.note then GameTooltip:AddLine(st.note, 1, 0.3, 0.3, true) end
-  local h = st.hist
-  if h then
-    GameTooltip:AddLine(string.format("Posted by you %d x: %d sold, %d expired%s.", h.P, h.S, h.E,
-      h.since > 0 and (" - " .. h.since .. " ran out since the last sale") or ""), 1, h.since > 0 and 0.5 or 0.82, 0.3, true)
+  local o = sellAsk(st)
+  o.link, o.id = it.link, st.id
+  if NS.ValueLines then
+    NS.ValueLines(st.worth, st.info, nil, o)
+    GameTooltip:AddLine(" ")
   end
+  if st.liveT then
+    line("Lowest listed", st.live and (money(st.live) .. (st.liveN and ("  (" .. st.liveN .. " out)") or "")) or "none")
+  end
+  local target = NS.SellPrice(it.key)
+  if st.price then
+    line("Post at", money(st.price) .. (target and target ~= st.price and ("  (planned " .. money(target) .. ")") or ""))
+    if NS.OddsLine then NS.OddsLine(st.info, o) end
+  elseif target then line("Planned when bought", money(target)) end
   local f = NS.FlipSoFar and NS.FlipSoFar(it.key, st.price, st.vendor)
   if f then
-    GameTooltip:AddLine(string.format("Bought for %s; %d ran out since (deposits %s)%s.", money(f.paid), f.fails, money(f.lost),
-      f.net and (f.net >= 0 and ", at this price it makes " .. money(f.net) or ", at this price it loses " .. money(-f.net)) or ""),
-      1, f.net and f.net < 2 * f.dep and 0.3 or 0.82, 0.3, true)
+    line("Bought for", money(f.paid) .. (f.fails > 0 and string.format("  (+%s deposits)", money(f.lost)) or ""))
+    if f.net then
+      local bad = f.net < 2 * f.dep
+      line("Profit", (f.net < 0 and "-" or "+") .. money(math.abs(f.net)), bad and 1 or 0.3, bad and 0.3 or 1, 0.3)
+    end
+  elseif st.price then line("You get", money(0.95 * st.price) .. "  (after the cut)") end
+  local h = st.hist
+  if h and (h.P or 0) > 0 then
+    local warn = (h.since or 0) > 0
+    line("Your posts", string.format("%d: %d sold, %d expired%s", h.P, h.S or 0, h.E or 0,
+      warn and (", " .. h.since .. " in a row") or ""), 1, warn and 0.5 or 1, warn and 0.3 or 1)
   end
-  if st.vendor and st.vendor > 0 then GameTooltip:AddDoubleLine("A vendor pays", money(st.vendor), 1, 0.82, 0, 1, 1, 1) end
-  GameTooltip:AddLine("Click: its auctions in the auction house, and its price in the boxes below.", 0.6, 0.6, 0.6)
+  if st.vendor and st.vendor > 0 then line("Vendor", money(st.vendor)) end
+  if st.status == "buy" then
+    GameTooltip:AddLine(string.format("Post next buys %d cheaper deal%s first (up to %s each).", st.buyN or 1,
+      (st.buyN or 1) == 1 and "" or "s", money(st.buyR and st.buyR.hi or 0)), 1, 0.82, 0, true)
+    if st.buyNote then GameTooltip:AddLine("Then: " .. st.buyNote, 1, 0.3, 0.3, true) end
+  elseif st.note then GameTooltip:AddLine(st.note, 1, 0.3, 0.3, true) end
+  GameTooltip:AddLine("Click: its auctions, and its price in the boxes below.", 0.5, 0.5, 0.5)
   GameTooltip:Show()
 end
 
