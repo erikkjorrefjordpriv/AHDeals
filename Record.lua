@@ -125,6 +125,9 @@ end
 do
   local AH_KEEP = 30000 -- (8.12.2026: 15000 -> 30000 - about an hour of sweeping, kept only at a /reload or logout)
   local tag -- ours: { who, ready, t } named in the frame it is sent in
+  -- a message the game sends on its own (SENT with no call of a C_AuctionHouse function in its frame - after a purchase,
+  -- 0.6-0.8 s after it): NS.gameSentT (8.12.2026, Search.lua busy - the sweep waits for it after a purchase)
+  local callT
   local free -- the throttle as last seen (nil: not watched)
   local function ready()
     local f = A and A.IsThrottledMessageSystemReady
@@ -167,6 +170,7 @@ do
       "QueryOwnedAuctions", "QueryBids", "CancelAuction", "ReplicateItems", "SearchForFavorites" }) do
       if type(A[name]) == "function" then
         hooksecurefunc(A, name, function(a1)
+          callT = GetTime()
           local who, r = "other", nil
           if tag and tag.t == GetTime() then who, r = tag.who, tag.ready end
           tag = nil
@@ -199,6 +203,11 @@ do
     local who = a1
     if type(a1) == "table" then who = a1.itemID end
     ahLine(EV[e], type(who) == "number" and who or nil, ready(), type(a1) == "table" and ikText(a1) or nil)
+    if e == "AUCTION_HOUSE_THROTTLED_MESSAGE_SENT" then
+      -- (the event comes inside the call, before its hook: told apart the next frame)
+      local t = GetTime()
+      C_Timer.After(0, function() if callT ~= t then NS.gameSentT = t end end)
+    end
     if e == "AUCTION_HOUSE_SHOW" then watch:Show()
     elseif e == "AUCTION_HOUSE_CLOSED" then watch:Hide(); free = nil end
   end)

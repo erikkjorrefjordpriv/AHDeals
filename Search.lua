@@ -93,12 +93,16 @@ local READY_HOLD, HOVER_MAX = 4, 3
 -- ~1.2 s: a search sent just before it got no answer ("of the Prophet: the auction house did not answer", sent 0.7 s
 -- after the sweep's last deal was bought - BUY_HOLD held only while more deals were left). Nothing is sent for
 -- BID_SETTLE s after a purchase (NS.lastBidT, the hooks by SendBrowseQuery's below), deals left or not.
-local BID_SETTLE = 1.6
+-- 8.12.2026 (42 purchases: the game's message 0.6-0.8 s after 40, its READY 1.1-1.3 s; ours went at 1.6-1.8 s): until
+-- the game's own message after the purchase is sent (Record.lua NS.gameSentT, BID_GAME s after it at the earliest - not
+-- an earlier purchase's), BID_SETTLE s at most; then the throttle's READY (each sender waits for it) - ~1.15 s.
+local BID_SETTLE, BID_GAME = 2.0, 0.45
 local dealT -- GetTime() of the last deal found
 -- why the sweep waits now (nil: it does not): buying, settle, click, ready, hover, deal
 local function holdReason()
   if NS.IsBuying and NS.IsBuying() then return "buying" end
-  if NS.lastBidT and GetTime() - NS.lastBidT < BID_SETTLE then return "settle" end
+  if NS.lastBidT and GetTime() - NS.lastBidT < BID_SETTLE
+    and not (NS.gameSentT and NS.gameSentT >= NS.lastBidT + BID_GAME) then return "settle" end
   if not (NS.NextDeal and NS.NextDeal()) then return nil end
   local now = GetTime()
   if NS.lastBuyClick and now - NS.lastBuyClick < BUY_HOLD then return "click" end
