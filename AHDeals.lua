@@ -1316,7 +1316,8 @@ end
 --         x F_UNSOLD 0.85 (3.12.2026: those were asked 1.16-1.25 x what the same key sold for), W_UNSOLD 0.3 each;
 --         only pulls it down (or stands alone when nothing else knows the key)
 --   fam   the item's sales with its other suffixes (Prices.lua: each moved by how its suffix sells against the others)
---         x F_API, W_FAM 0.25 per sale (FAM_MAXW sales' worth at most), HALF_API; not counted as the key's own sales
+--         x F_API, W_FAM 0.25 per sale (FAM_MAXW sales' worth at most), HALF_API; not counted as the key's own sales;
+--         left out when the prior is the suffix model from sales (it has the item's effect)
 --   prior the suffix model from sales (Prices.lua sfx2, x F_API), else the scans' (base x index x SFX_SAFE) or the
 --         sales of its segment (x SFX_SAFE_SOLD) - W_PRIOR 0.5, not
 --         counted as evidence
@@ -1374,7 +1375,9 @@ local function valueOf(g, key)
     -- pricing.py families - 5.12.2026: one 150g "sale" made 26g of an item that sold for 1g30-4g60 with every other suffix)
     local fp, fw = tonumber(f[12]), tonumber(f[13])
     if fp and fw then
-      add("fam", fp * PRM.F_API, PRM.W_FAM * math.min(fw, PRM.FAM_MAXW) * age)
+      -- (not beside the suffix model from sales: it has the item's effect already - 8.12.2026 vfacit, keys with 3-8 ended
+      -- auctions: median miss 0.184 -> 0.152, 1-2 sold 0.276 -> 0.258; W_PRIOR 0.5 measured best of 0.25-4)
+      if not g.model2 then add("fam", fp * PRM.F_API, PRM.W_FAM * math.min(fw, PRM.FAM_MAXW) * age) end
       cnt[7] = tonumber(f[14]) or 0
     end
   end
