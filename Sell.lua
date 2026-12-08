@@ -912,6 +912,11 @@ local function build(win)
 
   page.post = button("Post next", 120, postNext)
   page.post:SetHeight(26); page.post:SetPoint("BOTTOMRIGHT", -10, 28)
+  -- at the press, not the release (8.12.2026, the owner: "worth a try" - 330 posts in a row: 813 ms apart, 702 of them
+  -- the throttle, ~110 ms from it free to the next click; a press comes a little before its release). The key binding
+  -- (Bindings.xml) runs at the press already.
+  page.post:RegisterForClicks("LeftButtonDown")
+  page.postSel:RegisterForClicks("LeftButtonDown")
   page.post:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Posts the green row - one auction a click.", 1, 1, 1, true)
