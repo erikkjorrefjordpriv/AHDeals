@@ -3147,20 +3147,24 @@ function NS.OddsColor(p)
 end
 
 -- The tooltip's lines on the value (the Deals and the Sell page - 8.12.2026, cleaned up): the worth, what it is made of
--- (each source's share of the weight, x its segment's VALUE_X), then one line per source - what it sold for (lowest -
--- highest, the median in brackets), how many and over how long. o: what NS.SellOdds is asked, and key, id, link.
+-- (each source's share of the weight, x its segment's VALUE_X), then one line per source - what it sold for (p25 -
+-- p75, the median in brackets), how many and over how long. o: what NS.SellOdds is asked, and key, id, link.
 do
   local SRC_NAME = { api = "API", own = "own", sold = "scan sales", hist = "asks", prior = "model", unsold = "API unsold",
     alt = "alternatives", fam = "other suffixes", base = "shared list" }
   local SURE = { high = "sure", mid = "fair", low = "guess" }
   local shown -- lines added
+  local function quart(lo, med, hi)
+    if not lo or not hi or lo >= hi then return money(med) end
+    return money(lo) .. " - " .. money(hi) .. "  (" .. money(med) .. ")"
+  end
+  -- p25 - p75 (median); the quartiles by nearest rank (as pricing.py's, unweighted)
   local function span(t)
     local n = #t
     if n == 0 then return "?" end
     table.sort(t)
-    if n == 1 then return money(t[1]) end
     local med = n % 2 == 1 and t[(n + 1) / 2] or (t[n / 2] + t[n / 2 + 1]) / 2
-    return money(t[1]) .. " - " .. money(t[n]) .. "  (" .. money(med) .. ")"
+    return quart(t[math.max(1, math.ceil(0.25 * n))], med, t[math.max(1, math.ceil(0.75 * n))])
   end
   local function line(left, right)
     GameTooltip:AddDoubleLine(left, right, 1, 0.82, 0, 1, 1, 1)
@@ -3221,11 +3225,10 @@ do
       end
       local f = {}
       for v in (tostring(P.keys[key] or "") .. "|"):gmatch("([^|]*)|") do f[#f + 1] = v end
-      local ap, an, up, un = tonumber(f[1]), tonumber(f[4]) or 0, tonumber(f[6]), tonumber(f[8]) or 0
+      -- (weighted: a sale's weight halves each week back - the median is the price list's; shown only with sales)
+      local ap, an, un = tonumber(f[1]), tonumber(f[4]) or 0, tonumber(f[8]) or 0
       local days = P.t and P.since and math.max(1, math.floor((P.t - P.since) / 86400 + 0.5)) or 30
-      if ap or up then
-        line("API " .. days .. " d " .. counts(an, un), ap and money(ap) or ("unsold from " .. money(up)))
-      end
+      if ap then line("API " .. days .. " d " .. counts(an, un), quart(tonumber(f[15]), ap, tonumber(f[16]))) end
       local fp, fn = tonumber(f[12]), tonumber(f[14]) or 0
       if fp and uses("fam") then line("Other suffixes (" .. fn .. " sold)", money(fp)) end
     end
