@@ -558,6 +558,14 @@ local function sellAsk(st)
     hours = st.hours or HOURS[db.duration or 2] or 24, x = NS.ValueX and NS.ValueX(st.key, st.id), key = st.key }
 end
 
+-- the flip so far (NS.FlipSoFar - 8.12.2026): red when selling at the price leaves less than 2 deposits over what it cost
+-- us (bought + the deposits of ours that ran out) - two more failures and it is a loss
+local function flipNote(st)
+  local f = NS.FlipSoFar and st.price and NS.FlipSoFar(st.key, st.price, st.vendor)
+  if not (f and f.net and f.dep > 0) or f.net >= 2 * f.dep then return "" end
+  return f.net < 0 and (" |cffff4040loss " .. money(-f.net) .. "|r") or " |cffff4040near a loss|r"
+end
+
 local function info(st)
   if st.status == "posting" then return "posting..." end
   if st.status == "searching" then return "|cffa0a0a0looking up the price...|r" end
@@ -567,6 +575,7 @@ local function info(st)
       .. (st.checked and "|cff40ff40" or "|cff808080") .. (st.src or "") .. "|r"
       .. (st.odds and string.format(" |cffa0a0a0%d%% in %d h|r", math.floor(st.odds * 100 + 0.5), st.hours or 24) or "")
       .. (st.hist and st.hist.since > 0 and string.format(" |cffff8040(unsold %dx)|r", st.hist.since) or "")
+      .. flipNote(st)
   end
   if st.prov then return "|cff808080" .. st.src .. (st.checked and ahOpen and " - looking it up soon" or "") .. "|r" end
   if st.checked then return ahOpen and "|cffa0a0a0waiting...|r" or "" end
@@ -590,6 +599,12 @@ local function rowTooltip(self)
   if h then
     GameTooltip:AddLine(string.format("Posted by you %d x: %d sold, %d expired%s.", h.P, h.S, h.E,
       h.since > 0 and (" - " .. h.since .. " ran out since the last sale") or ""), 1, h.since > 0 and 0.5 or 0.82, 0.3, true)
+  end
+  local f = NS.FlipSoFar and NS.FlipSoFar(it.key, st.price, st.vendor)
+  if f then
+    GameTooltip:AddLine(string.format("Bought for %s; %d ran out since (deposits %s)%s.", money(f.paid), f.fails, money(f.lost),
+      f.net and (f.net >= 0 and ", at this price it makes " .. money(f.net) or ", at this price it loses " .. money(-f.net)) or ""),
+      1, f.net and f.net < 2 * f.dep and 0.3 or 0.82, 0.3, true)
   end
   if st.vendor and st.vendor > 0 then GameTooltip:AddDoubleLine("A vendor pays", money(st.vendor), 1, 0.82, 0, 1, 1, 1) end
   GameTooltip:AddLine("Click: its auctions in the auction house, and its price in the boxes below.", 0.6, 0.6, 0.6)

@@ -1304,7 +1304,8 @@ end
 -- prices are over it - the factors are the old safety margins), with a weight per observation that halves every HALF
 -- days; the value is the weighted mean in log scale:
 --   own   our own sales (the mail): just what we got                            W_OWN 1, HALF_OWN 14 days
---         our own that came back unsold: the price was too high                x F_OWNE 0.85, W_OWNE 0.5
+--         our own that came back unsold: the price was too high                x F_OWNE 0.85, W_OWNE 0.5 (only
+--         pulls it down, as the unsold - 8.12.2026)
 --   api   the market's sales in Blizzard's snapshots (Prices.lua, the private pricing.py)  x F_API 0.95 (gone is not sold),
 --         W_API 0.5 per sale, HALF_API 7
 --   sold  the market's sales seen in our scans - only from before the API's first snapshot (the same sales after it)
@@ -1343,10 +1344,11 @@ local function valueOf(g, key)
     sw, slw, by[src] = sw + w, slw + w * lp, (by[src] or 0) + w
   end
   local function decay(age, half) return 0.5 ^ (math.max(0, age) / (half * 86400)) end
+  local ownE = {}
   for _, o in ipairs(key and ownSales(rk)[key] or {}) do
     local d = decay(now - o[2], PRM.HALF_OWN)
     if o[3] == "S" then add("own", o[1], PRM.W_OWN * d); cnt[1] = cnt[1] + 1
-    else add("own", o[1] * PRM.F_OWNE, PRM.W_OWNE * d); cnt[2] = cnt[2] + 1 end
+    else ownE[#ownE + 1] = { o[1] * PRM.F_OWNE, PRM.W_OWNE * d }; cnt[2] = cnt[2] + 1 end
     if o[2] > latest then latest = o[2] end
   end
   local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
@@ -1431,6 +1433,11 @@ local function valueOf(g, key)
   elseif g.worth and g.worthBy == "sold" and g.soldBy ~= "item" then prior = g.worth * PRM.SFX_SAFE_SOLD
   elseif g.expected then prior = g.expected * PRM.SFX_SAFE end
   if prior then add("prior", prior, PRM.W_PRIOR) end
+  -- ours that ran out: a price it did not sell at - only pulls it down, as the unsold do (8.12.2026: one posted at
+  -- SELL_LIFT 1.2 x its worth that ran out put 1.02 x its worth in and raised it)
+  for _, o in ipairs(ownE) do
+    if sw <= 0 or slw / sw > math.log(o[1]) then add("own", o[1], o[2]) end
+  end
   -- the unsold and the alternatives only pull it down (a price it did not sell at, a cheaper choice for the buyer):
   -- weighed in when the rest says more than they do; the unsold stand in for it when nothing else knows the key
   if unsoldP and (sw <= 0 or slw / sw > math.log(unsoldP)) then add("unsold", unsoldP, unsoldW) end
@@ -2754,8 +2761,34 @@ local function recentOf(P, key)
   end
   return r or nil
 end
--- our mails of a key in the last 72 h, as sellmodel2.mail_events counts them: expired (E), and sold - X, or a mail S
--- with no X of the key in the 3 h before it (sold while the auction house was closed). Returns expired, sold.
+-- what a unit of a key has come to so far (8.12.2026, "do we lose money on reposts?"): paid = what the newest one we
+-- bought cost each, fails = ours that ran out since, lost = their deposits (24 h each: 3 x NS.Deposit8), net = 95 % of
+-- price less both, dep = one more deposit. nil when we did not buy it. (A median sold flip of ours cleared 7 deposits;
+-- after 3+ failures 24 % of them lost money.)
+local flipCache = {}
+function NS.FlipSoFar(key, price, vendor)
+  local L = type(db.log) == "table" and db.log[realmKey()]
+  if type(L) ~= "table" or not key then return nil end
+  if flipCache.n ~= #L or flipCache.last ~= L[#L] then
+    local map = {}
+    for _, e in ipairs(L) do
+      local k = e[3]
+      if k and e[1] == "B" then map[k] = { (tonumber(e[6]) or 0) / math.max(1, tonumber(e[5]) or 1), 0 }
+      elseif k and e[1] == "E" and map[k] then map[k][2] = map[k][2] + 1 end
+    end
+    flipCache = { n = #L, last = L[#L], map = map }
+  end
+  local f = flipCache.map[key]
+  if not f or f[1] <= 0 then return nil end
+  local d8 = NS.Deposit8(vendor)
+  local dep = d8 and 3 * d8 or 0
+  local lost = f[2] * dep
+  return { paid = f[1], fails = f[2], lost = lost, dep = dep, net = price and (0.95 * price - f[1] - lost) or nil }
+end
+
+-- our mails of a key, as sellmodel2 counts them (mail_events, Hist.mails): expired (E) since our last sale of it (7 days
+-- at most), and sold in the last 72 h - X, or a mail S with no X of the key in the 3 h before it (sold while the auction
+-- house was closed). Returns expired, sold.
 function NS.OurMails(key, now)
   now = now or time()
   local L = type(db.log) == "table" and db.log[realmKey()]
@@ -2763,8 +2796,10 @@ function NS.OurMails(key, now)
   local ck = #L .. ":" .. math.floor(now / 60)
   if mailCache.ck ~= ck then
     mailCache = { ck = ck }
+    -- E: the run since our last sale of it, 7 days back at most (8.12.2026 - sellmodel2 OWN_RUN; before: the E in the
+    -- last 72 h, which forgot a run's start: a 10th failure looked like a 3rd); X/S: the sales in the last 72 h
     local i = #L
-    while i > 1 and (tonumber(L[i - 1][2]) or 0) >= now - 75 * 3600 do i = i - 1 end
+    while i > 1 and (tonumber(L[i - 1][2]) or 0) >= now - 7 * 86400 - 3 * 3600 do i = i - 1 end
     local lastX = {}
     for j = i, #L do
       local e = L[j]
@@ -2773,11 +2808,13 @@ function NS.OurMails(key, now)
         local inWin = t >= now - 72 * 3600
         local c = mailCache[k] or { 0, 0 }
         if kind == "E" then
-          if inWin then c[1] = c[1] + 1 end
+          if t >= now - 7 * 86400 then c[1] = c[1] + 1 end
         elseif kind == "X" then
           lastX[k] = t
+          c[1] = 0
           if inWin then c[2] = c[2] + 1 end
         elseif kind == "S" and not (lastX[k] and t - lastX[k] <= 3 * 3600) then
+          c[1] = 0
           if inWin then c[2] = c[2] + 1 end
         end
         mailCache[k] = c
