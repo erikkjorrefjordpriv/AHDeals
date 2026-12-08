@@ -2592,14 +2592,26 @@ end
 NS.BuyClick = function(r) buyClick(r) end
 NS.BuyingRow = function() return buying and buying.r, buying and buying.step end
 
+-- whether a click on a deal's Buy button buys at once (8.12.2026, the owner: "show on each Buy button whether its look-up
+-- is done"): a green tick - the game holds its auctions (looked up after the last suffix search); a yellow ? - a suffix
+-- search let them go, the first click looks them up again, the next buys. Stacked goods: nothing (looked up each time).
+NS.ReadyMark = function(r)
+  local b, gen = buying, nil
+  if b and b.key == r.key and b.step == "ready" and not b.commodity then gen = b.gen
+  elseif r.list and r.list[1] and not (r.g and r.g.commodity) and not (b and b.key == r.key and b.commodity) then gen = r.gen
+  else return "" end
+  return (gen or 0) == (NS.BrowseGen or 0) and "|TInterface\\RaidFrame\\ReadyCheck-Ready:11:11|t "
+    or "|TInterface\\RaidFrame\\ReadyCheck-Waiting:11:11|t "
+end
+
 local function buyLabel(r)
   local b = buying
   if not (b and b.key == r.key) then
-    if r.list and r.list[1] and (r.left or r.qty) > 0 then return "Buy " .. moneyShort(r.list[1].price) end
+    if r.list and r.list[1] and (r.left or r.qty) > 0 then return NS.ReadyMark(r) .. "Buy " .. moneyShort(r.list[1].price) end
     return (r.bought or 0) > 0 and ("|cff40ff40Bought " .. r.bought .. "|r") or "|cffff5050None|r"
   end
   if BUY_BUSY[b.step] then return "..." end
-  if b.step == "ready" then return "Buy " .. moneyShort(b.commodity and b.expect or b.list[1].price) end
+  if b.step == "ready" then return NS.ReadyMark(r) .. "Buy " .. moneyShort(b.commodity and b.expect or b.list[1].price) end
   if b.step == "confirm" then return "OK " .. moneyShort(b.total) end
   if b.step == "done" then return "|cff40ff40Bought " .. b.bought .. "|r" end
   if b.step == "none" then return "|cffff5050None|r" end
@@ -2781,7 +2793,7 @@ NS.MainLabel = function(sweeping, canSweep)
     -- button when it goes free)
     local A = C_AuctionHouse
     local free = not (A and A.IsThrottledMessageSystemReady) or A.IsThrottledMessageSystemReady()
-    return "Buy " .. p .. (n > 1 and (" (" .. n .. ")") or ""), free and true or false
+    return NS.ReadyMark(r) .. "Buy " .. p .. (n > 1 and (" (" .. n .. ")") or ""), free and true or false
   end
   if sweeping then return "Sweeping...", false end
   return "Sweep", canSweep and true or false

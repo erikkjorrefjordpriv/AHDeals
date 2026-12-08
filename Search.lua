@@ -986,6 +986,8 @@ if hooksecurefunc and A and A.SendBrowseQuery then
   hooksecurefunc(A, "SendBrowseQuery", function(q)
     -- (each suffix search lets the game forget the auctions looked up before it: NS.BrowseGen - a deal's r.gen)
     NS.BrowseGen = (NS.BrowseGen or 0) + 1
+    -- (the Buy buttons' tick / ? - AHDeals.lua NS.ReadyMark: the deals looked up before are not ready any more)
+    if NS.Refresh then C_Timer.After(0, NS.Refresh) end
     asked = type(q) == "table" and type(q.searchString) == "string" and q.searchString:lower():match("^%s*(.-)%s*$") or ""
   end)
 end
