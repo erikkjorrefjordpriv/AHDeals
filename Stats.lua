@@ -15,10 +15,15 @@ local CUT = 0.05 -- the auction house's cut of a sale
 local MAIL_LIFE = 30 * 86400 -- an auction house mail runs out 30 days after it came (the log keeps when it runs out)
 local MAIL_DELAY = 3600 -- the gold of a sale comes an hour after it
 local LIST_ROWS = 7
--- the steps of the margin chart: a sale's profit (after the cut) against what its units cost
-local MARGIN = { { "loss", "Sold for less than it cost, after the cut" }, { "0-25%", "Profit up to a quarter of the cost" },
-  { "25-50%", "Profit a quarter to a half of the cost" }, { "50-100%", "Profit a half to all of the cost" },
-  { "100%+", "Profit more than the cost: sold for twice or more" } }
+-- the steps of the margin chart: a sale's profit (after the cut) against what its units cost, up to (not with) the
+-- third value. Picked from the log (8.12.2026, 1547 sales of bought items: the middle one +307 %, a quarter under
+-- +211 %, a quarter over +501 %): 1 / 3 / 32 / 40 / 20 / 5 % of the sales in these steps
+local MARGIN = { { "loss", "Sold for less than it cost, after the cut", 0 },
+  { "0-100", "Profit up to 100% of the cost (sold for up to 2 x what it cost)", 1 },
+  { "100-250", "Profit 100-250% of the cost (sold for 2-3.5 x what it cost)", 2.5 },
+  { "250-500", "Profit 250-500% of the cost (sold for 3.5-6 x what it cost)", 5 },
+  { "500-1k", "Profit 500-1000% of the cost (sold for 6-11 x what it cost)", 10 },
+  { "1k+", "Profit over 1000% of the cost (sold for 11 x or more what it cost)", math.huge } }
 
 local GREEN, RED, GOLD, BLUE, GREY = { 0.30, 0.78, 0.40 }, { 0.86, 0.32, 0.28 }, { 0.95, 0.75, 0.25 },
   { 0.35, 0.60, 0.92 }, { 0.62, 0.55, 0.78 }
@@ -195,7 +200,8 @@ local function summary(L, days)
   end
   local s = { cols = cols, days = days, sold = 0, back = 0, cost = 0, dep = 0, n = 0, free = 0, bought = 0, nb = 0,
               S = 0, E = 0, hours = {}, byBin = {}, items = {},
-              margin = { { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 }, { 0, 0 } }, mn = 0 }
+              margin = {}, mn = 0 }
+  for i = 1, #MARGIN do s.margin[i] = { 0, 0 } end
   local items, waits = s.items, {}
   local function item(name)
     local it = items[name]
@@ -212,8 +218,9 @@ local function summary(L, days)
       -- the margin of a sale whose units all have a cost: what it made after the cut over what it cost (the deposit
       -- comes back with a sale), in the steps of MARGIN
       if x[8] >= x[7] and x[4] > 0 then
-        local r = (x[2] - x[4]) / x[4]
-        local g = s.margin[r < 0 and 1 or r < 0.25 and 2 or r < 0.5 and 3 or r < 1 and 4 or 5]
+        local r, i = (x[2] - x[4]) / x[4], 1
+        while i < #MARGIN and r >= MARGIN[i][3] do i = i + 1 end
+        local g = s.margin[i]
         g[1], g[2], s.mn = g[1] + 1, g[2] + x[2] - x[4], s.mn + 1
       end
       local h = tonumber(date("%H", x[1])) or 0
@@ -602,7 +609,7 @@ local function refresh()
       end }
   end
   if p.mode == "margin" then
-    page.smallTitle:SetText("Margin of the sales")
+    page.smallTitle:SetText("Margin, % of cost")
     for i, m in ipairs(MARGIN) do
       local g = s.margin[i]
       small[i] = { v = s.mn > 0 and g[1] / s.mn * 100 or 0, text = g[1] > 0 and (pct(g[1], s.mn) .. "%") or "",
