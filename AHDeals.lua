@@ -101,7 +101,8 @@ local PRM = {
 -- (the sell model, the pace by hour, VALUE_X by segment, the sweep's scores); its values are a source in valueOf.
 if type(AHDealsPrices) ~= "table" and type(AHDealsBase) == "table" then
   local B = AHDealsBase
-  AHDealsPrices = { t = B.t, params = B.params, sell = B.sell, hours = B.hours, vx = B.vx, sweep = B.sweep, shared = true }
+  AHDealsPrices = { t = B.t, params = B.params, sell = B.sell, hours = B.hours, vx = B.vx, sweep = B.sweep, sfx2 = B.sfx2,
+    shared = true }
 end
 -- set from outside: Market.lua's params (tools/params.py), then Prices.lua's (the private pricing.py: the factors of the
 -- price list fitted to what sold - 5.12.2026)
@@ -1246,7 +1247,27 @@ local function baseOf(kind, slot, level)
 end
 NS.ScanBaseOf = baseOf -- (the tools: the base from the scans against the one from sales)
 
--- what an item is worth by the model - sets g.ix, g.ixBy, g.expected, g.worth, g.worthBy, g.soldN, g.soldBy
+-- what suffix gear sells for by the suffix model from sales (AHDealsPrices.sfx2 - the private sfxmodel.py, 8.12.2026):
+-- exp(mu + the effects of the item and of its kind/slot/level and suffix groups; a group not in it = 0). On keys with no
+-- history of their own it missed by a median 28 % (the index from the scans' asking prices: 50 %, and 1.33 x too high).
+local function sfx2Of(key, g)
+  local M = AHDealsPrices and AHDealsPrices.sfx2
+  if not (M and M.mu and g.sfx and g.kind) then return nil end
+  local kind, slot, nm, lvl = g.kind, g.slot or "", g.sfx, tonumber(g.reqLevel) or 0
+  local band = levelBand(lvl)
+  local function e(b, k)
+    local t = M[b]
+    return k and t and t[k] or 0
+  end
+  local ks, nk = kind .. "|" .. slot, nm .. "|" .. kind
+  local s = M.mu + e("ks", ks) + e("kb", band and kind .. "|" .. band) + e("ksb", band and ks .. "|" .. band)
+    + e("lvl", lvl > 0 and lvl or nil) + e("kl", lvl > 0 and kind .. "|" .. lvl or nil)
+    + e("item", tonumber(key:match("^(%d+)"))) + e("n", nm) + e("nk", nk) + e("nb", band and nm .. "|" .. band)
+    + e("nks", nk .. "|" .. slot) + e("nkb", band and nk .. "|" .. band)
+  return math.floor(math.exp(s) + 0.5)
+end
+
+-- what an item is worth by the model - sets g.ix, g.ixBy, g.expected, g.model2, g.worth, g.worthBy, g.soldN, g.soldBy
 -- ctx: suffixes (db.suffix of the realm), sales, today
 local function worthOf(key, g, ctx)
   local suffixes, sales, today = ctx.suffixes, ctx.sales, ctx.today
@@ -1260,11 +1281,13 @@ local function worthOf(key, g, ctx)
     end
   end
   local expected = ix and g.base and g.base * ix * (g.itemF or 1) or nil
-  -- worth = what it is bought for: the sales of this item (2 and more), else of its segment (4 and more, as
-  -- price / base), else the asking prices (expected)
+  -- worth = what it is bought for: the sales of this item (2 and more), else the suffix model from sales (sfx2Of),
+  -- else the sales of its segment (4 and more, as price / base), else the asking prices (expected)
   local worth, worthBy, soldN, soldBy
+  local model2 = sfx2Of(key, g)
   local v = saleValues(sales.key[key], today)
   if v and #v >= 2 then worth, worthBy, soldN, soldBy = lowerMedian(v), "sold", #v, "item" end
+  if not worth and model2 then worth, worthBy = model2, "model" end
   if not worth and g.segments and g.base then
     for _, seg in ipairs(g.segments) do
       v = saleValues(sales.seg[seg], today)
@@ -1273,6 +1296,7 @@ local function worthOf(key, g, ctx)
   end
   if not worth and expected then worth, worthBy = expected, "asks" end
   g.ix, g.ixBy, g.expected, g.worth, g.worthBy, g.soldN, g.soldBy = ix, ixBy, expected, worth, worthBy, soldN, soldBy
+  g.model2 = model2
 end
 
 -- The price list: what an item sells for within one posting, from every source there is, weighed (the private PLAN.md "Säljpris
@@ -1293,7 +1317,8 @@ end
 --         only pulls it down (or stands alone when nothing else knows the key)
 --   fam   the item's sales with its other suffixes (Prices.lua: each moved by how its suffix sells against the others)
 --         x F_API, W_FAM 0.25 per sale (FAM_MAXW sales' worth at most), HALF_API; not counted as the key's own sales
---   prior the suffix model: base x index (x SFX_SAFE), or the sales of its segment (x SFX_SAFE_SOLD) - W_PRIOR 0.5, not
+--   prior the suffix model from sales (Prices.lua sfx2, x F_API), else the scans' (base x index x SFX_SAFE) or the
+--         sales of its segment (x SFX_SAFE_SOLD) - W_PRIOR 0.5, not
 --         counted as evidence
 --   alt   what other gear of its kind sells it down to (Prices.lua cap: the private pricing.py, the alternatives rule on today's
 --         market, crafted gear too) x F_ALT 1.5 (3.12.2026: 10 539 suffix keys sold for a median 1.48 x it, p25 1.02,
@@ -1399,7 +1424,8 @@ local function valueOf(g, key)
     if t > latest then latest = t end
   end
   local prior
-  if g.worth and g.worthBy == "sold" and g.soldBy ~= "item" then prior = g.worth * PRM.SFX_SAFE_SOLD
+  if g.model2 then prior = g.model2 * PRM.F_API -- (fit on the API's sales: like them)
+  elseif g.worth and g.worthBy == "sold" and g.soldBy ~= "item" then prior = g.worth * PRM.SFX_SAFE_SOLD
   elseif g.expected then prior = g.expected * PRM.SFX_SAFE end
   if prior then add("prior", prior, PRM.W_PRIOR) end
   -- the unsold and the alternatives only pull it down (a price it did not sell at, a cheaper choice for the buyer):
@@ -1535,7 +1561,10 @@ local function judgeKey(key, g, ctx)
         end
         if not sell and k <= PRM.HIST_LISTINGS then
           if useH then sell, kind = H * PRM.SELL_Q, "history"
-          elseif bySuffix then sell, kind = worth * (worthBy == "sold" and PRM.SFX_SAFE_SOLD or PRM.SFX_SAFE), "suffix" end
+          elseif bySuffix then
+            sell, kind = worth * (worthBy == "sold" and PRM.SFX_SAFE_SOLD or worthBy == "model" and PRM.F_API or PRM.SFX_SAFE),
+              "suffix"
+          end
           if sell and nextPrice and nextPrice < sell then sell = nextPrice end
         end
         if sell and worth and kind ~= "suffix" then
