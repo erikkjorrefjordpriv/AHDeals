@@ -16,10 +16,10 @@ for fresh prices. (A copy of the repository works too, without the price list un
 - Open the auction house: the **AHDeals** button sits above its window. `/ahdeals` opens it too, `/ahdeals log` gives a
   summary in the chat.
 - **Deals:** pick a suffix in the menu (a click searches it) or press **Sweep** to search the ticked ones in turn: it stops at the deals it finds and becomes **Buy** until they are bought. **Sweep all** searches every ticked suffix without stopping; the deals pile up in the list to buy when you like (one found before a later search takes two clicks: the first looks it up again). Click it again to stop. A click on a column title sorts the list by it (again: the other way, a third time: as found). By each suffix in the menu: the deals its searches found and how long ago the last was (hover for more).
-  Each deal has a **Buy** button that buys exactly the auction shown, at the price shown. **Min profit** is the least
-  profit a deal must make.
-- **Scan** (bottom right) reads the whole auction house, at most once per 15 minutes (the game's limit). The scans are
-  the price data: the more you scan, the better the prices.
+  Each deal has a **Buy** button that buys exactly the auction shown, at the price shown. Under the search: **Min
+  profit** (the least a deal must make), **Min ROI** and **Max price** (no unit dearer; empty: no limit) - Enter applies.
+- `/ahdeals scan` reads the whole auction house, at most once per 15 minutes (the game's limit). The prices come from
+  the price list; a scan adds your own data.
 - **Sell:** your bags' gear with a suggested price and duration; post one by one. **Price test** (off by default) posts a first copy now and then at 1.1-1.35 x its worth to learn which price pays; `/ahdeals selltest` shows how it goes.
 - **Stats:** profit per day (or per hour today) or by item type, level range and suffix, what sold and was bought, the time from buying to selling, when things sell (by hour), the margin of the sales, how much sells by price and the best and worst items - for today, 7 or 14 days. Profit is counted when an item sells: what it brought after the cut, less what it cost, less the deposits.
 - **Status bar** (under every page): your active auctions with what they cost and bring if all sell, the ones sold with the gold on its way, and today's profit. Click it for the Stats page.

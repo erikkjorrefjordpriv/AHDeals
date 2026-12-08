@@ -3416,7 +3416,9 @@ local function buildWindow()
   win = CreateFrame("Frame", "AHDealsFrame", UIParent)
   -- (the status bar of Stats.lua under the pages: the window that much taller, the pages above it in win.body)
   local barH = NS.Stats and NS.Stats.BAR_H or 0
-  win:SetSize(WIDTH, 78 + ROWS * ROW_H + 36 + barH)
+  -- the Deals page from the top: the tabs (26), the search (Sweep, Search.lua), the rules, the list's titles, the list
+  local LIST_Y = 104
+  win:SetSize(WIDTH, LIST_Y + ROWS * ROW_H + 10 + barH)
   win:SetFrameStrata("HIGH")
   win:SetClampedToScreen(true)
   win:EnableMouse(true); win:SetMovable(true); win:RegisterForDrag("LeftButton")
@@ -3433,21 +3435,44 @@ local function buildWindow()
   bg:SetColorTexture(0.05, 0.05, 0.07, 0.96); bg:SetAllPoints()
 
   local title = win:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  title:SetPoint("TOPLEFT", 10, -9); title:SetText("AHDeals")
+  title:SetPoint("TOPLEFT", 10, -8); title:SetText("AHDeals")
   local close = CreateFrame("Button", nil, win, "UIPanelCloseButton")
   close:SetPoint("TOPRIGHT", 2, 2)
   close:SetScript("OnClick", function() toggle(false) end)
+  -- a line under the tabs: the pages start under it
+  local rule = win:CreateTexture(nil, "BORDER")
+  rule:SetColorTexture(0.45, 0.38, 0.2, 0.8); rule:SetHeight(1)
+  rule:SetPoint("TOPLEFT", 0, -26); rule:SetPoint("TOPRIGHT", 0, -26)
 
   -- three pages: Deals (here), Sell (Sell.lua) and Stats (Stats.lua - a new file: there after the game is restarted);
-  -- named for macros: /click AHDeals_Deals, /click AHDeals_Sell, /click AHDeals_Stats
-  local function tab(text, x, view)
-    local b = CreateFrame("Button", "AHDeals_" .. text, win, "UIPanelButtonTemplate")
-    b:SetSize(64, 20); b:SetPoint("TOPLEFT", x, -5); b:SetText(text)
+  -- named for macros: /click AHDeals_Deals, /click AHDeals_Sell, /click AHDeals_Stats. Tabs (8.12.2026, the owner:
+  -- "make the main tabs clearer"): the page shown in gold with a gold line on the rule, the others grey; the one shown
+  -- is disabled (a click on it does nothing), so its look follows OnEnable / OnDisable
+  local function tabLook(b, on)
+    if on then b.text:SetTextColor(1, 0.82, 0) else b.text:SetTextColor(0.6, 0.6, 0.6) end
+    b.line:SetShown(on); b.bg:SetShown(on)
+  end
+  local tabX = 80
+  local function tab(text, view)
+    local b = CreateFrame("Button", "AHDeals_" .. text, win)
+    b.text = b:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+    b.text:SetPoint("CENTER", 0, 1); b.text:SetText(text)
+    b:SetSize(math.max(58, math.floor(b.text:GetStringWidth() + 28)), 24); b:SetPoint("TOPLEFT", tabX, -2)
+    tabX = tabX + b:GetWidth() + 2
+    b.bg = b:CreateTexture(nil, "BACKGROUND", nil, 1); b.bg:SetColorTexture(1, 0.82, 0, 0.09); b.bg:SetAllPoints()
+    b.line = b:CreateTexture(nil, "ARTWORK"); b.line:SetColorTexture(1, 0.82, 0, 1); b.line:SetHeight(2)
+    b.line:SetPoint("BOTTOMLEFT"); b.line:SetPoint("BOTTOMRIGHT")
+    local hl = b:CreateTexture(nil, "HIGHLIGHT"); hl:SetColorTexture(1, 1, 1, 0.07); hl:SetAllPoints()
     b:SetScript("OnClick", function() NS.ShowView(view) end)
+    b:SetScript("OnEnable", function(self) tabLook(self, false) end)
+    b:SetScript("OnDisable", function(self) tabLook(self, true) end)
+    b:SetScript("OnEnter", function(self) if self:IsEnabled() then self.text:SetTextColor(1, 1, 1) end end)
+    b:SetScript("OnLeave", function(self) tabLook(self, not self:IsEnabled()) end)
+    tabLook(b, false)
     return b
   end
-  win.tabDeals, win.tabSell = tab("Deals", 90, "deals"), tab("Sell", 158, "sell")
-  if NS.Stats then win.tabStats = tab("Stats", 226, "stats") end
+  win.tabDeals, win.tabSell = tab("Deals", "deals"), tab("Sell", "sell")
+  if NS.Stats then win.tabStats = tab("Stats", "stats") end
   win.tabDeals:SetEnabled(false)
   local body = CreateFrame("Frame", nil, win)
   body:SetPoint("TOPLEFT"); body:SetPoint("BOTTOMRIGHT", 0, barH)
@@ -3456,7 +3481,7 @@ local function buildWindow()
   local page = CreateFrame("Frame", nil, win)
   page:SetAllPoints(body)
   win.page, win.view = page, "deals"
-  -- the Deals page: the search on top (Search.lua), its deals under it, the rules and the scan (price data) at the bottom
+  -- the Deals page: the search on top (Search.lua), the rules under it, then its deals
   if NS.BuildSearchBar then NS.BuildSearchBar(win, page, 4 + BUY_X, BUY_W) end -- (Sweep above the Buy buttons)
 
   local function cells(parent, font)
@@ -3469,7 +3494,7 @@ local function buildWindow()
     return t
   end
   local head = CreateFrame("Frame", nil, page)
-  head:SetSize(WIDTH - 8, 18); head:SetPoint("TOPLEFT", 4, -60)
+  head:SetSize(WIDTH - 8, 18); head:SetPoint("TOPLEFT", 4, -(LIST_Y - 18))
   win.headCells = cells(head, "GameFontNormalSmall")
   for i, f in ipairs(win.headCells) do f:SetText(COLS[i][1]) end
   -- a click on a title sorts the list by it (SORT_KEY)
@@ -3499,7 +3524,7 @@ local function buildWindow()
   win.rows = {}
   for i = 1, ROWS do
     local row = CreateFrame("Button", nil, page)
-    row:SetSize(WIDTH - 8, ROW_H); row:SetPoint("TOPLEFT", 4, -78 - (i - 1) * ROW_H)
+    row:SetSize(WIDTH - 8, ROW_H); row:SetPoint("TOPLEFT", 4, -LIST_Y - (i - 1) * ROW_H)
     local hl = row:CreateTexture(nil, "HIGHLIGHT"); hl:SetColorTexture(1, 1, 1, 0.12); hl:SetAllPoints()
     row.icon = row:CreateTexture(nil, "ARTWORK"); row.icon:SetSize(16, 16); row.icon:SetPoint("LEFT", 6, 0)
     row.cell = cells(row, "GameFontHighlightSmall")
@@ -3525,67 +3550,61 @@ local function buildWindow()
     win.rows[i] = row
   end
   win.empty = page:CreateFontString(nil, "OVERLAY", "GameFontDisable")
-  win.empty:SetPoint("TOP", page, "TOP", 0, -140)
+  win.empty:SetPoint("TOP", page, "TOP", 0, -(LIST_Y + 60))
 
-  local function setting(label, x, width, get, set)
+  -- the rules, between the search and the list (8.12.2026; at the bottom before, with the Scan button - gone, the
+  -- prices come from Blizzard's snapshots: /ahdeals scan still scans): Min profit, Min ROI, Max price (empty: none)
+  local fx = 10
+  local function setting(label, width, unit, tip, get, set)
     local l = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    l:SetPoint("BOTTOMLEFT", x, 14); l:SetText(label)
+    l:SetPoint("LEFT", page, "TOPLEFT", fx, -71); l:SetText(label)
     local eb = CreateFrame("EditBox", nil, page, "InputBoxTemplate")
-    eb:SetSize(width, 20); eb:SetAutoFocus(false); eb:SetPoint("LEFT", l, "RIGHT", 10, 0)
+    eb:SetSize(width, 18); eb:SetAutoFocus(false); eb:SetPoint("LEFT", l, "RIGHT", 9, 0)
+    eb:SetFontObject(GameFontHighlightSmall); eb:SetJustifyH("RIGHT")
+    local u = page:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
+    u:SetPoint("LEFT", eb, "RIGHT", 3, 0); u:SetText(unit)
+    fx = fx + math.floor(l:GetStringWidth() + 9 + width + 3 + u:GetStringWidth() + 20)
     eb:SetText(get())
     eb:SetScript("OnEnterPressed", function(self)
-      local v = tonumber((self:GetText():gsub(",", ".")))
-      if v then set(v) end
+      set(tonumber((self:GetText():gsub(",", "."))))
       self:SetText(get()); self:ClearFocus()
       if NS.Rejudge then NS.Rejudge() end
       refresh()
     end)
     eb:SetScript("OnEscapePressed", function(self) self:SetText(get()); self:ClearFocus() end)
+    eb:SetScript("OnEditFocusLost", function(self) self:SetText(get()) end)
+    eb:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine(label, 1, 0.82, 0)
+      GameTooltip:AddLine(tip, 1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    eb:SetScript("OnLeave", function() GameTooltip:Hide() end)
   end
-  setting("Min profit (g)", 12, 44,
+  setting("Min profit", 40, "g", "The least a deal must make per unit, after the cut. Enter to apply.",
     function() return tostring(db.minProfit / 10000) end,
-    function(v) db.minProfit = math.max(0, math.floor(v * 10000 + 0.5)) end)
-  setting("Min ROI %", 160, 40,
+    function(v) if v then db.minProfit = math.max(0, math.floor(v * 10000 + 0.5)) end end)
+  setting("Min ROI", 36, "%", "The least a deal must make over its price, in per cent. Enter to apply.",
     function() return tostring(db.minRoi) end,
-    function(v) db.minRoi = math.max(0, math.floor(v + 0.5)) end)
-  win.scan = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
-  win.scan:SetSize(110, 22); win.scan:SetPoint("BOTTOMRIGHT", -10, 9); win.scan:SetText("Scan")
-  win.scan:SetScript("OnClick", startScan)
-  if win.scan.SetMotionScriptsWhileDisabled then win.scan:SetMotionScriptsWhileDisabled(true) end -- (its tooltip when grey)
-  win.scan:SetScript("OnEnter", function(self)
-    local at = scanAt or (type(db.snapshot) == "table" and db.snapshot.t)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("Full scan of the auction house (price data), once per 15 min.", 1, 1, 1, true)
-    if at then GameTooltip:AddLine("Last scan " .. date("%H:%M", at) .. ".", 0.7, 0.7, 0.7) end
-    GameTooltip:Show()
-  end)
-  win.scan:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    function(v) if v then db.minRoi = math.max(0, math.floor(v + 0.5)) end end)
+  setting("Max price", 44, "g", "No deal with a unit dearer than this. Empty: no limit. Enter to apply.",
+    function() return db.maxPrice and tostring(db.maxPrice / 10000) or "" end,
+    function(v) db.maxPrice = (v and v > 0) and math.floor(v * 10000 + 0.5) or nil end)
 
   win:EnableMouseWheel(true)
   win:SetScript("OnMouseWheel", function(_, d)
     if win.view == "sell" then NS.Sell.Wheel(d) elseif win.view == "deals" then offset = offset - d * 3; refresh() end
   end)
-  local acc = 0
-  win:SetScript("OnUpdate", function(_, el)
-    acc = acc + el
-    if acc >= 1 then acc = 0; if state == "idle" then setStatus() end end
-  end)
   win:Hide()
   place()
 end
 
+-- the full scan has no button since 8.12.2026 (/ahdeals scan): it says in the chat when it is done
 setStatus = function()
-  if not win then return end
-  local left = cooldownLeft()
-  local t
-  if state == "waiting" then t = "Waiting..."
-  elseif state == "reading" then t = string.format("Reading %d%%", progress)
-  elseif state == "loading" then t = string.format("Loading %d", progress)
-  elseif ana.co then t = "Analyzing..."
-  elseif ahOpen and left > 0 then t = string.format("Scan in %d min", math.ceil(left / 60))
-  else t = "Scan" end
-  win.scan:SetText(t)
-  win.scan:SetEnabled(state == "idle" and not ana.co and ahOpen and left == 0)
+  if NS.scanAsked and state == "idle" and not ana.co then
+    NS.scanAsked = nil
+    print("|cffffd100AHDeals|r: scan done.")
+  end
 end
 
 -- the deals of the searches (Search.lua), as they were found
@@ -4296,5 +4315,11 @@ SlashCmdList["AHDEALS"] = function(s)
   if s == "log" then logSummary()
   elseif s == "selltest" or s == "trial" then NS.TrialReport()
   elseif s == "timing" then if NS.TimingReport then NS.TimingReport() end
+  elseif s == "scan" then
+    local left = cooldownLeft()
+    if not ahOpen then print("|cffffd100AHDeals|r: open the auction house first.")
+    elseif state ~= "idle" or ana.co then print("|cffffd100AHDeals|r: a scan is running.")
+    elseif left > 0 then print(string.format("|cffffd100AHDeals|r: the next scan in %d min.", math.ceil(left / 60)))
+    else NS.scanAsked = true; print("|cffffd100AHDeals|r: scanning..."); startScan() end
   else toggle() end
 end

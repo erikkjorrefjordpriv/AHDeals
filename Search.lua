@@ -100,9 +100,10 @@ local function busy()
   return dealT ~= nil and now - dealT < DEAL_HOLD
     and (not (chain and chain.all) or (NS.lastBuyClick ~= nil and now - NS.lastBuyClick < 60))
 end
+-- Min profit (copper), Min ROI (a share), Max price of a unit (copper, nil: none)
 local function rules()
   local d = getDB() or {}
-  return d.minProfit or 0, (d.minRoi or 0) / 100
+  return d.minProfit or 0, (d.minRoi or 0) / 100, tonumber(d.maxPrice)
 end
 -- a sell price the price list is unsure of asks for more margin (the private PLAN.md: LOW_ROI x Min ROI)
 local function roiFor(minRoi, conf)
@@ -208,30 +209,31 @@ end
 -- the status line and the buttons -----------------------------------------------------------------------------------
 local function running() return cur and (cur.state == "searching" or cur.state == "checking") end
 
+-- one short line (8.12.2026, the owner: "less chatty but still informative"): the suffix without "of (the)", what the
+-- search does, and when done its deals, items and seconds
+local function shortName(name) return name and (name:gsub("^of the ", ""):gsub("^of ", "")) or "?" end
 local function statusCore()
-  if not ahOpen then return "|cff909090Open the auction house to search.|r" end
+  if not ahOpen then return "|cff909090Open the auction house|r" end
   local c = cur
-  if not c then
-    local nxt = current()
-    return nxt and "Ready." or "No suffixes yet - they come from the scans (Scan, bottom right)."
-  end
+  if not c then return current() and "|cff909090Ready|r" or "|cff909090No suffixes yet|r" end
+  local who = shortName(c.name)
   if c.state == "searching" then
-    return c.waiting and "|cffffd000Waiting for the auction house...|r" or ("|cffffd000Searching " .. c.name .. "...|r")
+    return c.waiting and "|cffffd000Waiting for the auction house...|r" or ("|cffffd000" .. who .. ": searching...|r")
   end
   if c.state == "checking" then
-    return string.format("|cffffd000%s: %d items - checking %d of %d...|r", c.name, c.st.rows, math.min(c.checked + 1, c.total), c.total)
+    return string.format("|cffffd000%s: checking %d/%d|r", who, math.min(c.checked + 1, c.total), c.total)
   end
-  if c.failed == "empty" then return "|cffff5050" .. c.name .. ": the auction house found nothing - try again.|r" end
-  if c.failed then return "|cffff5050" .. c.name .. ": the auction house did not answer - try again.|r" end
-  local n = c.deals == 0 and "no deals" or c.deals == 1 and "|cff40ff401 deal|r" or ("|cff40ff40" .. c.deals .. " deals|r")
-  return string.format("%s: %s among %d items (%s, %d s%s).", c.name, n, c.st.rows, c.done or "", c.st.secs or 0,
-    c.st.timeout > 0 and string.format(", %d look-up%s unanswered", c.st.timeout, c.st.timeout == 1 and "" or "s") or "")
+  if c.failed == "empty" then return "|cffff5050" .. who .. ": nothing found - try again|r" end
+  if c.failed then return "|cffff5050" .. who .. ": no answer - try again|r" end
+  local n = c.deals == 0 and "|cff909090no deals|r" or ("|cff40ff40" .. c.deals .. (c.deals == 1 and " deal" or " deals") .. "|r")
+  return string.format("%s: %s · %d items · %d s%s", who, n, c.st.rows, c.st.secs or 0,
+    c.st.timeout > 0 and string.format(" · |cffff9040%d unanswered|r", c.st.timeout) or "")
 end
 
 local function statusText()
   if note and GetTime() - note.t < 10 then return note.text end
   local ch = chain
-  return (ch and string.format("|cff80c0ffSweep %d/%d|r  ", math.max(1, ch.i), ch.i + ch.left) or "") .. statusCore()
+  return (ch and string.format("|cff80c0ff%d/%d|r  ", math.max(1, ch.i), ch.i + ch.left) or "") .. statusCore()
 end
 
 local function fillPanel()
@@ -412,10 +414,12 @@ local function consider(d, job, st)
   end
   if not v then st.noValue = st.noValue + 1; return false end
   v = capValue(vkey, v)
-  local minProfit, minRoi = rules()
+  local minProfit, minRoi, maxPrice = rules()
   minRoi = roiFor(minRoi, conf)
   local net = v * (1 - CUT) - job.price
-  if net < minProfit or net < minRoi * job.price then st.dear = st.dear + 1; return false end
+  if net < minProfit or net < minRoi * job.price or (maxPrice and job.price > maxPrice) then
+    st.dear = st.dear + 1; return false
+  end
   job.rank = job.price / v
   st.cands = st.cands + 1
   return true
@@ -433,10 +437,11 @@ end
 -- the auctions of a key against what it sells for: the most of the cheapest (no more than maxQty units) that each leave
 -- Min profit and Min ROI by what a unit brings once they are bought - the Sell page's own analysis (NS.SellPlan, 5.12.2026:
 -- the price against the auctions left, the chance it sells, the deposits and the waiting; before: the value, or just
--- under the next auction left). nil when none do.
-local function judge(all, v, minProfit, minRoi, maxQty, key, info, id)
+-- under the next auction left). nil when none do. maxPrice: no unit dearer (the Deals page's Max price; nil: none)
+local function judge(all, v, minProfit, minRoi, maxQty, key, info, id, maxPrice)
   local top, units = 0, 0
   for k = 1, #all do
+    if maxPrice and all[k].unit > maxPrice then break end
     units = units + all[k].q
     if k > 1 and units > (maxQty or math.huge) then break end
     top = k
@@ -707,19 +712,15 @@ local function chainStep()
   if not ahOpen then endChain(); return end
   if running() or busy() or (not ch.all and dealsWaiting()) then return end
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
-  if ch.left <= 0 then
-    endChain(ch.found > 0 and string.format("|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %d suffixes.", ch.found,
-      ch.found == 1 and "" or "s", ch.i) or string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
-    return
+  -- the end of a sweep, short: "Sweep done: 3 deals · 14 suffixes"
+  local function done()
+    return string.format("Sweep done: %s · %d suffixes", ch.found > 0 and string.format("|cff40ff40%d deal%s|r", ch.found,
+      ch.found == 1 and "" or "s") or "|cff909090no deals|r", ch.i)
   end
+  if ch.left <= 0 then endChain(done()); return end
   if GetTime() < (ch.wait or 0) then return end
   local name = nextSuffix(ch.done)
-  if not name then
-    endChain(ch.i == 0 and "No suffixes to sweep yet - they come from the scans (Scan, bottom right)." or ch.found > 0 and string.format(
-      "|cff80c0ffSweep:|r |cff40ff40%d deal%s|r in %d suffixes.", ch.found, ch.found == 1 and "" or "s", ch.i)
-      or string.format("|cff80c0ffSweep:|r no deals in the %d ticked suffixes.", ch.i))
-    return
-  end
+  if not name then endChain(ch.i == 0 and "|cff909090No suffixes ticked|r" or done()); return end
   ch.left, ch.i, ch.now, ch.last, ch.done[name] = ch.left - 1, ch.i + 1, name, name, true
   searchSuffix(name)
 end
@@ -898,12 +899,12 @@ local function onItem(itemKey, how)
     for key in pairs(fresh) do
       if learnName(d.sfxNameBy, itemKey, NS.SuffixName and NS.SuffixName(key)) then taught = true end
     end
-    local minProfit, minRoi = rules()
+    local minProfit, minRoi, maxPrice = rules()
     for key, f in pairs(fresh) do
       local v, how, conf, info = NS.Value(key, f.id, f.name, f.quality, f.tex)
       local capped
       v, capped = capValue(key, v)
-      local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id)
+      local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id, maxPrice)
       if res then f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
     if taught then resolveWaiting(d) end
@@ -916,14 +917,14 @@ local function onItem(itemKey, how)
 end
 NS.ItemAnswer = onItem
 
--- Min profit / Min ROI changed: the deals not bought from yet, judged again with what their search found
+-- Min profit / Min ROI / Max price changed: the deals not bought from yet, judged again with what their search found
 NS.Rejudge = function()
-  local minProfit, minRoi = rules()
+  local minProfit, minRoi, maxPrice = rules()
   for i = #deals, 1, -1 do
     local r = deals[i]
     if not r.bought then
       local res = r.all and judge(r.all, r.worth, minProfit, roiFor(minRoi, r.conf), maxCopies(r.info), r.key, r.info,
-        r.itemKey and r.itemKey.itemID)
+        r.itemKey and r.itemKey.itemID, maxPrice)
       if res then
         for k, x in pairs(res) do r[k] = x end
       else
@@ -934,14 +935,13 @@ NS.Rejudge = function()
   end
 end
 
--- the bar: the suffix menu, the status line, Sweep
+-- the bar: the status line, the suffix menu, Sweep
 NS.BuildSearchBar = function(win, page, buyX, buyW)
-  -- the menu on the left (a click on a suffix searches it), the status line, Sweep on the right above the Buy buttons
-  local pick = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
-  pick:SetSize(134, 24); pick:SetPoint("TOPLEFT", 8, -30)
+  -- the status line on the left; on the right the menu (a click on a suffix searches it), Sweep all and Sweep above
+  -- the Buy buttons (8.12.2026: the menu by the Sweep buttons, the owner: "the suffixes nearer the search")
   -- named, for a macro: "/click AHDealsGo" (it does something only while the Deals page shows)
   local sweepBtn = CreateFrame("Button", "AHDealsGo", page, "UIPanelButtonTemplate")
-  sweepBtn:SetSize(buyW or 112, 24); sweepBtn:SetPoint("TOPLEFT", page, "TOPLEFT", buyX or 478, -30); sweepBtn:SetText("Sweep")
+  sweepBtn:SetSize(buyW or 112, 24); sweepBtn:SetPoint("TOPLEFT", page, "TOPLEFT", buyX or 478, -34); sweepBtn:SetText("Sweep")
   sweepBtn:SetScript("OnClick", function()
     if not page:IsVisible() then return end
     if NS.MainClick then NS.MainClick() elseif not chain then startSweep() end
@@ -951,20 +951,30 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   sweepBtn:HookScript("OnLeave", function() NS.buyHover = nil end)
   -- Sweep all, left of it ("/click AHDealsSweepAll"): every ticked suffix without waiting at the deals; Stop while it runs
   local allBtn = CreateFrame("Button", "AHDealsSweepAll", page, "UIPanelButtonTemplate")
-  allBtn:SetSize(80, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Sweep all")
+  allBtn:SetSize(76, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Sweep all")
   allBtn:SetScript("OnClick", function()
     if not page:IsVisible() then return end
     if chain and chain.all then NS.StopSweep() else startSweep(true) end
   end)
+  local pick = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
+  pick:SetSize(140, 24); pick:SetPoint("RIGHT", allBtn, "LEFT", -6, 0)
+  pick:HookScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_TOP")
+    GameTooltip:AddLine("The suffix searched next", 1, 0.82, 0)
+    GameTooltip:AddLine("Click: every suffix - tick the ones Sweep searches, click a name to search it now.", 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  pick:HookScript("OnLeave", function() GameTooltip:Hide() end)
   local arrow = pick:CreateTexture(nil, "OVERLAY")
   arrow:SetSize(16, 16); arrow:SetPoint("RIGHT", -6, 0); arrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
   local status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  status:SetPoint("LEFT", pick, "RIGHT", 10, 0); status:SetPoint("RIGHT", allBtn, "LEFT", -10, 0)
-  status:SetHeight(26); status:SetJustifyH("LEFT"); status:SetWordWrap(true) -- two lines at most
-  -- the menu: every suffix, ticked = searched in turn, a click on a name = search it next
+  status:SetPoint("LEFT", page, "TOPLEFT", 10, -46); status:SetPoint("RIGHT", pick, "LEFT", -8, 0)
+  status:SetJustifyH("LEFT"); status:SetWordWrap(false) -- one line
+  -- the menu: every suffix, ticked = searched in turn, a click on a name = search it next (under the Sweep buttons,
+  -- growing to the left)
   local panel = CreateFrame("Frame", nil, page)
-  panel:SetFrameStrata("DIALOG"); panel:EnableMouse(true); panel:Hide()
-  panel:SetPoint("TOPLEFT", pick, "BOTTOMLEFT", 0, -2)
+  panel:SetFrameStrata("DIALOG"); panel:EnableMouse(true); panel:Hide(); panel:SetClampedToScreen(true)
+  panel:SetPoint("TOPRIGHT", sweepBtn, "BOTTOMRIGHT", 0, -2)
   local edge = panel:CreateTexture(nil, "BACKGROUND", nil, -1)
   edge:SetColorTexture(0.45, 0.38, 0.2, 1); edge:SetPoint("TOPLEFT", -1, 1); edge:SetPoint("BOTTOMRIGHT", 1, -1)
   local bg = panel:CreateTexture(nil, "BACKGROUND", nil, 0)
