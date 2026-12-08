@@ -3437,9 +3437,10 @@ local function buildWindow()
   close:SetPoint("TOPRIGHT", 2, 2)
   close:SetScript("OnClick", function() toggle(false) end)
 
-  -- three pages: Deals (here), Sell (Sell.lua) and Stats (Stats.lua - a new file: there after the game is restarted)
+  -- three pages: Deals (here), Sell (Sell.lua) and Stats (Stats.lua - a new file: there after the game is restarted);
+  -- named for macros: /click AHDeals_Deals, /click AHDeals_Sell, /click AHDeals_Stats
   local function tab(text, x, view)
-    local b = CreateFrame("Button", nil, win, "UIPanelButtonTemplate")
+    local b = CreateFrame("Button", "AHDeals_" .. text, win, "UIPanelButtonTemplate")
     b:SetSize(64, 20); b:SetPoint("TOPLEFT", x, -5); b:SetText(text)
     b:SetScript("OnClick", function() NS.ShowView(view) end)
     return b
