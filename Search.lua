@@ -64,13 +64,6 @@ local PANEL_ROWS, ENTRY_W, ENTRY_H = 22, 214, 18
 local A = C_AuctionHouse
 local ahOpen = AuctionHouseFrame and AuctionHouseFrame.IsShown and AuctionHouseFrame:IsShown() and true or false
 local queue, inflight = {}, nil
--- a row looked up and turned down is not looked up again while the search list shows it the same (8.12.2026, the AH log
--- of 8.12: 564 of the 927 look-ups without a purchase were of a row turned down before - 3.5 min before, median; 42 of
--- those were bought, after a cheaper auction came): the same cheapest price, no fewer units, within SAME_FOR s, the
--- same rules and price list. rejected[ikText(row's key)] = { price, qty, t, gen }
-local SAME_FOR = 1800
-local rejected = {}
-local planSeen = {} -- rows the sell plan turned down before the look-up: ikText -> the price logged (LOOK plan, once)
 local cur -- the search: { name, sfx, state = searching / checking / done, seen, st, deals, total, checked, at }
 local deals = {} -- the list, the newest search's deals first
 local ui -- { pick, sweep, status, page, panel } once the Deals page is built
@@ -145,25 +138,6 @@ end
 -- a sell price the price list is unsure of asks for more margin (the private PLAN.md: LOW_ROI x Min ROI)
 local function roiFor(minRoi, conf)
   return conf == "low" and minRoi * (NS.P and NS.P.LOW_ROI or 1.5) or minRoi
-end
-
--- the rules and the price list a row was turned down by (rejected[].gen)
-local function ruleGen()
-  local minProfit, minRoi, maxPrice = rules()
-  return string.format("%d:%s:%s:%s", NS.ScanGen or 0, tostring(minProfit), tostring(minRoi), tostring(maxPrice))
-end
-
--- a look-up in the AH log (Record.lua, 8.12.2026 - why look-ups find nothing: the row against the answer):
--- LOOK | verdict (deal, none, empty, timeout; not looked up: same - turned down before, plan - the sell plan: then
---   the answer's fields are the row's price and what the plan says a unit brings) |
---   row's item key, its cheapest, its units, the key valued, the value, its conf, the page[, the answer's cheapest, that
---   key's value, the next auction of that key (0 none), that key]
-local function lookNote(verdict, job, p1, v1, nxt, k1)
-  if not (NS.AHNote and job) then return end
-  local s = string.format("%s,%d,%d,%s,%d,%s,%d", ikText(job.itemKey), job.price or 0, job.qty or 0, tostring(job.vkey or ""),
-    math.floor(job.v or 0), tostring(job.conf or ""), job.page or 1)
-  if p1 then s = s .. string.format(",%d,%d,%d,%s", math.floor(p1), math.floor(v1 or 0), math.floor(nxt or 0), tostring(k1 or "")) end
-  NS.AHNote("LOOK", verdict, s)
 end
 
 -- the suffix list ---------------------------------------------------------------------------------------------------
@@ -497,14 +471,14 @@ end
 local function consider(d, job, st)
   local k, info = job.itemKey, job.info
   local nm, key = keyOf(d, k, info)
-  local v, conf, vinfo, _
+  local v, conf, _
   local vkey = key
   if key then
-    v, _, conf, vinfo = NS.Value(key, k.itemID, info.itemName, info.quality, info.iconFileID)
+    v, _, conf = NS.Value(key, k.itemID, info.itemName, info.quality, info.iconFileID)
   elseif nm then
     local b = numberOf(nm)
     vkey = b and (k.itemID .. "::" .. b)
-    if b then v, _, conf, vinfo = NS.Value(vkey, k.itemID, info.itemName, info.quality, info.iconFileID, true) end
+    if b then v, _, conf = NS.Value(vkey, k.itemID, info.itemName, info.quality, info.iconFileID, true) end
   else
     job.unknown, job.rank = true, 2
     st.unknown = st.unknown + 1
@@ -517,27 +491,6 @@ local function consider(d, job, st)
   local net = v * (1 - CUT) - job.price
   if net < minProfit or net < minRoi * job.price or (maxPrice and job.price > maxPrice) then
     st.dear = st.dear + 1; return false
-  end
-  job.v, job.vkey, job.conf = v, vkey, conf
-  -- what a unit brings by the sell plan the look-up's judging uses (NS.SellPlan), at its best - no auction left above
-  -- it, none cheaper: when that leaves no margin, no look-up can find a deal (8.12.2026, the LOOK log: 8 of 15 turned
-  -- down by the plan at 0.455-0.475 x the value, the deals at 0.44 x and under - the plan asks for the chance to sell
-  -- and the deposits, the line above for the cut alone)
-  local plan = NS.SellPlan and NS.SellPlan(vkey, v, vinfo, nil, 0, nil, k.itemID)
-  if plan and plan.e then
-    local pnet = plan.e - job.price
-    if pnet < minProfit or pnet < minRoi * job.price then
-      st.plan = st.plan + 1
-      local s = ikText(k)
-      if planSeen[s] ~= job.price then planSeen[s] = job.price; lookNote("plan", job, job.price, plan.e, 0) end
-      return false
-    end
-  end
-  local m = rejected[ikText(k)]
-  if m and job.price == m.price and (job.qty or 0) >= m.qty and GetTime() - m.t < SAME_FOR and m.gen == ruleGen() then
-    st.same = st.same + 1
-    lookNote("same", job)
-    return false
   end
   job.rank = job.price / v
   st.cands = st.cands + 1
@@ -602,7 +555,7 @@ local function readItem(itemKey)
   local fresh, any = {}, false
   for i = 1, n do
     local a = A.GetItemSearchResultInfo(itemKey, i)
-    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem and a.itemLink and not (NS.IsGone and NS.IsGone(a.auctionID)) then
+    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem and a.itemLink then
       local key = NS.VariantKey(a.itemLink)
       if key then
         local f = fresh[key]
@@ -657,7 +610,7 @@ local function begin(name, sfx)
   if chain and chain.now ~= name and chain.last ~= name then chain = nil end
   -- (the timing - db.searchTimes: wait = before each look-up, net / netTO = its answer / the time-outs, cpuRows /
   -- cpuJudge = ms working on the rows / the answers)
-  local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0, same = 0, plan = 0,
+  local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0,
     looked = 0, got = 0, timeout = 0, deals = 0, sample = {}, t0 = GetTime(), throttle = 0, busy = 0, more = 0, answers = {},
     wait = 0, net = 0, netTO = 0, cpuRows = 0, cpuJudge = 0 }
   cur = { name = name, sfx = sfx, state = "searching", seen = {}, st = st, deals = 0, total = 0, checked = 0, at = 0, chain = chain ~= nil }
@@ -716,43 +669,23 @@ local function report()
   if chain and NS.SweepStep then C_Timer.After(0, NS.SweepStep) end
 end
 
--- 9.12.2026 (the owner: "each check is slower than it could be" - the AH log of 8.12: a look-up's answer came at 0.3 s,
--- the game's throttle let the next query go at 0.85 s, ours went 0.10-0.17 s after that, median - it was tried again
--- every 0.2 s; a suffix search the same): what waits for the throttle or a hold is tried again the next frame.
--- later[what] = the function to call then (look, browse, chain)
-local later = {}
-local waiter = CreateFrame("Frame")
-waiter:Hide()
-waiter:SetScript("OnUpdate", function(self)
-  local fns = later
-  later = {}
-  self:Hide()
-  for _, fn in pairs(fns) do fn() end
-end)
-local function nextFrame(what, fn) later[what] = fn; waiter:Show() end
-
 local sendNext
 sendNext = function()
   if inflight or not ahOpen then return end
   local c = cur
   -- nothing left to look up: done at once (6.12.2026: it waited for the game's throttle first - 30 % of a sweep's time)
   if #queue == 0 then
-    if c and c.more and GetTime() - c.more < 5 then c.st.more, c.tryT = c.st.more + 0.5, nil; C_Timer.After(0.5, sendNext); return end
+    if c and c.more and GetTime() - c.more < 5 then c.st.more = c.st.more + 0.5; C_Timer.After(0.5, sendNext); return end
     report()
     return
   end
   -- what it waits for, in db.liveDiag: busy (buying), throttle (the game's), more (rows coming)
-  -- (the seconds since the last try, to what it waits for now)
-  -- (and not before a message the game holds - NS.AHQueued, a page of the search list: it would drop it)
-  local why = busy() and "busy" or (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady()
-    or NS.AHQueued and NS.AHQueued()) and "throttle"
-  if why then
-    local now = GetTime()
-    if c then c.st[why], c.tryT = c.st[why] + now - (c.tryT or now), now end
-    nextFrame("look", sendNext)
+  if busy() then if c then c.st.busy = c.st.busy + 0.2 end; C_Timer.After(0.2, sendNext); return end
+  if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then
+    if c then c.st.throttle = c.st.throttle + 0.2 end
+    C_Timer.After(0.2, sendNext)
     return
   end
-  if c then c.tryT = nil end
   local job = table.remove(queue, 1)
   local order = Enum and Enum.AuctionHouseSortOrder
   if NS.AHTag then NS.AHTag("lookup") end
@@ -771,7 +704,6 @@ sendNext = function()
   C_Timer.After(TIMEOUT, function()
     if inflight == job then
       inflight = nil
-      lookNote("timeout", job)
       if c then
         c.st.timeout, c.checked = c.st.timeout + 1, c.checked + 1
         c.st.netTO, c.readyAt = c.st.netTO + GetTime() - job.sent, GetTime()
@@ -795,16 +727,14 @@ local function searchSuffix(name)
   note = nil
   begin(name, name)
   local c = cur
-  -- sent when the game's throttle lets it (else the auction house may answer nothing), at most 3 s later (tried every
-  -- frame - 9.12.2026, nextFrame)
-  local t0 = GetTime()
-  local function send()
+  -- sent when the game's throttle lets it (else the auction house may answer nothing), at most 3 s later
+  local function send(tries)
     if cur ~= c or c.state ~= "searching" then return end
     -- (the sweep's: not while the player buys - it would let the game forget the auctions being bought)
-    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or NS.AHQueued and NS.AHQueued()
-      or c.chain and busy()) and GetTime() - t0 < 3 then
-      if not c.waiting then c.waiting = true; updateUI() end
-      nextFrame("browse", send)
+    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or c.chain and busy()) and tries < 15 then
+      c.waiting = true
+      updateUI()
+      C_Timer.After(0.2, function() send(tries + 1) end)
       return
     end
     c.waiting = nil
@@ -826,7 +756,7 @@ local function searchSuffix(name)
     end)
     updateUI()
   end
-  send()
+  send(0)
 end
 NS.SearchSuffix = function(name) searchSuffix(name) end
 NS.StatusText = function() return statusText() end -- (for tests)
@@ -868,9 +798,7 @@ local function chainStep()
   local ch = chain
   if not ch then return end
   if not ahOpen then endChain(); return end
-  if running() then return end
-  if busy() then nextFrame("chain", chainStep); return end -- (a hold's end: the next frame, not the ticker's 0.25 s)
-  if not ch.all and dealsWaiting() then return end
+  if running() or busy() or (not ch.all and dealsWaiting()) then return end
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
   -- a search the auction house did not answer: once more (searchSuffix)
   if ch.retry then
@@ -1018,7 +946,7 @@ local function onBrowse(fresh)
         local _, key = keyOf(d, k, info)
         if key then listed[key] = { price, res.totalQuantity or 1, time() } end
       end
-      local job = { itemKey = k, price = price, qty = res.totalQuantity or 0, info = info, page = c.page or 1 }
+      local job = { itemKey = k, price = price, info = info, page = c.page or 1 }
       if consider(d, job, st) then queue[#queue + 1] = job end
     end
   end
@@ -1062,7 +990,6 @@ local function onItem(itemKey, how)
   -- db.liveDiag.answers: item ID | how (event, added, poll; - none) | seconds
   if #c.st.answers < 12 then c.st.answers[#c.st.answers + 1] = string.format("%d|%s|%.1f", itemKey.itemID, how or "?", GetTime() - (job.sent or GetTime())) end
   local fresh = d and readItem(itemKey)
-  local found, p1, v1, nx, k1 = 0, nil, nil, nil, nil -- deals; the answer's cheapest, its key's value, the next, the key
   if fresh then
     d.sfxNameBy = type(d.sfxNameBy) == "table" and d.sfxNameBy or {}
     local taught = false
@@ -1075,15 +1002,10 @@ local function onItem(itemKey, how)
       local capped
       v, capped = capValue(key, v)
       local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id, maxPrice)
-      if res then found = found + 1; f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
-      local a = f.all[1]
-      if a and (not p1 or a.unit < p1) then p1, v1, nx, k1 = a.unit, v, f.all[2] and f.all[2].unit, key end
+      if res then f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
     if taught then resolveWaiting(d) end
   end
-  -- turned down: not looked up again while its row is the same (SAME_FOR)
-  rejected[ikText(job.itemKey)] = found == 0 and { price = job.price, qty = job.qty or 0, t = GetTime(), gen = ruleGen() } or nil
-  lookNote(found > 0 and "deal" or fresh and "none" or "empty", job, p1, v1, nx, k1)
   c.st.got, c.checked = c.st.got + 1, c.checked + 1
   inflight = nil
   updateUI()

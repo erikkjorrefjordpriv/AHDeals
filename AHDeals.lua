@@ -2342,20 +2342,8 @@ NS.BUY_LATE = 1.5 -- seconds the money still counts a purchase the auction house
 -- there), no answer; tools/ahdata.py keeps them (blog), tools/timing.py sums them up
 -- 8.12.2026: busy (a click the throttle turned away: nothing sent), money-late (bought after all, the money came after
 -- the auction house's error), and a 10th field: the page of the search list its row came on (1, 2.. - RequestMore)
--- 8.12.2026, "many more misses": an auction bought (or said no to) stays in the auction house's answers 1-2.5 min (seen
--- 19-147 s after our purchase), and the sweep came back to its suffix that soon - a click on our own purchase, error 4.
--- NS.Gone[auctionID] = when; NS.IsGone: left out of the look-ups (Search.lua readItem), the Buy list and Sell's prices
-NS.Gone, NS.GONE_FOR = NS.Gone or {}, 600
-NS.GONE_BY = { money = true, ["money-late"] = true, ["look-bought"] = true } -- and error 4 (item not found)
-NS.IsGone = function(id)
-  local t = id and NS.Gone[id]
-  if t and GetTime() - t < NS.GONE_FOR then return true end
-  if t then NS.Gone[id] = nil end
-  return false
-end
 NS.BuyLog = function(b, outcome, a)
   a = a or b.pending
-  if a and a.id and (NS.GONE_BY[outcome] or outcome == "error" and tostring(b.err):find("(4)", 1, true)) then NS.Gone[a.id] = GetTime() end
   if not (db and a) then return end
   if type(db.buyLog) ~= "table" then db.buyLog = {} end
   local L = db.buyLog
@@ -2441,7 +2429,7 @@ local function takeItems(b)
   for i = 1, A.GetNumItemSearchResults(b.itemKey) or 0 do
     local a = A.GetItemSearchResultInfo(b.itemKey, i)
     if a and b.pending and a.auctionID == b.pending.id then still = true end
-    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem and not NS.IsGone(a.auctionID) then
+    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem then
       local same
       if a.itemLink then same = variantKey(a.itemLink) == key else same = plain end
       if same then
