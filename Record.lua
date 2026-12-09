@@ -134,6 +134,8 @@ do
   -- 0.6-0.8 s after it): NS.gameSentT (8.12.2026, Search.lua busy - the sweep waits for it after a purchase)
   local callT
   local free -- the throttle as last seen (nil: not watched)
+  local queuedT -- GetTime() a message was queued by the game, not sent yet (NS.AHQueued, 2 s at most)
+  function NS.AHQueued() return queuedT ~= nil and GetTime() - queuedT < 2 end
   local function ready()
     local f = A and A.IsThrottledMessageSystemReady
     if not f then return true end
@@ -214,8 +216,14 @@ do
       local t = GetTime()
       C_Timer.After(0, function() if callT ~= t then NS.gameSentT = t end end)
     end
+    -- a message the game holds to send when the throttle lets it (RequestMoreBrowseResults sent on the answer, the
+    -- game's own after a purchase): NS.AHQueued until it goes (SENT) or is dropped (DROPPED) - 9.12.2026: a look-up
+    -- sent in the frame the throttle freed went before it and the game dropped it, a page of the search list lost
+    -- (3 of 51 in 2.5 min)
+    if e == "AUCTION_HOUSE_THROTTLED_MESSAGE_QUEUED" then queuedT = GetTime()
+    elseif e == "AUCTION_HOUSE_THROTTLED_MESSAGE_SENT" or e == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then queuedT = nil end
     if e == "AUCTION_HOUSE_SHOW" then watch:Show()
-    elseif e == "AUCTION_HOUSE_CLOSED" then watch:Hide(); free = nil end
+    elseif e == "AUCTION_HOUSE_CLOSED" then watch:Hide(); free, queuedT = nil, nil end
   end)
   if AuctionHouseFrame and AuctionHouseFrame.IsShown and AuctionHouseFrame:IsShown() then watch:Show() end -- (a /reload)
 end

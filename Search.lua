@@ -743,7 +743,9 @@ sendNext = function()
   end
   -- what it waits for, in db.liveDiag: busy (buying), throttle (the game's), more (rows coming)
   -- (the seconds since the last try, to what it waits for now)
-  local why = busy() and "busy" or A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() and "throttle"
+  -- (and not before a message the game holds - NS.AHQueued, a page of the search list: it would drop it)
+  local why = busy() and "busy" or (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady()
+    or NS.AHQueued and NS.AHQueued()) and "throttle"
   if why then
     local now = GetTime()
     if c then c.st[why], c.tryT = c.st[why] + now - (c.tryT or now), now end
@@ -799,7 +801,8 @@ local function searchSuffix(name)
   local function send()
     if cur ~= c or c.state ~= "searching" then return end
     -- (the sweep's: not while the player buys - it would let the game forget the auctions being bought)
-    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or c.chain and busy()) and GetTime() - t0 < 3 then
+    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or NS.AHQueued and NS.AHQueued()
+      or c.chain and busy()) and GetTime() - t0 < 3 then
       if not c.waiting then c.waiting = true; updateUI() end
       nextFrame("browse", send)
       return
