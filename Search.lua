@@ -716,23 +716,41 @@ local function report()
   if chain and NS.SweepStep then C_Timer.After(0, NS.SweepStep) end
 end
 
+-- 9.12.2026 (the owner: "each check is slower than it could be" - the AH log of 8.12: a look-up's answer came at 0.3 s,
+-- the game's throttle let the next query go at 0.85 s, ours went 0.10-0.17 s after that, median - it was tried again
+-- every 0.2 s; a suffix search the same): what waits for the throttle or a hold is tried again the next frame.
+-- later[what] = the function to call then (look, browse, chain)
+local later = {}
+local waiter = CreateFrame("Frame")
+waiter:Hide()
+waiter:SetScript("OnUpdate", function(self)
+  local fns = later
+  later = {}
+  self:Hide()
+  for _, fn in pairs(fns) do fn() end
+end)
+local function nextFrame(what, fn) later[what] = fn; waiter:Show() end
+
 local sendNext
 sendNext = function()
   if inflight or not ahOpen then return end
   local c = cur
   -- nothing left to look up: done at once (6.12.2026: it waited for the game's throttle first - 30 % of a sweep's time)
   if #queue == 0 then
-    if c and c.more and GetTime() - c.more < 5 then c.st.more = c.st.more + 0.5; C_Timer.After(0.5, sendNext); return end
+    if c and c.more and GetTime() - c.more < 5 then c.st.more, c.tryT = c.st.more + 0.5, nil; C_Timer.After(0.5, sendNext); return end
     report()
     return
   end
   -- what it waits for, in db.liveDiag: busy (buying), throttle (the game's), more (rows coming)
-  if busy() then if c then c.st.busy = c.st.busy + 0.2 end; C_Timer.After(0.2, sendNext); return end
-  if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then
-    if c then c.st.throttle = c.st.throttle + 0.2 end
-    C_Timer.After(0.2, sendNext)
+  -- (the seconds since the last try, to what it waits for now)
+  local why = busy() and "busy" or A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() and "throttle"
+  if why then
+    local now = GetTime()
+    if c then c.st[why], c.tryT = c.st[why] + now - (c.tryT or now), now end
+    nextFrame("look", sendNext)
     return
   end
+  if c then c.tryT = nil end
   local job = table.remove(queue, 1)
   local order = Enum and Enum.AuctionHouseSortOrder
   if NS.AHTag then NS.AHTag("lookup") end
@@ -775,14 +793,15 @@ local function searchSuffix(name)
   note = nil
   begin(name, name)
   local c = cur
-  -- sent when the game's throttle lets it (else the auction house may answer nothing), at most 3 s later
-  local function send(tries)
+  -- sent when the game's throttle lets it (else the auction house may answer nothing), at most 3 s later (tried every
+  -- frame - 9.12.2026, nextFrame)
+  local t0 = GetTime()
+  local function send()
     if cur ~= c or c.state ~= "searching" then return end
     -- (the sweep's: not while the player buys - it would let the game forget the auctions being bought)
-    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or c.chain and busy()) and tries < 15 then
-      c.waiting = true
-      updateUI()
-      C_Timer.After(0.2, function() send(tries + 1) end)
+    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or c.chain and busy()) and GetTime() - t0 < 3 then
+      if not c.waiting then c.waiting = true; updateUI() end
+      nextFrame("browse", send)
       return
     end
     c.waiting = nil
@@ -804,7 +823,7 @@ local function searchSuffix(name)
     end)
     updateUI()
   end
-  send(0)
+  send()
 end
 NS.SearchSuffix = function(name) searchSuffix(name) end
 NS.StatusText = function() return statusText() end -- (for tests)
@@ -846,7 +865,9 @@ local function chainStep()
   local ch = chain
   if not ch then return end
   if not ahOpen then endChain(); return end
-  if running() or busy() or (not ch.all and dealsWaiting()) then return end
+  if running() then return end
+  if busy() then nextFrame("chain", chainStep); return end -- (a hold's end: the next frame, not the ticker's 0.25 s)
+  if not ch.all and dealsWaiting() then return end
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
   -- a search the auction house did not answer: once more (searchSuffix)
   if ch.retry then
