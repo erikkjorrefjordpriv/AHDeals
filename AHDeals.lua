@@ -2342,9 +2342,30 @@ NS.BUY_LATE = 1.5 -- seconds the money still counts a purchase the auction house
 -- there), no answer; tools/ahdata.py keeps them (blog), tools/timing.py sums them up
 -- 8.12.2026: busy (a click the throttle turned away: nothing sent), money-late (bought after all, the money came after
 -- the auction house's error), and a 10th field: the page of the search list its row came on (1, 2.. - RequestMore)
+-- 9.12.2026 (the owner: "we must find out why so many buys fail - it was not like that before last night"): since
+-- 8.12 ~22:00 the auction house's answers keep auctions already sold - our own purchases came back in 65-75 % of the
+-- later answers, up to 995 s after (before: 0 of ~125) - and a click on one is error 4 (Blizzard's own Buy too). An
+-- auction known to be gone - bought by us, or error 4 - is left out for GONE_FOR s: of the look-ups (Search.lua
+-- readItem), the Buy list and Sell's prices (8.12-9.12 evenings: 30 of 92 failed clicks). db.gone[auctionID] = time()
+-- (kept over a /reload)
+NS.GONE_FOR = 7200
+NS.GONE_BY = { money = true, ["money-late"] = true, ["look-bought"] = true } -- and error 4 (item not found)
+NS.IsGone = function(id)
+  local g = id and db and type(db.gone) == "table" and db.gone[id]
+  if not g then return false end
+  if time() - g < NS.GONE_FOR then return true end
+  db.gone[id] = nil
+  return false
+end
 NS.BuyLog = function(b, outcome, a)
   a = a or b.pending
   if not (db and a) then return end
+  if a.id and (NS.GONE_BY[outcome] or outcome == "error" and tostring(b.err):find("(4)", 1, true)) then
+    if type(db.gone) ~= "table" then db.gone = {} end
+    local now = time()
+    for id, t in pairs(db.gone) do if now - t >= NS.GONE_FOR then db.gone[id] = nil end end
+    db.gone[a.id] = now
+  end
   if type(db.buyLog) ~= "table" then db.buyLog = {} end
   local L = db.buyLog
   L[#L + 1] = string.format("%d|%s|%s|%d|%s|%d|%d|%d|%s|%s", time(), b.key or "?", tostring(a.id), a.price or 0, outcome,
@@ -2429,7 +2450,7 @@ local function takeItems(b)
   for i = 1, A.GetNumItemSearchResults(b.itemKey) or 0 do
     local a = A.GetItemSearchResultInfo(b.itemKey, i)
     if a and b.pending and a.auctionID == b.pending.id then still = true end
-    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem then
+    if a and a.buyoutAmount and a.buyoutAmount > 0 and not a.containsOwnerItem and not NS.IsGone(a.auctionID) then
       local same
       if a.itemLink then same = variantKey(a.itemLink) == key else same = plain end
       if same then

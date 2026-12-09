@@ -402,7 +402,7 @@ local function auctionsOf(s)
   local A, list = C_AuctionHouse, {}
   for i = 1, math.min(A.GetNumItemSearchResults(s.itemKey) or 0, 50) do
     local r = A.GetItemSearchResultInfo(s.itemKey, i)
-    if r and not r.containsOwnerItem and r.auctionID and r.buyoutAmount and r.buyoutAmount > 0 then
+    if r and not r.containsOwnerItem and r.auctionID and r.buyoutAmount and r.buyoutAmount > 0 and not (NS.IsGone and NS.IsGone(r.auctionID)) then
       local q = (r.quantity and r.quantity > 0) and r.quantity or 1
       list[#list + 1] = { id = r.auctionID, price = r.buyoutAmount, q = q, unit = r.buyoutAmount / q,
         same = r.itemLink and NS.variantKey(r.itemLink) == s.key or false }
