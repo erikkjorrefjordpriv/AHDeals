@@ -694,8 +694,10 @@ local function report()
   c.state, c.done = "done", date("%H:%M")
   c.st.secs = math.floor(GetTime() - (c.st.t0 or GetTime()) + 0.5)
   timed(c)
-  -- a search of the suffix on the menu: the next ticked one goes there and in the search box
-  if c.sfx and not c.stepped and not c.failed and c.sfx == current() then
+  -- a search of the suffix on the menu: the next ticked one goes there and in the search box - not a sweep's (10.12.2026:
+  -- the box showed it ~0.23 s after each answer, half the changes Erik saw, never searched then - "Men i så fall borde
+  -- vi ta bort de extra textbyten, som aldrig blir en sökning?"; the box and the menu show the suffix searched)
+  if c.sfx and not c.chain and not c.stepped and not c.failed and c.sfx == current() then
     c.stepped = true
     local nxt, d = nextOn(c.sfx), getDB()
     if nxt and d then d.sfxAt = nxt; setBox(nxt) end
