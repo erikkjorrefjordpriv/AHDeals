@@ -311,10 +311,17 @@ local function statusCore()
     c.st.timeout > 0 and string.format(" · |cffff9040%d unanswered|r", c.st.timeout) or "")
 end
 
+-- a sweep's line: empty while all goes well (10.12.2026, the owner: "typ ingen info där så länge som allt är bra. Man
+-- ser att sökningen ändras både i comboboxen och i sökfältet i AH" - before: "38/44 Magic: searching..." each query);
+-- a search's trouble (alert: timed) and the notes (a purchase's) stay ALERT_FOR s
+local ALERT_FOR = 10
+local alert
 local function statusText()
-  if note and GetTime() - note.t < 10 then return note.text end
-  local ch = chain
-  return (ch and string.format("|cff80c0ff%d/%d|r  ", math.max(1, ch.i), ch.i + ch.left) or "") .. statusCore()
+  local n = note and GetTime() - note.t < 10 and note
+  local a = chain and ahOpen and alert and GetTime() - alert.t < ALERT_FOR and alert
+  if n or a then return (a and not (n and n.t > a.t) and a or n).text end -- (the later)
+  if chain and ahOpen then return "" end
+  return statusCore()
 end
 
 local function fillPanel()
@@ -666,6 +673,14 @@ local function timed(c)
     c.name, c.chain and 1 or 0, st.rows, st.cands, st.looked, st.got, st.timeout, st.deals, now - st.t0, sent,
     st.tRows and st.tRows - (st.tSent or st.t0) or 0, st.cpuRows, st.wait, st.net, st.netTO, st.cpuJudge, st.throttle,
     st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0)
+  -- the sweep's line (statusText): a search's trouble, for ALERT_FOR s
+  if c.chain then
+    local who = shortName(c.name)
+    local t = c.failed == "empty" and who .. ": nothing found" or c.failed == "send" and who .. ": not sent"
+      or c.failed and c.failed ~= "closed" and who .. ": no answer"
+      or st.timeout > 0 and string.format("%s: %d unanswered", who, st.timeout) or nil
+    if t then alert = { text = "|cffff5050" .. t .. "|r", t = GetTime() }; C_Timer.After(ALERT_FOR + 0.1, updateUI) end
+  end
   if #T > TIMES_MAX + 50 then
     local drop = #T - TIMES_MAX
     for i = 1, #T - drop do T[i] = T[i + drop] end
@@ -750,7 +765,7 @@ local function searchSuffix(name)
   local d = getDB()
   if d then d.sfxAt = name end
   if ui and ui.panel then ui.panel:Hide() end
-  note = nil
+  if not chain then note = nil end -- (a sweep's: a purchase's note stays its 10 s - statusText)
   begin(name, name)
   local c = cur
   -- sent when the game's throttle lets it (else the auction house may answer nothing - Send.lua), at most 3 s later
