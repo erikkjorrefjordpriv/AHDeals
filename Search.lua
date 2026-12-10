@@ -76,6 +76,14 @@ local chain -- the sweep: { left = searches it may still do, i = searches sent, 
 local CHAIN_GAP = 0 -- seconds between two searches of the sweep (8.12.2026: 0.3 -> 0, the next one goes when the last is
 -- done - report() - and the game's throttle lets it; the sweep's searches were 1.5 s apart on 6.12)
 local CAP_X = 1.2
+-- a row looked up and turned down is not looked up again while the search list shows it exactly the same (10.12.2026,
+-- Erik: "Upprepade uppslag på samma item i samma sökresultat inom en viss tid?" - since the best suffixes are searched
+-- every 15-25 s, 48 of 84 look-ups were a key looked up before; a2b93a3 of 8.12 again, stricter): the same cheapest price
+-- and the same units (more: a new auction, fewer: the ones above it bought - its sell plan may change), within SAME_FOR
+-- s, the same rules and price list; an answer without auctions or a time-out marks nothing.
+-- rejected[ikText(row's key)] = { price, qty, t, gen }
+local SAME_FOR = 1800
+local rejected = {}
 
 local function getDB() return NS.DB and NS.DB() end
 local function ikText(k) return string.format("%d:%d:%d", k.itemID or 0, k.itemSuffix or 0, k.itemLevel or 0) end
@@ -136,6 +144,11 @@ end
 local function rules()
   local d = getDB() or {}
   return d.minProfit or 0, (d.minRoi or 0) / 100, tonumber(d.maxPrice)
+end
+-- the rules and the price list a row was turned down by (rejected[].gen)
+local function ruleGen()
+  local minProfit, minRoi, maxPrice = rules()
+  return string.format("%d:%s:%s:%s", NS.ScanGen or 0, tostring(minProfit), tostring(minRoi), tostring(maxPrice))
 end
 -- a sell price the price list is unsure of asks for more margin (the private PLAN.md: LOW_ROI x Min ROI)
 local function roiFor(minRoi, conf)
@@ -494,6 +507,12 @@ local function consider(d, job, st)
   if net < minProfit or net < minRoi * job.price or (maxPrice and job.price > maxPrice) then
     st.dear = st.dear + 1; return false
   end
+  local m = rejected[ikText(k)]
+  if m and job.price == m.price and job.qty == m.qty and GetTime() - m.t < SAME_FOR and m.gen == ruleGen() then
+    st.same = st.same + 1
+    if NS.AHNote then NS.AHNote("SAME", ikText(k)) end -- (the AH log: a look-up saved)
+    return false
+  end
   job.rank = job.price / v
   st.cands = st.cands + 1
   return true
@@ -612,7 +631,7 @@ local function begin(name, sfx)
   if chain and chain.now ~= name and chain.last ~= name then chain = nil end
   -- (the timing - db.searchTimes: wait = before each look-up, net / netTO = its answer / the time-outs, cpuRows /
   -- cpuJudge = ms working on the rows / the answers)
-  local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0,
+  local st = { at = date("%d.%m %H:%M:%S"), text = name, rows = 0, cands = 0, unknown = 0, noValue = 0, dear = 0, skip = 0, same = 0,
     looked = 0, got = 0, timeout = 0, deals = 0, sample = {}, t0 = GetTime(), throttle = 0, busy = 0, more = 0, answers = {},
     wait = 0, net = 0, netTO = 0, cpuRows = 0, cpuJudge = 0 }
   cur = { name = name, sfx = sfx, state = "searching", seen = {}, st = st, deals = 0, total = 0, checked = 0, at = 0, chain = chain ~= nil }
@@ -949,7 +968,7 @@ local function onBrowse(fresh)
         local _, key = keyOf(d, k, info)
         if key then listed[key] = { price, res.totalQuantity or 1, time() } end
       end
-      local job = { itemKey = k, price = price, info = info, page = c.page or 1 }
+      local job = { itemKey = k, price = price, qty = res.totalQuantity or 0, info = info, page = c.page or 1 }
       if consider(d, job, st) then queue[#queue + 1] = job end
     end
   end
@@ -1000,6 +1019,7 @@ local function onItem(itemKey, how)
   -- db.liveDiag.answers: item ID | how (event, added, poll; - none) | seconds
   if #c.st.answers < 12 then c.st.answers[#c.st.answers + 1] = string.format("%d|%s|%.1f", itemKey.itemID, how or "?", GetTime() - (job.sent or GetTime())) end
   local fresh = d and readItem(itemKey)
+  local found = 0 -- deals of the answer
   if fresh then
     d.sfxNameBy = type(d.sfxNameBy) == "table" and d.sfxNameBy or {}
     local taught = false
@@ -1012,9 +1032,11 @@ local function onItem(itemKey, how)
       local capped
       v, capped = capValue(key, v)
       local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id, maxPrice)
-      if res then f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
+      if res then found = found + 1; f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
     if taught then resolveWaiting(d) end
+    -- turned down: not looked up again while its row is the same (SAME_FOR)
+    rejected[ikText(job.itemKey)] = found == 0 and job.qty and { price = job.price, qty = job.qty, t = GetTime(), gen = ruleGen() } or nil
   end
   c.st.got, c.checked = c.st.got + 1, c.checked + 1
   inflight = nil
