@@ -12,6 +12,7 @@ Demand.lua
 Turnover.lua
 Pack.lua
 Send.lua
+Rule.lua
 AHDeals.lua
 Sell.lua
 Search.lua

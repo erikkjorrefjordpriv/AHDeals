@@ -1615,6 +1615,8 @@ local function leftWhy(r, minProfit, minRoi, now0)
   if r.kind ~= "vendor" and g.lowSince and math.floor(r.lo + 0.5) == g.lowPrice and now0 - g.lowSince >= PRM.STALE_AFTER then
     return "stale"
   end
+  -- two or more of the key held that already ran out (10.12.2026, Rule.lua)
+  if r.kind ~= "vendor" and NS.BuyBlocked and NS.BuyBlocked(g.key) then return "held" end
   if not substitutes(r, minProfit, minRoi) then return "subs" end
   if not equivalents(r, minProfit, minRoi) then return "alts" end
   -- not worth the auction house next to what a vendor pays
@@ -1716,7 +1718,7 @@ local function analyze(learn, restore, again)
   -- units expected sold, the profit expected
   -- how many each rule left out (shown under the list; db.lastDrops for a look outside the game)
   local kept, now0 = {}, time()
-  local drops = { found = #results, stale = 0, subs = 0, alts = 0, vendor = 0 }
+  local drops = { found = #results, stale = 0, subs = 0, alts = 0, vendor = 0, held = 0 }
   local leftOut = {}
   for _, r in ipairs(results) do
     step()

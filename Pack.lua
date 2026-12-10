@@ -11,6 +11,9 @@ local ADDON, NS = ...
 -- (8.12.2026, packed: 285,434 -> about 165,000 constants)
 local PACK = { "hist", "sales", "track", "mailSeen", "suffix" }
 local PACK_W, AH_JOIN = 20000, 500
+-- the logs written as their lines joined by "~" (ahdata.py reads them): the AH log, and the shadow log of the buy rule
+-- (10.12.2026, Rule.lua)
+local JOINED = { "ahLog", "shadowLog" }
 
 local fmt, floor, huge = string.format, math.floor, math.huge
 
@@ -98,16 +101,18 @@ NS.PackDB = function(db)
     end
   end
   db.packed = next(P) and P or nil
-  local L = db.ahLog
-  if type(L) == "table" and #L > 1 then
-    local out, part = {}, {}
-    for i = 1, #L do
-      local s = L[i]
-      if type(s) == "string" then part[#part + 1] = s:gsub("~", "-") end
-      if #part >= AH_JOIN then out[#out + 1] = table.concat(part, "~"); part = {} end
+  for _, name in ipairs(JOINED) do
+    local L = db[name]
+    if type(L) == "table" and #L > 1 then
+      local out, part = {}, {}
+      for i = 1, #L do
+        local s = L[i]
+        if type(s) == "string" then part[#part + 1] = s:gsub("~", "-") end
+        if #part >= AH_JOIN then out[#out + 1] = table.concat(part, "~"); part = {} end
+      end
+      if #part > 0 then out[#out + 1] = table.concat(part, "~") end
+      db[name] = out
     end
-    if #part > 0 then out[#out + 1] = table.concat(part, "~") end
-    db.ahLog = out
   end
 end
 
@@ -139,17 +144,19 @@ NS.UnpackDB = function(db)
     end
     if next(P) == nil then db.packed = nil end
   end
-  local L = db.ahLog
-  if type(L) == "table" then
-    local out, any = {}, false
-    for _, s in ipairs(L) do
-      if type(s) == "string" and s:find("~", 1, true) then
-        any = true
-        for x in s:gmatch("[^~]+") do out[#out + 1] = x end
-      else
-        out[#out + 1] = s
+  for _, name in ipairs(JOINED) do
+    local L = db[name]
+    if type(L) == "table" then
+      local out, any = {}, false
+      for _, s in ipairs(L) do
+        if type(s) == "string" and s:find("~", 1, true) then
+          any = true
+          for x in s:gmatch("[^~]+") do out[#out + 1] = x end
+        else
+          out[#out + 1] = s
+        end
       end
+      if any then db[name] = out end
     end
-    if any then db.ahLog = out end
   end
 end

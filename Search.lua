@@ -512,6 +512,15 @@ local function consider(d, job, st)
   minRoi = roiFor(minRoi, conf)
   local net = v * (1 - CUT) - job.price
   if net < minProfit or net < minRoi * job.price or (maxPrice and job.price > maxPrice) then
+    -- (10.12.2026, Rule.lua: what the shadow rule would have bought of those Min ROI turns down)
+    if net >= minProfit and NS.ShadowRow and not (maxPrice and job.price > maxPrice) then
+      NS.ShadowRow(vkey, job.price, v, conf, minProfit, "0")
+    end
+    st.dear = st.dear + 1; return false
+  end
+  -- two or more of the key held that already ran out: no more of it (10.12.2026, Rule.lua)
+  if NS.BuyBlocked and NS.BuyBlocked(vkey) then
+    if NS.ShadowRow then NS.ShadowRow(vkey, job.price, v, conf, minProfit, "b") end
     st.dear = st.dear + 1; return false
   end
   local m = rejected[ikText(k)]
@@ -569,7 +578,7 @@ NS.JudgeAuctions = function(all, key, v, conf, info, id, have)
   local minProfit, minRoi = rules()
   v = v and capValue(key, v)
   local maxQty = maxCopies(info) - (have or 0)
-  if not (v and all and all[1]) or maxQty < 1 then return nil end
+  if not (v and all and all[1]) or maxQty < 1 or (NS.BuyBlocked and NS.BuyBlocked(key)) then return nil end
   return judge(all, v, minProfit, roiFor(minRoi, conf), maxQty, key, info, id)
 end
 
@@ -593,7 +602,7 @@ local function readItem(itemKey)
           fresh[key], any = f, true
         end
         local q = (a.quantity and a.quantity > 0) and a.quantity or 1
-        f.all[#f.all + 1] = { id = a.auctionID, price = a.buyoutAmount, q = q, unit = a.buyoutAmount / q }
+        f.all[#f.all + 1] = { id = a.auctionID, price = a.buyoutAmount, q = q, unit = a.buyoutAmount / q, left = a.timeLeft }
       end
     end
   end
@@ -1048,7 +1057,9 @@ local function onItem(itemKey, how)
       local v, how, conf, info = NS.Value(key, f.id, f.name, f.quality, f.tex)
       local capped
       v, capped = capValue(key, v)
-      local res = v and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id, maxPrice)
+      local blocked = NS.BuyBlocked and NS.BuyBlocked(key) -- (10.12.2026, Rule.lua: held copies that ran out)
+      local res = v and not blocked and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id, maxPrice)
+      if v and NS.ShadowAuction then NS.ShadowAuction(key, f.all, v, conf, minProfit, res and "1" or blocked and "b" or "0") end
       if res then found = found + 1; f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
     if taught then resolveWaiting(d) end
