@@ -142,11 +142,9 @@ if __name__ == '__main__':
     if '--watch' in sys.argv:
         api_next = 0
         while True:
-            try:
-                main()
-            except Exception as e:  # a file half written, a disk hiccup: the next look tries again
-                print('error:', e)
-            # the owner's private tools (private.py), if there: a look every 10 minutes
+            # the owner's private tools (private.py), if there: a look every 10 minutes - before main(), whose saved
+            # file may make the report (10.12.2026: on waking the report ran on the night-old snapshots first, then
+            # held off 2 hours with the night's ones in)
             if time.time() >= api_next:
                 api_next = time.time() + 600
                 try:
@@ -162,6 +160,10 @@ if __name__ == '__main__':
                         if done: print('report:', done)
                 except Exception as e:
                     print('private tools failed:', e)
+            try:
+                main()
+            except Exception as e:  # a file half written, a disk hiccup: the next look tries again
+                print('error:', e)
             time.sleep(5)
     else:
         main()
