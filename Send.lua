@@ -11,7 +11,7 @@ local ADDON, NS = ...
 -- 0.74 s with the throttle checked every 0.2 s as before - none queued, none dropped.) What is sent by a click
 -- (PlaceBid, posting) goes at once as before - the game wants the click.
 
-NS.PRIO = { buy = 1, show = 1, more = 2, lookup = 3, browse = 4 }
+NS.PRIO = { buy = 1, show = 1, more = 2, lookup = 3, sell = 3, browse = 4 }
 
 local A = C_AuctionHouse
 local QUEUED_MAX = 2 -- s: a message the game queued counts that long at most (its SENT / DROPPED missed)

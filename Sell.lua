@@ -414,6 +414,7 @@ local function auctionsOf(s)
   return list
 end
 
+local lookNext
 local function searchAnswer(commodity, arg)
   local s = searching
   if not s or s.commodity ~= commodity then return end
@@ -431,6 +432,51 @@ local function searchAnswer(commodity, arg)
     decide(s.key, st)
   end
   refresh()
+  lookNext()
+end
+
+-- the row whose price to look up now (nil: none)
+local function pickRow(now)
+  -- what to look up: the row posted next and the one after it when their price is about to be too old (the next 10 s,
+  -- the one after it 30 s before LISTING_FRESH - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
+  -- cheap one may be gone), then the unchecked rows once (a price to see on every row); the others go by the scan
+  local ahead, next2, noinfo, held, other = 0, nil, nil, nil, nil
+  for _, it in ipairs(items) do
+    local st = it.st
+    if not st.manual and st.status ~= "searching" and st.status ~= "posting" and (st.tries or 0) < 2
+      and not (st.failT and now - st.failT < 10) then
+      if st.checked then
+        if st.status ~= "hold" then
+          ahead = ahead + 1
+          if ahead <= 2 and not next2 and not freshEnough(st, ahead == 1 and 10 or 30) then next2 = it end
+        end
+        if not noinfo and not st.liveT and not st.scanT then noinfo = it end
+        if not held and st.status == "hold" and not st.liveT and st.scanT then held = it end
+      elseif not other and not st.liveT then other = it end
+    end
+  end
+  -- while posting (a post in the last POST_QUIET s) only the row posted next, when its price is too old: the others
+  -- would hold the throttle when Post next is pressed again (8.12.2026)
+  local want = next2
+  if not (NS.LastPost and now - NS.LastPost < POST_QUIET) then want = want or noinfo or held or other end
+  return want
+end
+
+-- the next price looked up the moment the game's throttle is free (Send.lua - 10.12.2026: twice a second before, the
+-- look-up went 0.26 s after the throttle was free on average, 1.02 s from one to the next): asked for by tick and by
+-- each answer; nothing while a post is on its way, the player buys or the page is closed
+lookNext = function()
+  if not ahOpen or missing or searching then return end
+  NS.WhenFree("sell", NS.PRIO.sell, function()
+    if not ahOpen or missing or searching or not (page and page:IsShown()) then return end
+    if NS.IsBuying and NS.IsBuying() then return end
+    for _, it in ipairs(items) do if it.st.status == "posting" then return end end
+    local now = GetTime()
+    local want = pickRow(now)
+    if not want then return end
+    -- (one the game cannot look up yet waits 10 s: the rows after it go on)
+    if startSearch(want) then refresh() else want.st.failT = now; lookNext() end
+  end)
 end
 
 -- twice a second while the page is shown: timeouts, and the next price to look up
@@ -474,34 +520,7 @@ local function tick()
     end
   end
   if page.waitThr and throttleReady() then dirty = true end
-  if not searching and not posting and throttleReady() and not (NS.IsBuying and NS.IsBuying()) then
-    -- what to look up: the row posted next and the one after it when their price is about to be too old (the next 10 s,
-    -- the one after it 30 s before LISTING_FRESH - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
-    -- cheap one may be gone), then the unchecked rows once (a price to see on every row); the others go by the scan
-    local ahead, next2, noinfo, held, other = 0, nil, nil, nil, nil
-    for _, it in ipairs(items) do
-      local st = it.st
-      if not st.manual and st.status ~= "searching" and st.status ~= "posting" and (st.tries or 0) < 2
-        and not (st.failT and now - st.failT < 10) then
-        if st.checked then
-          if st.status ~= "hold" then
-            ahead = ahead + 1
-            if ahead <= 2 and not next2 and not freshEnough(st, ahead == 1 and 10 or 30) then next2 = it end
-          end
-          if not noinfo and not st.liveT and not st.scanT then noinfo = it end
-          if not held and st.status == "hold" and not st.liveT and st.scanT then held = it end
-        elseif not other and not st.liveT then other = it end
-      end
-    end
-    -- while posting (a post in the last POST_QUIET s) only the row posted next, when its price is too old: the others
-    -- would hold the throttle when Post next is pressed again (8.12.2026)
-    local want = next2
-    if not (NS.LastPost and now - NS.LastPost < POST_QUIET) then want = want or noinfo or held or other end
-    if want then
-      -- (one the game cannot look up yet waits 10 s: the rows after it go on)
-      if startSearch(want) then dirty = true else want.st.failT = now end
-    end
-  end
+  if not searching and not posting and not (NS.IsBuying and NS.IsBuying()) then lookNext() end
   if dirty then refresh() end
 end
 
