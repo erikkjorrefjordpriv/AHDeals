@@ -669,7 +669,7 @@ local function report()
   if chain and NS.SweepStep then C_Timer.After(0, NS.SweepStep) end
 end
 
-local sendNext
+local sendNext, lookUp
 sendNext = function()
   if inflight or not ahOpen then return end
   local c = cur
@@ -679,13 +679,18 @@ sendNext = function()
     report()
     return
   end
-  -- what it waits for, in db.liveDiag: busy (buying), throttle (the game's), more (rows coming)
-  if busy() then if c then c.st.busy = c.st.busy + 0.2 end; C_Timer.After(0.2, sendNext); return end
-  if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then
-    if c then c.st.throttle = c.st.throttle + 0.2 end
-    C_Timer.After(0.2, sendNext)
-    return
-  end
+  -- sent the moment the game's throttle is free (Send.lua), not while the player buys (busy); what it waited for, in
+  -- db.liveDiag: busy (buying), throttle (the game's), more (rows coming)
+  NS.WhenFree("lookup", NS.PRIO.lookup, function(wThr, wHold)
+    if inflight or not ahOpen or cur ~= c then return end
+    if c then c.st.busy, c.st.throttle = c.st.busy + wHold, c.st.throttle + wThr end
+    if #queue == 0 then sendNext(); return end
+    lookUp(c)
+  end, busy)
+end
+
+-- the first row waiting, looked up now
+lookUp = function(c)
   local job = table.remove(queue, 1)
   local order = Enum and Enum.AuctionHouseSortOrder
   if NS.AHTag then NS.AHTag("lookup") end
@@ -727,16 +732,9 @@ local function searchSuffix(name)
   note = nil
   begin(name, name)
   local c = cur
-  -- sent when the game's throttle lets it (else the auction house may answer nothing), at most 3 s later
-  local function send(tries)
+  -- sent when the game's throttle lets it (else the auction house may answer nothing - Send.lua), at most 3 s later
+  local function send()
     if cur ~= c or c.state ~= "searching" then return end
-    -- (the sweep's: not while the player buys - it would let the game forget the auctions being bought)
-    if (A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() or c.chain and busy()) and tries < 15 then
-      c.waiting = true
-      updateUI()
-      C_Timer.After(0.2, function() send(tries + 1) end)
-      return
-    end
     c.waiting = nil
     c.st.tSent = GetTime()
     local ok = pcall(function()
@@ -756,7 +754,10 @@ local function searchSuffix(name)
     end)
     updateUI()
   end
-  send(0)
+  c.waiting = true
+  updateUI()
+  -- (the sweep's: not while the player buys - it would let the game forget the auctions being bought)
+  NS.WhenFree("browse", NS.PRIO.browse, send, function() return c.chain and busy() end, 3)
 end
 NS.SearchSuffix = function(name) searchSuffix(name) end
 NS.StatusText = function() return statusText() end -- (for tests)
@@ -956,8 +957,15 @@ local function onBrowse(fresh)
   -- the rest of a long list
   c.more = nil
   if A.HasFullBrowseResults and A.RequestMoreBrowseResults and not A.HasFullBrowseResults() then
-    if NS.AHTag then NS.AHTag("more") end
-    if pcall(A.RequestMoreBrowseResults) then c.more, c.page = GetTime(), (c.page or 1) + 1 end
+    -- (asked for when the throttle is free, before the look-ups - Send.lua: 9.12.2026, asked for at once the game queued
+    -- it, and dropped it for a look-up sent before it went; c.more: its rows are coming, sendNext waits for them)
+    c.more = GetTime()
+    NS.WhenFree("more", NS.PRIO.more, function()
+      if cur ~= c then return end
+      if A.HasFullBrowseResults() then c.more = nil; return end
+      if NS.AHTag then NS.AHTag("more") end
+      if pcall(A.RequestMoreBrowseResults) then c.more, c.page = GetTime(), (c.page or 1) + 1 else c.more = nil end
+    end, nil, 3)
   end
   st.cpuRows = st.cpuRows + debugprofilestop() - p0
   updateUI()

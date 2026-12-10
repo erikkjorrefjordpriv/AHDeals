@@ -2399,10 +2399,10 @@ local function buyLimit(r)
   return c
 end
 
-local function whenReady(fn, tries)
-  local f = C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady
-  if not f or f() or (tries or 0) >= 25 then fn()
-  else C_Timer.After(0.2, function() whenReady(fn, (tries or 0) + 1) end) end
+-- a look-up for the player (a purchase, a row shown): the moment the game's throttle is free, before the sweep's
+-- queries (Send.lua), 5 s later regardless
+local function whenReady(fn, id)
+  NS.WhenFree(id or "buy", NS.PRIO.buy, fn, nil, 5)
 end
 
 local function waitFor(b, step)
@@ -2744,7 +2744,7 @@ do
       R.job = nil
     end
     if NS.SweepBusy and NS.SweepBusy() or buying and BUY_BUSY[buying.step] then return end
-    if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then return end
+    if not NS.Free() then return end -- (the throttle, and nothing of the game's queued - Send.lua)
     local r
     while R.list[1] and not r do
       local x = table.remove(R.list, 1)
@@ -2842,7 +2842,7 @@ local function showItem(r)
     local order = Enum and Enum.AuctionHouseSortOrder
     if NS.AHTag then NS.AHTag("show") end
     pcall(C_AuctionHouse.SendSearchQuery, key, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true)
-  end)
+  end, "show")
 end
 -- the auctions of an item key in the auction house's own list (the Sell page's rows, 5.12.2026); lo: a price for the
 -- commodity page (nil: none)
@@ -3706,7 +3706,7 @@ do
   local OWNED_QUIET, OWNED_DEALS, pending, lastOwned = 8, 300, false, nil
   local function quiet()
     local A, now = C_AuctionHouse, GetTime()
-    if A.IsThrottledMessageSystemReady and not A.IsThrottledMessageSystemReady() then return false end
+    if not NS.Free() or NS.SendWaiting() then return false end -- (Send.lua: the throttle, the queries waiting for it)
     if NS.buyHover then return false end
     if NS.IsBuying and NS.IsBuying() then return false end
     if NS.lastBuyClick and now - NS.lastBuyClick < 3 then return false end

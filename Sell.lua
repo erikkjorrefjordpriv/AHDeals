@@ -350,7 +350,9 @@ local function rebuild()
 end
 
 -- looking up the lowest price ----------------------------------------------------------------------------------------
+-- (Send.lua: the throttle free and nothing of the game's queued - a message sent then would make it drop that one)
 local function throttleReady()
+  if NS.Free then return NS.Free() end
   local f = C_AuctionHouse and C_AuctionHouse.IsThrottledMessageSystemReady
   return not f or f()
 end
