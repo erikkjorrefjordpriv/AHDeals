@@ -33,6 +33,7 @@ def pos_index(ratio):
 
 def seg_keys(role, kind, req):
     b = segments.band(req) or '?'  # (the level bands all share - segments.py)
+    kind = kind or '?'  # (an item the game has told us nothing of yet - 9.12.2026 one of our posts stopped it all)
     return [role + '|' + kind + '|' + b, role + '|' + kind, role, '*']
 
 
