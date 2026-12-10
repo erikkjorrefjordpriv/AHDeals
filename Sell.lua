@@ -633,6 +633,19 @@ function AHDeals_PostNext()
   if page and page:IsShown() and page.post:IsEnabled() then postNext() end
 end
 
+-- one key for both (10.12.2026, Erik: "ett kommando som köper om man är på köpsidan och säljer om man är på
+-- säljsidan"): on the Deals page the Sweep / Buy button (AHDealsGo - buys the next deal, or sweeps), on the Sell page
+-- Post next. A key binding or the macro /run AHDeals_Action() - a key press, as the game wants for a purchase or a post
+BINDING_NAME_AHDEALS_ACTION = "Buy / Post next (the page shown)"
+function AHDeals_Action()
+  local go = _G.AHDealsGo
+  if go and go:IsVisible() then
+    if go:IsEnabled() then go:Click() end
+    return
+  end
+  AHDeals_PostNext()
+end
+
 -- the price in the boxes becomes the price of the selected row (emptied boxes: back to the looked up price)
 local function applyBoxes()
   local st = selected and state[selected]
@@ -941,7 +954,7 @@ local function build(win)
   page.post:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_TOP")
     GameTooltip:AddLine("Posts the green row - one auction a click.", 1, 1, 1, true)
-    GameTooltip:AddLine("Faster: a key (Key Bindings > AddOns > AHDeals) or a macro with /run AHDeals_PostNext()", 0.7, 0.7, 0.7, true)
+    GameTooltip:AddLine("Faster: a key (Key Bindings > AddOns > AHDeals) or a macro with /run AHDeals_PostNext() - or /run AHDeals_Action(): buys on Deals, posts here", 0.7, 0.7, 0.7, true)
     GameTooltip:Show()
   end)
   page.post:SetScript("OnLeave", function() GameTooltip:Hide() end)
