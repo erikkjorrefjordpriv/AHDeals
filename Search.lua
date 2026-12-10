@@ -51,7 +51,9 @@ local ADDON, NS = ...
 
 local SFX_MIN = 1.3 -- 2.12.2026: 23 of 44 suffixes, from of Shadow Wrath (11.6) to of the Bandit (1.33)
 -- the sweep's weights (see the top): T s; s before a suffix again; the weight of the score / the mean profit; s a search
-local W_T, W_GAP, W_K, W_M, W_SECS = 600, 30, 5, 5, 2.5
+-- (W_GAP 10 s since 10.12.2026, was 30 - Erik: "extrem konkurrens om dem ... framförallt Shadow Wrath": the best searched
+-- again as soon as their weight says so; simulated: Shadow Wrath every ~14 s (was ~28), Tiger / Agility ~20 s)
+local W_T, W_GAP, W_K, W_M, W_SECS = 600, 10, 5, 5, 2.5
 local function grow(dt) return 1 - math.exp(-math.max(0, dt) / W_T) end
 local QUEUE_MAX, TIMEOUT, SEARCH_WAIT, KEEP = 250, 3, 6, 100 -- look-ups a search, seconds to wait, deals kept
 -- (3.12.2026: twice the auction house's search found nothing - "No items found" - right after a purchase: the button
