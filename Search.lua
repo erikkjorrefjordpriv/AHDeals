@@ -920,7 +920,7 @@ function NS.BrowseListing(key)
 end
 
 -- the result list of a search: the rows worth a look-up, the most promising first
-local function onBrowse(fresh)
+local function onBrowse(fresh, tAns)
   local d = getDB()
   if not d then return end
   local ok, list = pcall(A.GetBrowseResults)
@@ -938,7 +938,7 @@ local function onBrowse(fresh)
   elseif not cur then return end
   local c, st = cur, cur.st
   local p0 = debugprofilestop()
-  st.tRows = st.tRows or GetTime()
+  st.tRows = st.tRows or tAns or GetTime()
   local rows = {}
   for _, res in ipairs(list) do
     local k = res.itemKey
@@ -1190,8 +1190,12 @@ ev:SetScript("OnEvent", function(_, e, a1)
     if e == "AUCTION_HOUSE_BROWSE_FAILURE" then
       asked = nil
       if cur and cur.state == "searching" then cur.state, cur.failed, cur.done = "done", "failure", date("%H:%M"); timed(cur); updateUI() end
-    elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then onBrowse(true)
-    elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then onBrowse(false)
+    elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" or e == "AUCTION_HOUSE_BROWSE_RESULTS_ADDED" then
+      -- the rows judged the frame after the answer (10.12.2026, the AH log 11:22-11:41: the next query went 553 ms after
+      -- an answer of 215 rows, ~605 ms after one of 500, 529 ms after a look-up - the game's throttle seems to start once
+      -- the frame's work is done, and judging the rows took 33-125 ms; the look-ups wait a throttle cycle anyway)
+      local fresh, t = e == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", GetTime()
+      C_Timer.After(0.001, function() if ahOpen then onBrowse(fresh, t) end end)
     else onItem(a1, e == "ITEM_SEARCH_RESULTS_ADDED" and "added" or "event") end
   end
 end)
