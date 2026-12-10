@@ -2,7 +2,7 @@
   <Binding name="AHDEALS_POSTNEXT" header="AHDEALS" category="ADDONS">
     AHDeals_PostNext()
   </Binding>
-  <Binding name="AHDEALS_ACTION" header="AHDEALS" category="ADDONS">
+  <Binding name="AHDEALS_ACTION" category="ADDONS">
     AHDeals_Action()
   </Binding>
 </Bindings>
