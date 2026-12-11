@@ -981,6 +981,7 @@ local function onBrowse(fresh, tAns)
     infos[i] = ok2 and type(info) == "table" and info or {}
     learnName(d.sfxNameBy, res.itemKey, suffixInName(infos[i].itemName))
   end
+  local comm = type(d.commodity) == "table" and d.commodity or {} -- (onCommodity: the game said so)
   for i, res in ipairs(rows) do
     local k, info, price = res.itemKey, infos[i], res.minPrice or 0
     st.rows = st.rows + 1
@@ -988,7 +989,7 @@ local function onBrowse(fresh, tAns)
       st.sample[#st.sample + 1] = string.format("%s|%s|%d|%d|%s", ikText(k), info.itemName or "?", price, res.totalQuantity or 0,
         info.isCommodity and "commodity" or "")
     end
-    if info.isCommodity or (k.battlePetSpeciesID or 0) > 0 or price <= 0 or notGear(k) then st.skip = st.skip + 1
+    if info.isCommodity or comm[k.itemID] or (k.battlePetSpeciesID or 0) > 0 or price <= 0 or notGear(k) then st.skip = st.skip + 1
     else
       if not res.containsOwnerItem then
         local _, key = keyOf(d, k, info)
@@ -1073,6 +1074,26 @@ local function onItem(itemKey, how)
   C_Timer.After(0.05, sendNext)
 end
 NS.ItemAnswer = onItem
+
+-- the look-up was of a commodity: the game answers COMMODITY_SEARCH_RESULTS_UPDATED, never an item answer (11.12.2026,
+-- "Agility: 1 unanswered" - the AH log 17:59, 18:22, 19:09: 10309:0:65, a row "of Agility" whose item info had not come,
+-- so not known as one; 3 s each). The answer taken, and the item kept (db.commodity): its rows skipped from then on
+local function onCommodity(itemID)
+  local job, c, d = inflight, cur, getDB()
+  if not (job and type(itemID) == "number" and job.itemKey.itemID == itemID) then return end -- not ours
+  if d then
+    if type(d.commodity) ~= "table" then d.commodity = {} end
+    d.commodity[itemID] = true
+  end
+  inflight = nil
+  if c then
+    c.st.net = c.st.net + GetTime() - (job.sent or GetTime())
+    if #c.st.answers < 12 then c.st.answers[#c.st.answers + 1] = string.format("%d|commodity|%.1f", itemID, GetTime() - (job.sent or GetTime())) end
+    c.st.got, c.checked, c.readyAt = c.st.got + 1, c.checked + 1, GetTime()
+  end
+  updateUI()
+  C_Timer.After(0.05, sendNext)
+end
 
 -- Min profit / Min ROI / Max price changed: the deals not bought from yet, judged again with what their search found
 NS.Rejudge = function()
@@ -1166,7 +1187,7 @@ end
 local ev = CreateFrame("Frame")
 for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
   "AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "AUCTION_HOUSE_BROWSE_FAILURE", "ITEM_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_ADDED",
-  "PLAYER_LOGIN" }) do
+  "COMMODITY_SEARCH_RESULTS_UPDATED", "PLAYER_LOGIN" }) do
   pcall(ev.RegisterEvent, ev, e)
 end
 ev:SetScript("OnEvent", function(_, e, a1)
@@ -1224,6 +1245,7 @@ ev:SetScript("OnEvent", function(_, e, a1)
       -- the frame's work is done, and judging the rows took 33-125 ms; the look-ups wait a throttle cycle anyway)
       local fresh, t = e == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", GetTime()
       C_Timer.After(0.001, function() if ahOpen then onBrowse(fresh, t) end end)
+    elseif e == "COMMODITY_SEARCH_RESULTS_UPDATED" then onCommodity(a1)
     else onItem(a1, e == "ITEM_SEARCH_RESULTS_ADDED" and "added" or "event") end
   end
 end)
