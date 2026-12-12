@@ -1665,12 +1665,23 @@ local function leftWhy(r, minProfit, minRoi, now0)
   if r.kind ~= "vendor" and g.vendor and g.vendor > 0 and r.sell * (1 - AH_CUT) < PRM.VENDOR_X * g.vendor then return "vendor" end
 end
 
--- the deposits our posts pay against the vendor price (nil: not known yet)
+-- the deposits our posts pay against the vendor price, for 8 h. (12.12.2026: read from our 8 h posts only - none is
+-- left among the log's last lines since 6.12, "always 24 h", so it was nil and NS.BestPost counted every deposit as 0:
+-- 394 g a week the purchases of 8-11.12 were judged without.) From the 24 h posts, a third of theirs; else the 8 h
+-- ones; with neither DEP_X, what a 24 h post pays (0.600 x the vendor price on each of 164 posts)
 local function depositFactor(rk)
-  return NS.DepositFactor and NS.DepositFactor(db.log[rk] or {}, function(k)
-    local id = tonumber(tostring(k):match("^(%d+)"))
-    return id and select(3, itemMeta(id))
-  end, POST_HOURS)
+  if NS.DepositFactor then
+    local L = db.log[rk] or {}
+    local function vendorOf(k)
+      local id = tonumber(tostring(k):match("^(%d+)"))
+      return id and select(3, itemMeta(id))
+    end
+    local f = NS.DepositFactor(L, vendorOf, SELL_HOURS)
+    if f then return f * POST_HOURS / SELL_HOURS end
+    f = NS.DepositFactor(L, vendorOf, POST_HOURS)
+    if f then return f end
+  end
+  return PRM.DEP_X * POST_HOURS / SELL_HOURS
 end
 
 -- how fast a deal sells (the chance within 24 hours, the units expected sold), the deposits it may lose, its score
