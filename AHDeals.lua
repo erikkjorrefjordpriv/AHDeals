@@ -121,8 +121,10 @@ if type(AHDealsPrices) ~= "table" and type(AHDealsBase) == "table" then
     shared = true }
 end
 -- set from outside: Market.lua's params (tools/params.py), then Prices.lua's (the private pricing.py: the factors of the
--- price list fitted to what sold - 5.12.2026)
-for _, src in ipairs({ AHDealsMarket or false, AHDealsPrices or false }) do
+-- price list fitted to what sold - 5.12.2026), then Learned.lua's (the private flipsim.py: what our time is worth, how
+-- often a post sells after each round, the deposit - learnt from our own flips at each price-list build, each only
+-- when its simulation did no worse than the default - 12.12.2026)
+for _, src in ipairs({ AHDealsMarket or false, AHDealsPrices or false, AHDealsLearned or false }) do
   local M = type(src) == "table" and type(src.params) == "table" and src.params or {}
   for k, v in pairs(M) do
     if type(PRM[k]) == "number" and type(v) == "number" then PRM[k] = v end
@@ -4022,6 +4024,15 @@ ev:SetScript("OnEvent", function(_, e, arg)
   end
   if e == "ADDON_LOADED" then
     if arg ~= ADDON then return end
+    -- the health check of what the calculation stands on (Learned.lua, the private flipsim.py - 12.12.2026: the deposit
+    -- was 0 for six days and nothing said so): its warnings in the chat, and a warning when it is itself old
+    local H = AHDealsLearned
+    if type(H) == "table" then
+      if type(H.t) == "number" and time() - H.t > 12 * 3600 then
+        msg(string.format("|cffff9933the health check is %.0f h old - the watcher's tools may have stopped|r", (time() - H.t) / 3600))
+      end
+      for _, w in ipairs(type(H.warn) == "table" and H.warn or {}) do msg("|cffff9933" .. tostring(w) .. "|r") end
+    end
     AHDealsDB = type(AHDealsDB) == "table" and AHDealsDB or {}
     db = AHDealsDB
     if NS.UnpackDB then pcall(NS.UnpackDB, db) end -- the tables written as strings (Pack.lua), before anything reads them

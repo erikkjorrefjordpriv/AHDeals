@@ -92,6 +92,10 @@ def make(day=None):
     if extra:
         lines += ['', "## The market's sales for the price list (private pricing.py - Prices.lua, used after /reload)", '',
                   '```', run(extra, 3600), '```']  # (7.12.2026: with sell model 2 it takes ~30 minutes)
+    extra = private.script('flipsim.py')  # (the owner's: our flips as a truth table, the simulator, the health check)
+    if extra:
+        lines += ['', '## Our flips: health, what the numbers are today, the rules simulated (private flipsim.py - Learned.lua, '
+                  'used after /reload)', '', '```', run(extra, 1800), '```']
     extra = private.script('release.py')  # (the owner's: the shared price list on GitHub, from the price list above)
     if extra:
         lines += ['', '## The shared price list (private release.py - the GitHub release)', '', '```', run(extra), '```']
