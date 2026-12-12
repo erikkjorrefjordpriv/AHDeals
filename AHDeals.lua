@@ -66,10 +66,14 @@ local PRM = {
   -- the price list's sources and how sure it is (valueOf, 3.12.2026)
   W_OWN = 1, W_OWNE = 0.5, F_OWNE = 0.85, W_API = 0.5, F_API = 0.95, W_SOLD = 0.3, W_HIST = 0.2, W_PRIOR = 0.5,
   W_UNSOLD = 0.3, F_UNSOLD = 0.85, W_ALT = 0.5, F_ALT = 1.5, QTY_PER_SALE = 1,
-  -- ours that ran out in a row (NS.OwnRun, 12.12.2026). OWN_RUN: from that many rounds on, a key sells for F_OWNE x the
-  -- lowest price of them at most (valueOf). GIVE_UP: each round raises what the auction house must bring over a vendor
-  -- by that much x the vendor price (NS.SellPlan, on top of VENDOR_X) - with the two, an item ends sold or at a vendor
-  OWN_RUN = 2, GIVE_UP = 0.25,
+  -- ours that ran out in a row (NS.OwnRun, 12.12.2026). OWN_RUN: from that many rounds on, a key that ran out under
+  -- OWN_CAP sells for F_OWNE x the lowest price of them at most (valueOf; a dearer one keeps its price - our 950 posts
+  -- after one that ran out: a lower price sold 73 % against 64 % and brought less, it only saves posts, cheaply under
+  -- 1 g). One more post after r rounds sells with RUN_P x RUN_Q ^ r (those posts: 70 / 58 / 49 / 41 % after 1 / 2 / 3 /
+  -- 4 and more), else it loses its deposit, DEP_X x the vendor price (24 h): when that brings under RUN_MIN more than
+  -- the vendor pays, "sell to a vendor" (NS.SellPlan). Replayed on 29.11-12.12: 342 posts a week fewer for 43 g a week.
+  -- (The same day's first try, VENDOR_X + 0.25 x rounds, sent 112 units to the vendor of which 102 then sold.)
+  OWN_RUN = 2, OWN_CAP = 10000, RUN_P = 0.82, RUN_Q = 0.85, RUN_MIN = 2000, DEP_X = 0.6,
   -- valueOf: the shared price list (Base.lua, for those without Prices.lua) - W_BASE x (1 + the sales behind it, at most
   -- BASE_MAXN): one with no sale behind it weighs as the suffix model, one with 4 or more as 5 API sales
   W_BASE = 0.5, BASE_MAXN = 4,
@@ -1508,11 +1512,11 @@ local function valueOf(g, key)
     if conf == "high" then conf = "mid" end
     if (g.hThin or g.sfx) and not worth then return nil end -- as before: not known
   end
-  -- ours that ran out OWN_RUN rounds and more in a row (NS.OwnRun): it sells for F_OWNE x the lowest of them at most -
-  -- what it sells for is the list x VALUE_X, so the list is held under that / x. Each post that runs out after it was
-  -- made at the lowered price, so the ceiling falls with every round until it sells
+  -- ours that ran out OWN_RUN rounds and more in a row (NS.OwnRun), under OWN_CAP: it sells for F_OWNE x the lowest of
+  -- them at most - what it sells for is the list x VALUE_X, so the list is held under that / x. Each post that runs out
+  -- after it was made at the lowered price, so the ceiling falls with every round until it sells
   local rounds, low = NS.OwnRun(key, rk, now)
-  if rounds >= PRM.OWN_RUN and low then
+  if rounds >= PRM.OWN_RUN and low and low < PRM.OWN_CAP then
     local ceil = math.log(low * PRM.F_OWNE / (NS.ValueX and NS.ValueX(key, g.id) or PRM.VALUE_X))
     if lv > ceil then lv = ceil end
   end
@@ -3254,13 +3258,19 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
   if r.status == "guard" then r.price = r.top end
   r.vendor = vendor
   if vendor and vendor > 0 then
-    -- the more often ours ran out in a row, the more the auction house must bring: GIVE_UP x the vendor price more for
-    -- each round (12.12.2026, the owner on 4 belts that ran out 16 times: "how can I be told to try again?")
-    local rounds, _, ran = NS.OwnRun(key)
-    local plain = (NS.VENDOR_X or 1.5) * vendor
-    if r.status == "ready" and r.price * 0.95 < plain + PRM.GIVE_UP * rounds * vendor then
-      r.status = "vendor"
-      if r.price * 0.95 >= plain then r.gaveUp = ran end -- (the vendor only because it kept running out)
+    -- one more post of a key of ours that ran out r rounds in a row sells with RUN_P x RUN_Q ^ r, else its deposit is
+    -- lost: when that brings under RUN_MIN more than the vendor pays, it goes to the vendor (12.12.2026, the owner on 4
+    -- belts that ran out 16 times: "how can I be told to try again?")
+    if r.status == "ready" then
+      local net = r.price * 0.95
+      local rounds, _, ran = NS.OwnRun(key)
+      if net < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor"
+      elseif rounds >= 1 then
+        local q = PRM.RUN_P * PRM.RUN_Q ^ rounds
+        if q * (net - vendor) - (1 - q) * PRM.DEP_X * vendor < PRM.RUN_MIN then
+          r.status, r.gaveUp = "vendor", ran -- (the vendor only because it kept running out)
+        end
+      end
     end
     r.e = math.max(r.e, vendor)
   end
@@ -3394,7 +3404,9 @@ do
       line("Own " .. d .. " d " .. counts(#sold, #gone), #sold > 0 and span(sold) or ("unsold at " .. span(gone)))
       -- (the ceiling of valueOf: ours ran out OWN_RUN rounds and more in a row)
       local rounds, low, ran = NS.OwnRun(key, rk)
-      if rounds >= PRM.OWN_RUN and low then line("Ran out " .. ran .. " in a row", "at most " .. money(low * PRM.F_OWNE)) end
+      if rounds >= PRM.OWN_RUN and low and low < PRM.OWN_CAP then
+        line("Ran out " .. ran .. " in a row", "at most " .. money(low * PRM.F_OWNE))
+      end
     end
     -- the scans: each day's asking price (used while fresh)
     local hl = key and type(db.hist) == "table" and type(db.hist[rk]) == "table" and db.hist[rk][key]

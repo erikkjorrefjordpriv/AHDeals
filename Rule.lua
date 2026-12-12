@@ -18,15 +18,26 @@ local ADDON, NS = ...
 --    A line: "time|R or A|auctionID|key|price|value|sure|time left|k7|held/failed|cheaper than the value/all|
 --    factor %|today|shadow"
 --      R  a row of the search list not looked up: turned down by Min ROI (today 0; only when the shadow rule would
---         buy) or by the block above (today b); auctionID 0, no time left, no counts
---      A  a key of a look-up whose cheapest auction leaves Min profit: today 1 (a deal), 0 (not) or b (blocked)
+--         buy), by the block above (today b) or as a key that seldom sells (today s, 3. below); auctionID 0, no time
+--         left, no counts
+--      A  a key of a look-up whose cheapest auction leaves Min profit: today 1 (a deal), 0 (not), b (blocked) or s
+--         (a deal but for 3. below)
 --    k7 is the price list's "sold/ran out near its price/ran out/sold, any age/hours listed" as it was then, so any
 --    other rule (sold per hour listed) can be tried on the same lines afterwards. Each row and auction once a session.
+--
+-- 3. A key that seldom sells must leave more (NS.SlowProfit, 12.12.2026 - the owner: "remove the slow posts, so that
+--    we can buy the ones that sell fast instead"). Of our 3,239 units bought 3-9.12, those of keys with under 15 % of
+--    their auctions sold took 1.93 posts each and 28 % of them 3 posts or more; at 55 % and over 1.13 posts and 1.6 %.
+--      share = (sold + 1) / (sold + ran out + 3), the key's last 7 days (AHDealsPrices.k7, its 1st and 3rd number)
+--      buy when the profit >= max(Min profit, SLOW_MIN / share)
+--    Replayed on those units: 566 posts a week fewer (10 %) for 90 g a week (2 %). Only keys with a suffix (the price
+--    list has the 7 days of no other). What it turns down is in the shadow log as today "s".
 
 local HELD_FAILED_MAX = 2 -- units of the key that ran out, from which nothing more of it is bought
 local HELD_DAYS = 7 -- a unit nothing was heard of for so long is not held any more (sold, vendored, sent away)
 local SHADOW_KEEP, SHADOW_X = 8000, 0.25
 local MAIL_DAYS = 30 * 86400 -- a mail runs out 30 days after it was sent
+local SLOW_MIN = 1000 -- copper: the least a purchase must leave x the share of the key's auctions that sell
 
 -- our units of each key -------------------------------------------------------------------------------------------
 local held = { n = -1 } -- { n, last, at, map = { key = { held, failed } } }
@@ -173,7 +184,17 @@ local function on() -- only with the price list's 7 days: the shared list (Base.
   return P and type(P.k7) == "table"
 end
 
--- a row of the search list not looked up; today: "0" Min ROI, "b" the block
+-- what a purchase of the key must leave at least: Min profit, more the less of the key's auctions sell (3. above);
+-- and that share (nil: not judged - no suffix, or no price list with the 7 days)
+function NS.SlowProfit(key, minProfit)
+  minProfit = minProfit or 0
+  if not (key and on() and tostring(key):find("::[1-9]")) then return minProfit, nil end
+  local sold, _, ran = key7(key)
+  local share = (sold + 1) / (sold + ran + 3)
+  return math.max(minProfit, SLOW_MIN / share), share
+end
+
+-- a row of the search list not looked up; today: "0" Min ROI, "b" the block, "s" a key that seldom sells
 function NS.ShadowRow(key, price, v, conf, minProfit, today)
   if not (key and price and v and price > 0 and on()) then return end
   local id = key .. "@" .. price

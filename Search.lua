@@ -523,6 +523,11 @@ local function consider(d, job, st)
     if NS.ShadowRow then NS.ShadowRow(vkey, job.price, v, conf, minProfit, "b") end
     st.dear = st.dear + 1; return false
   end
+  -- a key that seldom sells must leave more (12.12.2026, Rule.lua NS.SlowProfit)
+  if NS.SlowProfit and net < NS.SlowProfit(vkey, minProfit) then
+    if NS.ShadowRow then NS.ShadowRow(vkey, job.price, v, conf, minProfit, "s") end
+    st.dear = st.dear + 1; return false
+  end
   local m = rejected[ikText(k)]
   if m and job.price == m.price and job.qty == m.qty and GetTime() - m.t < SAME_FOR and m.gen == ruleGen() then
     st.same = st.same + 1
@@ -579,6 +584,7 @@ NS.JudgeAuctions = function(all, key, v, conf, info, id, have)
   v = v and capValue(key, v)
   local maxQty = maxCopies(info) - (have or 0)
   if not (v and all and all[1]) or maxQty < 1 or (NS.BuyBlocked and NS.BuyBlocked(key)) then return nil end
+  if NS.SlowProfit then minProfit = NS.SlowProfit(key, minProfit) end -- (12.12.2026: a key that seldom sells)
   return judge(all, v, minProfit, roiFor(minRoi, conf), maxQty, key, info, id)
 end
 
@@ -1059,8 +1065,14 @@ local function onItem(itemKey, how)
       local capped
       v, capped = capValue(key, v)
       local blocked = NS.BuyBlocked and NS.BuyBlocked(key) -- (10.12.2026, Rule.lua: held copies that ran out)
-      local res = v and not blocked and judge(f.all, v, minProfit, roiFor(minRoi, conf), maxCopies(info), key, info, f.id, maxPrice)
-      if v and NS.ShadowAuction then NS.ShadowAuction(key, f.all, v, conf, minProfit, res and "1" or blocked and "b" or "0") end
+      -- (12.12.2026, Rule.lua NS.SlowProfit: a key that seldom sells must leave more - slow: a deal but for that)
+      local need, roi = NS.SlowProfit and NS.SlowProfit(key, minProfit) or minProfit, roiFor(minRoi, conf)
+      local res = v and not blocked and judge(f.all, v, need, roi, maxCopies(info), key, info, f.id, maxPrice)
+      local slow = v and not blocked and not res and need > minProfit
+        and judge(f.all, v, minProfit, roi, maxCopies(info), key, info, f.id, maxPrice)
+      if v and NS.ShadowAuction then
+        NS.ShadowAuction(key, f.all, v, conf, minProfit, res and "1" or blocked and "b" or slow and "s" or "0")
+      end
       if res then found = found + 1; f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
     if taught then resolveWaiting(d) end
