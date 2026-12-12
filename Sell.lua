@@ -222,6 +222,11 @@ local function decide(key, st)
   -- never next to what a vendor pays: the auction house must bring 1.5 x that after its cut, else the vendor
   if plan.status == "vendor" then
     st.status, st.note = "hold", "sell to a vendor (" .. money(plan.vendor) .. ") - " .. money(st.price) .. " on the AH is too close"
+    -- (it ran out too often for that little more than a vendor pays - NS.SellPlan, GIVE_UP)
+    if plan.gaveUp then
+      st.note = string.format("sell to a vendor (%s) - it ran out %d times in a row, %s on the AH is not worth another try",
+        money(plan.vendor), plan.gaveUp, money(st.price))
+    end
   end
   -- cheaper deals to buy first (buyFirst): Post next buys them, then posts ours at this price (or holds it back)
   if buyN then st.buyNote, st.status = st.status == "hold" and (st.note or "held back") or nil, "buy" end
