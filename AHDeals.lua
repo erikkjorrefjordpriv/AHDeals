@@ -79,6 +79,8 @@ local PRM = {
   -- second of play earns TIME_GOLD copper, a purchase takes BUY_SEC of them and a post POST_SEC. A unit of a key whose
   -- auctions sell to a share takes 1 / (SHARE_Q0 + SHARE_Q1 x share) posts and makes SHARE_R0 + SHARE_R1 x share of
   -- the profit planned.
+  -- SLOW_ON: 1 the buy rule of Rule.lua NS.SlowProfit decides, 0 it is logged only (12.12.2026: 0 until tried)
+  SLOW_ON = 0,
   TIME_GOLD = 700, BUY_SEC = 2.5, POST_SEC = 2, SHARE_Q0 = 0.48, SHARE_Q1 = 0.72, SHARE_R0 = 0.45, SHARE_R1 = 1,
   -- valueOf: the shared price list (Base.lua, for those without Prices.lua) - W_BASE x (1 + the sales behind it, at most
   -- BASE_MAXN): one with no sale behind it weighs as the suffix model, one with 4 or more as 5 API sales

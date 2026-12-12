@@ -194,7 +194,13 @@ end
 
 -- what a purchase of the key must leave at least: Min profit, or what the time it takes earns elsewhere (3. above);
 -- and that share (nil: not judged - no suffix, or no price list with the 7 days)
+-- (NS.SlowNeed: what the rule asks, always - for the shadow log; NS.SlowProfit: that only when PRM.SLOW_ON is 1, else
+-- Min profit. 12.12.2026: off, shadow only, until the simulator - tools - has tried it against today's rules)
 function NS.SlowProfit(key, minProfit)
+  if not (NS.P and NS.P.SLOW_ON == 1) then return minProfit or 0, nil end
+  return NS.SlowNeed(key, minProfit)
+end
+function NS.SlowNeed(key, minProfit)
   minProfit = minProfit or 0
   if not (key and on() and tostring(key):find("::[1-9]")) then return minProfit, nil end
   local P = NS.P
@@ -206,7 +212,8 @@ function NS.SlowProfit(key, minProfit)
   return math.max(minProfit, P.TIME_GOLD * (P.BUY_SEC + P.POST_SEC * posts) / kept), share
 end
 
--- a row of the search list not looked up; today: "0" Min ROI, "b" the block, "s" a key that seldom sells
+-- a row of the search list not looked up; today: "0" Min ROI, "b" the block, "s" a key that seldom sells (turned
+-- down), "S" one the rule would turn down while it is off (looked up all the same)
 function NS.ShadowRow(key, price, v, conf, minProfit, today)
   if not (key and price and v and price > 0 and on()) then return end
   local id = key .. "@" .. price

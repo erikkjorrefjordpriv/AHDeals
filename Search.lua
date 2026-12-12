@@ -524,9 +524,10 @@ local function consider(d, job, st)
     st.dear = st.dear + 1; return false
   end
   -- a key that seldom sells must leave more (12.12.2026, Rule.lua NS.SlowProfit)
-  if NS.SlowProfit and net < NS.SlowProfit(vkey, minProfit) then
-    if NS.ShadowRow then NS.ShadowRow(vkey, job.price, v, conf, minProfit, "s") end
-    st.dear = st.dear + 1; return false
+  if NS.SlowNeed and net < NS.SlowNeed(vkey, minProfit) then
+    local on = net < NS.SlowProfit(vkey, minProfit) -- (off: shadow only - PRM.SLOW_ON)
+    if NS.ShadowRow then NS.ShadowRow(vkey, job.price, v, conf, minProfit, on and "s" or "S") end
+    if on then st.dear = st.dear + 1; return false end
   end
   local m = rejected[ikText(k)]
   if m and job.price == m.price and job.qty == m.qty and GetTime() - m.t < SAME_FOR and m.gen == ruleGen() then
@@ -1070,8 +1071,11 @@ local function onItem(itemKey, how)
       local res = v and not blocked and judge(f.all, v, need, roi, maxCopies(info), key, info, f.id, maxPrice)
       local slow = v and not blocked and not res and need > minProfit
         and judge(f.all, v, minProfit, roi, maxCopies(info), key, info, f.id, maxPrice)
+      -- (the rule off - PRM.SLOW_ON: "S" a deal it would have turned down)
+      local would = res and NS.SlowNeed and NS.SlowNeed(key, minProfit) > need
+        and not judge(f.all, v, NS.SlowNeed(key, minProfit), roi, maxCopies(info), key, info, f.id, maxPrice)
       if v and NS.ShadowAuction then
-        NS.ShadowAuction(key, f.all, v, conf, minProfit, res and "1" or blocked and "b" or slow and "s" or "0")
+        NS.ShadowAuction(key, f.all, v, conf, minProfit, would and "S" or res and "1" or blocked and "b" or slow and "s" or "0")
       end
       if res then found = found + 1; f.rowKey, f.page, res.capped = job.itemKey, job.page, capped or nil; addDeal(key, f, v, how, res, conf, info) end -- rowKey: as the search list had it
     end
