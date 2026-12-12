@@ -25,19 +25,27 @@ local ADDON, NS = ...
 --    k7 is the price list's "sold/ran out near its price/ran out/sold, any age/hours listed" as it was then, so any
 --    other rule (sold per hour listed) can be tried on the same lines afterwards. Each row and auction once a session.
 --
--- 3. A key that seldom sells must leave more (NS.SlowProfit, 12.12.2026 - the owner: "remove the slow posts, so that
---    we can buy the ones that sell fast instead"). Of our 3,239 units bought 3-9.12, those of keys with under 15 % of
---    their auctions sold took 1.93 posts each and 28 % of them 3 posts or more; at 55 % and over 1.13 posts and 1.6 %.
---      share = (sold + 1) / (sold + ran out + 3), the key's last 7 days (AHDealsPrices.k7, its 1st and 3rd number)
---      buy when the profit >= max(Min profit, SLOW_MIN / share)
---    Replayed on those units: 566 posts a week fewer (10 %) for 90 g a week (2 %). Only keys with a suffix (the price
---    list has the 7 days of no other). What it turns down is in the shadow log as today "s".
+-- 3. A purchase must pay for the time it takes (NS.SlowProfit, 12.12.2026 - the owner: "remove the slow posts, so that
+--    we can buy the ones that sell fast instead", and of a threshold of 10 s or 15 s: "arbitrary numbers to me - there
+--    ought to be a model for it"). The model, each number measured on our own log of 8-12.12:
+--      a second of play earns TIME_GOLD: 5,500-6,200 g of profit in 21 hours of sessions, 0.07 g
+--      a purchase takes BUY_SEC 2.5 s of it, a post POST_SEC 2 s with its mail
+--      share  = (sold + 1) / (sold + ran out + 3), the key's last 7 days (AHDealsPrices.k7, its 1st and 3rd number)
+--      posts  = 1 / clamp(SHARE_Q0 + SHARE_Q1 x share, 0.50, 0.92): the posts a unit of the key takes, 1.8 at a share
+--               under 15 %, 1.1 at 55 % and over (3,487 units)
+--      kept   = clamp(SHARE_R0 + SHARE_R1 x share, 0.45, 1.15): the profit made of the profit planned - half of it
+--               at a share under 15 %, all of it at 50 %
+--      buy when the profit x kept >= TIME_GOLD x (BUY_SEC + POST_SEC x posts), and Min profit as before
+--    That is 28 s at a share of 80 %, 36 s at 50 %, 47 s at 33 % (and a key with no auctions), 61 s at 20 %, 78 s at
+--    10 %. Units under it earned 0.04-0.07 g a second of our time, units of fast keys 0.10-0.13. Replayed on the
+--    units of 8-11.12: a quarter of the purchases, 530 g a week of 7,300, 2.5 hours a week - 213 g an hour, under the
+--    252 an hour of play earns. Only keys with a suffix (the price list has the 7 days of no other). What it turns
+--    down is in the shadow log as today "s". (The same day's first rule: 10 s / share.)
 
 local HELD_FAILED_MAX = 2 -- units of the key that ran out, from which nothing more of it is bought
 local HELD_DAYS = 7 -- a unit nothing was heard of for so long is not held any more (sold, vendored, sent away)
 local SHADOW_KEEP, SHADOW_X = 8000, 0.25
 local MAIL_DAYS = 30 * 86400 -- a mail runs out 30 days after it was sent
-local SLOW_MIN = 1000 -- copper: the least a purchase must leave x the share of the key's auctions that sell
 
 -- our units of each key -------------------------------------------------------------------------------------------
 local held = { n = -1 } -- { n, last, at, map = { key = { held, failed } } }
@@ -184,14 +192,18 @@ local function on() -- only with the price list's 7 days: the shared list (Base.
   return P and type(P.k7) == "table"
 end
 
--- what a purchase of the key must leave at least: Min profit, more the less of the key's auctions sell (3. above);
+-- what a purchase of the key must leave at least: Min profit, or what the time it takes earns elsewhere (3. above);
 -- and that share (nil: not judged - no suffix, or no price list with the 7 days)
 function NS.SlowProfit(key, minProfit)
   minProfit = minProfit or 0
   if not (key and on() and tostring(key):find("::[1-9]")) then return minProfit, nil end
+  local P = NS.P
+  if not (P and P.TIME_GOLD) then return minProfit, nil end
   local sold, _, ran = key7(key)
   local share = (sold + 1) / (sold + ran + 3)
-  return math.max(minProfit, SLOW_MIN / share), share
+  local posts = 1 / math.min(0.92, math.max(0.50, P.SHARE_Q0 + P.SHARE_Q1 * share))
+  local kept = math.min(1.15, math.max(0.45, P.SHARE_R0 + P.SHARE_R1 * share))
+  return math.max(minProfit, P.TIME_GOLD * (P.BUY_SEC + P.POST_SEC * posts) / kept), share
 end
 
 -- a row of the search list not looked up; today: "0" Min ROI, "b" the block, "s" a key that seldom sells

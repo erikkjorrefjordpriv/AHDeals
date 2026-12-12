@@ -70,10 +70,16 @@ local PRM = {
   -- OWN_CAP sells for F_OWNE x the lowest price of them at most (valueOf; a dearer one keeps its price - our 950 posts
   -- after one that ran out: a lower price sold 73 % against 64 % and brought less, it only saves posts, cheaply under
   -- 1 g). One more post after r rounds sells with RUN_P x RUN_Q ^ r (those posts: 70 / 58 / 49 / 41 % after 1 / 2 / 3 /
-  -- 4 and more), else it loses its deposit, DEP_X x the vendor price (24 h): when that brings under RUN_MIN more than
-  -- the vendor pays, "sell to a vendor" (NS.SellPlan). Replayed on 29.11-12.12: 342 posts a week fewer for 43 g a week.
+  -- 4 and more), else it loses its deposit, DEP_X x the vendor price (24 h): when that brings less over the vendor than
+  -- the post's time is worth (TIME_GOLD x POST_SEC, below), "sell to a vendor" (NS.SellPlan). Replayed on 29.11-12.12
+  -- at 10 s and at 20 s: 128 and 342 posts a week fewer for 13 and 43 g a week.
   -- (The same day's first try, VENDOR_X + 0.25 x rounds, sent 112 units to the vendor of which 102 then sold.)
-  OWN_RUN = 2, OWN_CAP = 10000, RUN_P = 0.82, RUN_Q = 0.85, RUN_MIN = 2000, DEP_X = 0.6,
+  OWN_RUN = 2, OWN_CAP = 10000, RUN_P = 0.82, RUN_Q = 0.85, DEP_X = 0.6,
+  -- what our time is worth (12.12.2026, measured on the log of 8-12.12; Rule.lua NS.SlowProfit has the whole of it): a
+  -- second of play earns TIME_GOLD copper, a purchase takes BUY_SEC of them and a post POST_SEC. A unit of a key whose
+  -- auctions sell to a share takes 1 / (SHARE_Q0 + SHARE_Q1 x share) posts and makes SHARE_R0 + SHARE_R1 x share of
+  -- the profit planned.
+  TIME_GOLD = 700, BUY_SEC = 2.5, POST_SEC = 2, SHARE_Q0 = 0.48, SHARE_Q1 = 0.72, SHARE_R0 = 0.45, SHARE_R1 = 1,
   -- valueOf: the shared price list (Base.lua, for those without Prices.lua) - W_BASE x (1 + the sales behind it, at most
   -- BASE_MAXN): one with no sale behind it weighs as the suffix model, one with 4 or more as 5 API sales
   W_BASE = 0.5, BASE_MAXN = 4,
@@ -3259,15 +3265,15 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
   r.vendor = vendor
   if vendor and vendor > 0 then
     -- one more post of a key of ours that ran out r rounds in a row sells with RUN_P x RUN_Q ^ r, else its deposit is
-    -- lost: when that brings under RUN_MIN more than the vendor pays, it goes to the vendor (12.12.2026, the owner on 4
-    -- belts that ran out 16 times: "how can I be told to try again?")
+    -- lost: when that brings less over the vendor than the post's time is worth, it goes to the vendor (12.12.2026,
+    -- the owner on 4 belts that ran out 16 times: "how can I be told to try again?")
     if r.status == "ready" then
       local net = r.price * 0.95
       local rounds, _, ran = NS.OwnRun(key)
       if net < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor"
       elseif rounds >= 1 then
         local q = PRM.RUN_P * PRM.RUN_Q ^ rounds
-        if q * (net - vendor) - (1 - q) * PRM.DEP_X * vendor < PRM.RUN_MIN then
+        if q * (net - vendor) - (1 - q) * PRM.DEP_X * vendor < PRM.TIME_GOLD * PRM.POST_SEC then
           r.status, r.gaveUp = "vendor", ran -- (the vendor only because it kept running out)
         end
       end
