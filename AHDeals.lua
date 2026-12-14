@@ -2424,6 +2424,7 @@ NS.BuyLog = function(b, outcome, a)
     local now = time()
     for id, t in pairs(db.gone) do if now - t >= NS.GONE_FOR then db.gone[id] = nil end end
     db.gone[a.id] = now
+    if NS.GONE_BY[outcome] and NS.ExpLog then pcall(NS.ExpLog, b, a) end
   end
   if type(db.buyLog) ~= "table" then db.buyLog = {} end
   local L = db.buyLog
@@ -2432,6 +2433,37 @@ NS.BuyLog = function(b, outcome, a)
     (tostring(b.err or ""):gsub("|", "/")), tostring(b.r and b.r.page or ""))
   if #L > 550 then
     local drop = #L - 500
+    for i = 1, #L - drop do L[i] = L[i + drop] end
+    for i = #L, #L - drop + 1, -1 do L[i] = nil end
+  end
+end
+-- 14.12.2026 (the owner: "we must compare what the model expected with what we got"): what each unit bought was
+-- expected to bring, written the moment it is known bought (money, money-late, look-bought). db.plan says it per key
+-- and its chance has been 0 since 4.12; this is per auction. db.expLog, the last EXP_KEEP lines (Pack.lua joins them,
+-- tools/ahdata.py keeps them, table elog):
+--   "time|key|auctionID|unit price|units|value|value capped|usual cheapest|sell price|hours|chance a post|each brings|
+--    min profit|min ROI|sure|auctions of the key|left after ours|held/failed|k7|vendor|price from|where"
+--   each brings: SellPlan's expected money a unit (after the cut, deposits and waiting); where: B the Buy list, F the
+--   Sell page's buy first; held/failed: our units of the key before it (Rule.lua NS.Held)
+NS.EXP_KEEP = 4000
+NS.ExpLog = function(b, a)
+  local r = b and b.r
+  if not (db and r and a and a.id) then return end
+  local x, key = r.exp or {}, r.key or b.key
+  local v = x.v or r.worth
+  local capped = v and NS.CapWorth and NS.CapWorth(key, v) or v
+  local fair = NS.MarketFair and NS.MarketFair(key)
+  local k7 = NS.Key7 and select(6, NS.Key7(key)) or ""
+  local n0 = function(z) return z and string.format("%.0f", z) or "" end
+  local line = table.concat({ time(), key or "?", tostring(a.id), n0(a.unit or a.price), a.q or 1, n0(v), n0(capped),
+    n0(fair), n0(r.sell), r.hours or "", r.odds and string.format("%.3f", r.odds) or "", n0(x.each), n0(x.mp),
+    x.mr and string.format("%.3f", x.mr) or "", tostring(r.conf or ""):sub(1, 1), x.n or "", r.others or "",
+    (x.held or 0) .. "/" .. (x.failed or 0), k7, n0(x.vendor), x.src or "", r.buyFirst and "F" or "B" }, "|")
+  if type(db.expLog) ~= "table" then db.expLog = {} end
+  local L = db.expLog
+  L[#L + 1] = line:gsub("~", "-")
+  if #L > NS.EXP_KEEP + 500 then
+    local drop = #L - NS.EXP_KEEP
     for i = 1, #L - drop do L[i] = L[i + drop] end
     for i = #L, #L - drop + 1, -1 do L[i] = nil end
   end
@@ -4257,6 +4289,59 @@ function NS.Log(kind, key, name, qty, a, b, c, mail, chance, ratio, plan, ctx)
   -- a sale or an expiry tells the price list something new about the item (its own sales weigh the most)
   if (kind == "S" or kind == "E") and key and NS.ForgetValue then NS.ForgetValue(key) end
 end
+
+-- Vendor sales (14.12.2026, the owner: "AHDeals keeps track live of all we buy and sell - what we take from the mailbox
+-- and what we sell to a vendor"): "V" in the log, a = what the vendor paid (all of it). Selling = using a bag item
+-- while a merchant is open; read right after the click, while the item is still in its slot (as the friend's
+-- Dealinator does), and logged only once the money went up by it (within VENDOR_WAIT s): a click on the buyback tab,
+-- or one the merchant refused, is no sale. Uncommon and better only (no grey or white junk). Rule.lua NS.Held takes
+-- the unit away; tools/ahdata.py ends its flip with outcome "vendor". (A function of its own: the main chunk is at
+-- Lua's 200 locals.)
+;(function()
+  local VENDOR_WAIT, VENDOR_QUALITY = 5, 2
+  local pending, money0, merchant = {}, nil, false
+  local lastBag, lastSlot, lastT
+  local function onUse(bag, slot)
+    if not (db and merchant and bag and slot) then return end
+    local now = GetTime()
+    if lastBag == bag and lastSlot == slot and lastT == now then return end -- (both hooks for one click)
+    lastBag, lastSlot, lastT = bag, slot, now
+    local link, count
+    if C_Container and C_Container.GetContainerItemInfo then
+      local i = C_Container.GetContainerItemInfo(bag, slot)
+      if type(i) == "table" and not i.hasNoValue then link, count = i.hyperlink, i.stackCount end
+    elseif GetContainerItemInfo then
+      local _, c, _, _, _, _, l = GetContainerItemInfo(bag, slot)
+      link, count = l, c
+    end
+    local id = type(link) == "string" and tonumber(link:match("item:(%d+)"))
+    if not id then return end
+    local _, _, sell, _, quality = itemMeta(id)
+    if not (sell and sell > 0) or (quality or 0) < VENDOR_QUALITY then return end
+    count = math.max(1, tonumber(count) or 1)
+    if #pending == 0 then money0 = GetMoney() end
+    pending[#pending + 1] = { link = link, q = count, price = sell * count, t = now }
+  end
+  local f = CreateFrame("Frame")
+  for _, e in ipairs({ "MERCHANT_SHOW", "MERCHANT_CLOSED", "PLAYER_MONEY" }) do pcall(f.RegisterEvent, f, e) end
+  f:SetScript("OnEvent", function(_, e)
+    if e == "MERCHANT_SHOW" then merchant = true
+    elseif e == "MERCHANT_CLOSED" then merchant = false
+    elseif e == "PLAYER_MONEY" and #pending > 0 then
+      local now = GetMoney()
+      local gain = now - (money0 or now)
+      money0 = now
+      while pending[1] and GetTime() - pending[1].t > VENDOR_WAIT do table.remove(pending, 1) end
+      while pending[1] and gain >= pending[1].price do
+        local p = table.remove(pending, 1)
+        gain = gain - p.price
+        pcall(NS.Log, "V", variantKey(p.link), p.link:match("%[(.-)%]"), p.q, p.price)
+      end
+    end
+  end)
+  if C_Container and C_Container.UseContainerItem then hooksecurefunc(C_Container, "UseContainerItem", onUse) end
+  if type(UseContainerItem) == "function" then hooksecurefunc("UseContainerItem", onUse) end
+end)()
 
 -- "Auction expired: %s" -> a pattern for the subject of such a mail
 local function subjectPattern(fmt, fallback)

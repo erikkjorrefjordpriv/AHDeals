@@ -25,12 +25,16 @@ def ours(db, since, label):
     old24 = [r for r in rows if now - r[0] >= DAY]
     in24 = sum(1 for r in old24 if r[2] and r[2] - r[0] <= DAY)
     open_ = [r for r in rows if r[4] == 'open']; unsold = [r for r in rows if r[4] == 'unsold']
+    vend = [r for r in rows if r[4] == 'vendor']  # (14.12.2026: sold to a vendor, the Lua log's V)
     out = ['- %s: %d bought for %s · %d sold, profit %s (ROI %.0f %%) · median %.1f h to sold' % (
         label, len(rows), g(sum(r[1] for r in rows)), len(sold), g(profit), 100 * profit / max(1, cost_sold),
         statistics.median(hrs) if hrs else 0)]
     out.append('  - sold within 24 h: %s · still out: %d (%s tied up) · came back unsold: %d (%s)' % (
         '%d of %d (%.0f %%)' % (in24, len(old24), 100 * in24 / len(old24)) if old24 else '-', len(open_),
         g(sum(r[1] for r in open_)), len(unsold), g(sum(r[1] for r in unsold))))
+    if vend:
+        out.append('  - sold to a vendor: %d, cost %s, the vendor paid %s' % (
+            len(vend), g(sum(r[1] for r in vend)), g(sum(r[3] or 0 for r in vend))))
     planned = [r for r in sold if r[5]]
     if planned:
         ratio = statistics.median(r[3] / 0.95 / r[5] for r in planned)

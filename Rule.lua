@@ -77,6 +77,17 @@ local function build(L)
           for j = 1, #U do if U[j].s == 1 and (not u or U[j].t < u.t) then u = U[j] end end
           if u then u.s, u.f, u.t = 2, u.f + 1, t end
         end
+      elseif kind == "V" then -- sold to a vendor (14.12.2026): one in the bags - back from the AH first, the oldest
+        for _ = 1, q do
+          local at
+          for want = 2, 0, -2 do
+            for j = 1, #U do
+              if U[j].s == want and (not at or (U[j].t or 0) < (U[at].t or 0)) then at = j end
+            end
+            if at then break end
+          end
+          if at then table.remove(U, at) end
+        end
       elseif kind == "X" or kind == "S" then
         local skip = false
         if kind == "X" then

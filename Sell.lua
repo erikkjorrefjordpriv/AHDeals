@@ -148,7 +148,8 @@ local function buyFirst(key, st, worth, conf, info)
     if res then
       r = { key = key, itemKey = st.itemKey, list = {}, ids = {}, qty = res.qty, left = res.qty, hi = res.hi, gen = st.lookGen,
         at = time(), have = boughtHere[key] or 0, sell = res.sell, cost = res.cost, next = res.next, others = res.others,
-        g = { id = st.id, name = st.name, tex = st.tex, quality = st.quality } }
+        hours = res.hours, odds = res.odds, exp = res.exp, conf = conf, buyFirst = true,
+        g ={ id = st.id, name = st.name, tex = st.tex, quality = st.quality } }
       for i, a in ipairs(res.list) do r.list[i], r.ids[a.id] = a, true end
       st.buyR = r
     end

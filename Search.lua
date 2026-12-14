@@ -572,8 +572,13 @@ local function judge(all, v, minProfit, minRoi, maxQty, key, info, id, maxPrice)
       local list, qty, cost = {}, 0, 0
       for i = 1, k do list[i] = all[i]; qty, cost = qty + all[i].q, cost + all[i].price end
       local profit = each * qty - cost
+      -- what the deal was judged by, for the expectation log once a unit is bought (NS.ExpLog, 14.12.2026)
+      local held, failed = 0, 0
+      if NS.Held then held, failed = NS.Held(key) end
+      local exp = { v = v, each = each, mp = minProfit, mr = minRoi, n = #all, held = held, failed = failed,
+        vendor = plan and plan.vendor, src = plan and plan.src }
       return { list = list, qty = qty, left = qty, cost = cost, sell = sell, hi = u, lo = all[1].unit, profit = profit,
-        roi = profit / cost, next = nxt, others = #all - k, hours = plan and plan.hours, odds = plan and plan.odds }
+        roi = profit / cost, next = nxt, others = #all - k, hours = plan and plan.hours, odds = plan and plan.odds, exp = exp }
     end
   end
 end

@@ -48,6 +48,10 @@ Filled by archive.py each time the game writes its saved variables (and by hand:
             tools/timing.py
   alog      every query sent to the auction house and the throttle's events (AHDeals db.ahLog, Record.lua, from
             8.12.2026): "time|ms|what|who|ready" - what holds the throttle when a click finds it busy
+  elog      what each unit bought was expected to bring, the moment it was known bought (AHDeals db.expLog, NS.ExpLog, from
+            14.12.2026): "time|key|auctionID|unit price|units|value|value capped|usual cheapest|sell price|hours|
+            chance a post|each brings|min profit|min ROI|sure|auctions of the key|left after ours|held/failed|k7|vendor|
+            price from|where (B Buy list, F Sell page)"
   slog      the shadow log of the buy rule (AHDeals db.shadowLog, Rule.lua, from 10.12.2026): what a rule that follows
             how the key sells would have said of each row and look-up, next to what today's rule said -
             "time|R or A|auctionID|key|price|value|sure|time left|k7|held/failed|cheaper/all|factor %|today|shadow"
@@ -98,6 +102,7 @@ create table if not exists blog (line text primary key) without rowid;
 create table if not exists plog (line text primary key) without rowid;
 create table if not exists alog (line text primary key) without rowid;
 create table if not exists slog (line text primary key) without rowid;
+create table if not exists elog (line text primary key) without rowid;
 '''
 MAIL_DAYS = 30  # an auction house mail runs out 30 days after the event (a sale's mail comes an hour later, the same 30)
 
@@ -189,16 +194,18 @@ def walk(path, wanted):
 def read_sv(path):
     log, stats, deals, scan_t, searches = defaultdict(dict), {}, defaultdict(list), {}, []
     values, info, vendor = {}, {}, {}
-    times, blog, plog, alog, slog = [], [], [], [], []
+    times, blog, plog, alog, slog, elog = [], [], [], [], [], []
     for keys, key, v in walk(path, [('log',), ('stats',), ('snapshot',), ('pending',), ('searches',), ('values',),
                                     ('valueInfo',), ('vendor',), ('searchTimes',), ('buyLog',),
-                                    ('postLog',), ('ahLog',), ('shadowLog',)]):
+                                    ('postLog',), ('ahLog',), ('shadowLog',), ('expLog',)]):
         if keys == ('searchTimes',) and isinstance(v, str):
             times.append(v)
         elif keys == ('ahLog',) and isinstance(v, str):
             alog.extend(x for x in v.split('~') if x)  # (Pack.lua joins the lines by ~ at logout, 8.12.2026)
         elif keys == ('shadowLog',) and isinstance(v, str):
             slog.extend(x for x in v.split('~') if x)
+        elif keys == ('expLog',) and isinstance(v, str):
+            elog.extend(x for x in v.split('~') if x)
         elif keys == ('buyLog',) and isinstance(v, str):
             blog.append(v)
         elif keys == ('postLog',) and isinstance(v, str):
@@ -226,7 +233,7 @@ def read_sv(path):
             deals[keys[:-1]].append(v)
     by_t = {scan_t[k]: lines for k, lines in deals.items() if k in scan_t}
     vals = {k: (v, info.get(k)) for k, v in values.items()}
-    return log, stats, by_t, searches, vals, vendor, times, blog, plog, alog, slog
+    return log, stats, by_t, searches, vals, vendor, times, blog, plog, alog, slog, elog
 
 
 def search_rows(realm, line):
@@ -417,12 +424,13 @@ def values_at(t, db=None):
 
 
 def add_sv(db, path):
-    log, stats, deals, searches, vals, vendor, times, blog, plog, alog, slog = read_sv(path)
+    log, stats, deals, searches, vals, vendor, times, blog, plog, alog, slog, elog = read_sv(path)
     db.executemany('insert or ignore into stimes values (?)', [(x,) for x in times])
     db.executemany('insert or ignore into blog values (?)', [(x,) for x in blog])
     db.executemany('insert or ignore into plog values (?)', [(x,) for x in plog])
     db.executemany('insert or ignore into alog values (?)', [(x,) for x in alog])
     db.executemany('insert or ignore into slog values (?)', [(x,) for x in slog])
+    db.executemany('insert or ignore into elog values (?)', [(x,) for x in elog])
     db.executemany('insert or ignore into searches values (?,?,?,?,?,?,?,?,?,?,?,?,?)',
                    [r for realm, line in searches for r in search_rows(realm, line)])
     db.executemany('update items set stats = ? where key = ?', [(v, k) for k, v in stats.items()])
@@ -487,6 +495,12 @@ def make_flips(db):
             for r in open_[name]:
                 r['expired'] += 1 if kind == 'E' else 0
                 break
+        elif kind == 'V':  # sold to a vendor (14.12.2026): the flip ends there, at what the vendor paid
+            for _ in range(int(qty)):
+                if not open_[name]:
+                    break
+                r = open_[name].popleft()
+                r['sold'], r['paid'], r['net'], r['vendor'] = at, a / qty, a / qty, True
         elif kind == 'X':  # the sale seen at the auction house: its time; the mail (S) brings the money
             for _ in range(int(qty)):
                 if not open_[name]:
@@ -505,7 +519,7 @@ def make_flips(db):
                 r = open_[name].popleft()
                 r['sold'], r['paid'], r['net'] = at, a / qty, (a - (c or 0)) / qty
     for r in rows:
-        r['outcome'] = 'sold' if r['sold'] else ('unsold' if r['expired'] else 'open')
+        r['outcome'] = 'vendor' if r.get('vendor') else 'sold' if r['sold'] else ('unsold' if r['expired'] else 'open')
         db.execute('insert into flips values (?,?,?,?,?,?,?,?,?,?,?,?,?,?)', tuple(r[k] for k in (
             'key', 'name', 'bought', 'cost', 'plan_sell', 'plan_path', 'plan_chance', 'plan_alts', 'plan_allowed', 'sold',
             'paid', 'net', 'expired', 'outcome')))
