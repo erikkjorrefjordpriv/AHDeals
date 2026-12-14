@@ -3338,7 +3338,7 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
       r.price = math.max(1, math.min(r.price, math.floor(lastP * (1 - PRM.STEP_DOWN))))
       if r.price < old and old > 0 then r.e = r.e * r.price / old end
     end
-    r.step = lastK
+    r.step, r.last = lastK, lastP
     if r.price ~= old then
       r.src = "step"
       r.odds = NS.SellOdds(info, { copies = copies, price = r.price, worth = worth, cheapest = cheapest, hours = r.hours,

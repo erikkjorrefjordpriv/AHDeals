@@ -216,8 +216,9 @@ local function decide(key, st)
       t and t.s or 0, t and t.n or 0)
   elseif plan.src == "step" then
     -- (14.12.2026, NS.SellPlan: from our last post of the key)
-    st.src = string.format("%d%% of its worth (%s last time)", math.floor(100 * plan.price / plan.worth + 0.5),
-      plan.step == "S" and "sold - up" or "came back - down")
+    -- (15.12.2026: "94% - sold, up" read as a fall - the step is from our last price, not the worth)
+    st.src = string.format("%d%% of its worth (%s %s last time)", math.floor(100 * plan.price / plan.worth + 0.5),
+      plan.step == "S" and "sold for" or "came back at", money(plan.last or 0))
   elseif plan.src == "lift" then
     st.src = string.format("%d%% of its worth (nothing cheaper close)", math.floor(100 * plan.price / plan.worth + 0.5))
   elseif plan.src == "worth" then st.src = "worth (under the cheapest)"
