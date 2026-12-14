@@ -107,6 +107,12 @@ local PRM = {
   -- SELL_LIFT x its worth, under the cheapest (6.12.2026, the price trial's first posts: 1.2 x and 1.35 x brought 0.99 -
   -- 1.01 x the worth against 0.85 at 1.0 x, sold 66-83 %; with the cheapest other 1.1-1.3 x no gain seen). 1: off
   SELL_LIFT = 1.2,
+  -- the next post of a key from our last (NS.SellPlan, 14.12.2026 - the owner: "unsold back: lower the price, sold: raise
+  -- it next time"): sold -> at least STEP_UP over its price, ran out -> at most STEP_DOWN under it; STEP_MAX x its worth
+  -- at most. Measured on 10 872 of our posts (3-13.12), the next post of the same key within 3 days: after a sale, the
+  -- same price sold 82 %, 8 % and more over it 81 % (revenue a post 0.83 -> 1.06 x the last price); after a return, the
+  -- same price sold 37 %, 8 % and more under it 64 %. The steps settle where q x up = (1 - q) x down: 60 % sold a post.
+  STEP_UP = 0.08, STEP_DOWN = 0.12, STEP_MAX = 1.4,
   -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
   -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
   VALUE_X = 1,
@@ -726,6 +732,14 @@ NS.OwnRun = function(key, rk, now)
     newer = o[2]
   end
   return rounds, low, n
+end
+-- our last post of a key with an outcome, HALF_OWN days at most: its price each (a sale: what it brought) and "S" sold
+-- or "E" came back (NS.SellPlan's step, 14.12.2026); nil without one
+NS.OwnLast = function(key, rk, now)
+  local own = key and ownSales(rk or realmKey())[key]
+  local o = own and own[#own]
+  if not o or (now or time()) - o[2] > PRM.HALF_OWN * 86400 then return nil end
+  return o[1], o[3]
 end
 local SRC_LETTER = { own = "o", api = "a", sold = "s", hist = "h", prior = "x", unsold = "u", alt = "c", fam = "f", base = "b" }
 
@@ -3309,6 +3323,26 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     if best.price < r.top then r.src = "faster" end
   else r.price, r.e = r.top, 0.95 * r.top end -- (no sales known at all: the price, as it is)
   if r.status == "guard" then r.price = r.top end
+  -- the step from our last post of the key (PRM.STEP_UP / STEP_DOWN): over a sale, under a return - never over the
+  -- cheapest other, nor STEP_MAX x its worth. Down, what a unit brings goes down with it (the buy side counts that);
+  -- up, it stays (a step up buys nothing more)
+  local lastP, lastK = NS.OwnLast(key)
+  if lastP and lastP > 0 and r.status == "ready" then
+    local cap = math.floor(math.min(cheapest and cheapest - 1 or math.huge, worth * PRM.STEP_MAX))
+    local old = r.price
+    if lastK == "S" then
+      r.price = math.max(r.price, math.min(cap, math.floor(lastP * (1 + PRM.STEP_UP))))
+    else
+      r.price = math.max(1, math.min(r.price, math.floor(lastP * (1 - PRM.STEP_DOWN))))
+      if r.price < old and old > 0 then r.e = r.e * r.price / old end
+    end
+    r.step = lastK
+    if r.price ~= old then
+      r.src = "step"
+      r.odds = NS.SellOdds(info, { copies = copies, price = r.price, worth = worth, cheapest = cheapest, hours = r.hours,
+        x = NS.ValueX(key, id), key = key }) or r.odds
+    end
+  end
   r.vendor = vendor
   if vendor and vendor > 0 then
     -- one more post of a key of ours that ran out r rounds in a row sells with RUN_P x RUN_Q ^ r, else its deposit is
@@ -3327,7 +3361,8 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     end
     r.e = math.max(r.e, vendor)
   end
-  local case = first and r.status == "ready" and NS.TrialCase(worth, cheapest)
+  -- (a key we posted before steps from that instead: no trial or lift over it)
+  local case = first and not r.step and r.status == "ready" and NS.TrialCase(worth, cheapest)
   -- (the trial only when ticked on the Sell page - db.priceTrial, off by default: 6.12.2026)
   local a = case and db.priceTrial and NS.TrialPick(key, case, worth, cheapest, r.price)
   if a then
