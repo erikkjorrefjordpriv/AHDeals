@@ -112,7 +112,9 @@ local PRM = {
   -- at most. Measured on 10 872 of our posts (3-13.12), the next post of the same key within 3 days: after a sale, the
   -- same price sold 82 %, 8 % and more over it 81 % (revenue a post 0.83 -> 1.06 x the last price); after a return, the
   -- same price sold 37 %, 8 % and more under it 64 %. The steps settle where q x up = (1 - q) x down: 60 % sold a post.
-  STEP_UP = 0.08, STEP_DOWN = 0.12, STEP_MAX = 1.4,
+  -- (STEP_MAX 1.25 since 15.12.2026, was 1.4: a step up from a SELL_LIFT post went to 1.3-1.4 x; posts over 1.23 x
+  -- sold 63-67 % and brought 0.86 x the worth a post, against 78 % and 0.93 x at 1.2 x - 137 posts)
+  STEP_UP = 0.08, STEP_DOWN = 0.12, STEP_MAX = 1.25,
   -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
   -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
   VALUE_X = 1,
