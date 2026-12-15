@@ -70,8 +70,8 @@ end
 local HOURS = { 2, 8, 24 }
 local REQUIRED = { "SendSearchQuery", "GetItemKeyFromItem", "GetItemCommodityStatus", "PostItem", "PostCommodity" }
 local COLS = { -- title, justify, x, width
-  { "Lvl", "RIGHT", 44, 20 }, { "Type", "LEFT", 70, 80 }, { "Item", "LEFT", 154, 124 }, { "Qty", "RIGHT", 280, 28 },
-  { "Price each", "RIGHT", 312, 86 }, { "Price from", "LEFT", 406, 186 },
+  { "Lvl", "RIGHT", 44, 20 }, { "Type", "LEFT", 70, 70 }, { "Item", "LEFT", 144, 118 }, { "Qty", "RIGHT", 264, 22 },
+  { "Price each", "RIGHT", 290, 80 }, { "24 h", "CENTER", 378, 34 }, { "Your last posts", "LEFT", 420, 172 },
 }
 local PRICE_COL = 5
 
@@ -174,8 +174,8 @@ end
 -- the price of a row from what is known about it
 local function decide(key, st)
   st.note, st.prov, st.arm = nil, nil, nil
-  st.odds, st.hours = nil, nil
-  if st.manual then st.price, st.src, st.status = st.manual, "typed in", "ready"; return end
+  st.odds, st.hours, st.why = nil, nil, nil
+  if st.manual then st.price, st.src, st.status, st.why = st.manual, "typed in", "ready", "typed in by you"; return end
   -- the value of the Deals page: our sales and unsold, the API's, the scans, its suffix and the alternatives in one
   -- (3.12.2026: before, this page had its own - the Deals page's "Sell at" for a day, the usual cheapest of Market.lua,
   -- 10 % under our last unsold - and the two pages disagreed)
@@ -208,25 +208,23 @@ local function decide(key, st)
     st.src, st.status, st.hours, st.odds = lowest, "hold", nil, nil
     st.note = "the cheapest (" .. money(live) .. ") is far below its worth (" .. money(plan.worth) .. ") - wait for it to go"
   else
-    -- (15.12.2026, the owner: "hard to grasp, where do the numbers come from" - each row: how far from its worth and
-    -- why, in a few words; the worth itself and what it is made of are in the tooltip)
-    local pct = math.floor(100 * plan.price / plan.worth - 100 + 0.5)
+    -- why this price, in words (the tooltip - 15.12.2026, the owner: "why do we pick the price we pick?"); st.src the
+    -- short form for the log
+    local base, p = plan.worth, plan.price
+    local pct = math.floor(100 * p / base - 100 + 0.5)
     local why
-    if plan.src == "faster" then why = "sells faster"
-    elseif plan.src == "test" then local t = plan.trial; why = string.format("price test, %d/%d sold", t and t.s or 0, t and t.n or 0)
-    elseif plan.src == "lift" then why = "none cheaper"
-    elseif plan.src == "lowest" then why = "under cheapest"
-    else why = nil end
-    if pct == 0 then st.src = why and ("worth, " .. why) or "worth"
-    else st.src = string.format("%+d%%, %s", pct, why or "worth") end
-    -- our last post of the key, sold or not, and the price now against it (15.12.2026, the owner: "unsold - at what
-    -- price? as it says what it sold for")
-    if plan.step and plan.last and plan.last > 0 then
-      st.src = string.format("%s; %s %s last (%+d%%)", st.src, plan.step == "S" and "sold" or "unsold", money(plan.last),
-        math.floor(100 * plan.price / plan.last - 100 + 0.5))
-    end
+    if plan.step and plan.last and plan.last > 0 and plan.src == "step" then
+      why = string.format("your last %s at %s: %+d%% from that", plan.step == "S" and "sold" or "came back unsold",
+        money(plan.last), math.floor(100 * p / plan.last - 100 + 0.5))
+    elseif plan.src == "faster" then why = string.format("%d%% under the base price sells faster and brings more", -pct)
+    elseif plan.src == "test" then local t = plan.trial; why = string.format("price test (%d of %d sold at it)", t and t.s or 0, t and t.n or 0)
+    elseif plan.src == "lift" then why = string.format("nothing cheaper listed: %+d%% over the base price", pct)
+    elseif plan.src == "lowest" then why = "just under the cheapest listed (" .. money(live or p) .. ")"
+    else why = "the base price" end
+    if plan.capped then why = why .. " - base held to the usual cheapest" end
+    st.why = why
+    st.src = string.format("%+d%% %s", pct, plan.src or "")
   end
-  if plan.capped then st.src = st.src .. " (worth capped)" end
   -- never next to what a vendor pays: the auction house must bring 1.5 x that after its cut, else the vendor
   if plan.status == "vendor" then
     st.status, st.note = "hold", "sell to a vendor (" .. money(plan.vendor) .. ") - " .. money(st.price) .. " on the AH is too close"
@@ -706,6 +704,47 @@ local function flipNote(st)
   return f.net < 0 and (" |cffff4040loss " .. money(-f.net) .. "|r") or " |cffff4040near a loss|r"
 end
 
+-- a price in few characters: 7g18, 1g02, 44s, 85c
+local function short(c)
+  c = math.floor((c or 0) + 0.5)
+  if c >= 10000 then return string.format("%dg%02d", math.floor(c / 10000), math.floor(c / 100) % 100) end
+  if c >= 100 then return math.floor(c / 100) .. "s" end
+  return c .. "c"
+end
+local YES, NO = "|TInterface\\RaidFrame\\ReadyCheck-Ready:11|t", "|TInterface\\RaidFrame\\ReadyCheck-NotReady:11|t"
+-- one outcome: a green check and the price it sold for, a red cross and the price it came back at
+local function mark(price, sold)
+  return (sold and YES .. "|cff40ff40" or NO .. "|cffff5050") .. short(price) .. "|r"
+end
+-- the market's last outcomes of the key (Prices.lua recent: the last 48 h, oldest first): { { price, sold } }, newest last
+local function marketRecent(key)
+  local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.recent) == "table" and AHDealsPrices.recent
+  local r = P and key and P[key]
+  if not r then return nil end
+  local f = {}
+  for x in (tostring(r) .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+  local sold, exp = {}, {}
+  for x in (f[4] or ""):gmatch("%d+") do sold[#sold + 1] = tonumber(x) end
+  for x in (f[5] or ""):gmatch("%d+") do exp[#exp + 1] = tonumber(x) end
+  return sold, exp, tonumber(f[1]) or 0, tonumber(f[2]) or 0
+end
+-- the row's history (15.12.2026, the owner: "my last posts right in the row, a check or a cross"): ours, the newest
+-- last; without any of ours the market's last sale and return (grey "market")
+local function recentText(st, n)
+  local own = NS.OwnPosts and NS.OwnPosts(st.key)
+  if own and #own > 0 then
+    local t = {}
+    for i = math.max(1, #own - (n or 4) + 1), #own do t[#t + 1] = mark(own[i][1], own[i][3] == "S") end
+    return table.concat(t, " ")
+  end
+  local sold, exp = marketRecent(st.key)
+  if not sold then return "|cff808080no history|r" end
+  local t = { "|cff808080market|r" }
+  if sold[#sold] then t[#t + 1] = mark(sold[#sold], true) end
+  if exp[#exp] then t[#t + 1] = mark(exp[#exp], false) end
+  return table.concat(t, " ")
+end
+
 local function info(st)
   if st.status == "posting" then return "posting..." end
   if st.status == "searching" then return "|cffa0a0a0looking up the price...|r" end
@@ -719,61 +758,109 @@ local function info(st)
       st.buyNote and "|cffff4040held back|r" or ("posts at " .. money(st.price or 0)))
   end
   if st.status == "ready" then
-    return (st.postFails and "|cffffa040not posted - Post next tries again|r  " or "")
-      .. (st.checked and "|cff40ff40" or "|cff808080") .. (st.src or "") .. "|r"
-      .. (st.odds and string.format(" |cffa0a0a0%d%% in %d h|r", math.floor(st.odds * 100 + 0.5), st.hours or 24) or "")
-      .. (st.hist and st.hist.since > 0 and string.format(" |cffff8040(unsold %dx)|r", st.hist.since) or "")
-      .. flipNote(st)
+    return (st.postFails and "|cffffa040not posted - Post next tries again|r  " or "") .. recentText(st) .. flipNote(st)
   end
   if st.prov then return "|cff808080" .. st.src .. (st.checked and ahOpen and " - looking it up soon" or "") .. "|r" end
   if st.checked then return ahOpen and "|cffa0a0a0waiting...|r" or "" end
   return ""
 end
 
--- the row's tooltip (8.12.2026, cleaned up): the worth and its sources (NS.ValueLines), then the post - the lowest
--- listed, our price, how likely it sells, what it makes us - and our posts of it before
+-- the row's tooltip (15.12.2026, the owner: "how healthy is the item - how likely it sells in 24 h, at what price, what
+-- the API says, what ours say, why this price"): the post and why, then the market's sales (Prices.lua) and ours
+local function quart(t)
+  if #t == 0 then return nil end
+  local s = {}
+  for i, v in ipairs(t) do s[i] = v end
+  table.sort(s)
+  local q = function(f) return s[math.max(1, math.ceil(f * #s))] end
+  return q(0.25), q(0.5), q(0.75)
+end
 local function rowTooltip(self)
   local it = self.it
   if not it then return end
   local st = it.st
-  local function line(l, r, rr, rg, rb) GameTooltip:AddDoubleLine(l, r, 1, 0.82, 0, rr or 1, rg or 1, rb or 1) end
+  local function line(l, r, rr, rg, rb) GameTooltip:AddDoubleLine(l, r, 1, 1, 1, rr or 1, rg or 1, rb or 1) end
+  local function head(t) GameTooltip:AddLine(" "); GameTooltip:AddLine(t, 1, 0.82, 0) end
   GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
   GameTooltip:SetHyperlink(it.link)
-  GameTooltip:AddLine(" ")
   local o = sellAsk(st)
-  o.link, o.id = it.link, st.id
-  if NS.ValueLines then
-    NS.ValueLines(st.worth, st.info, nil, o)
-    GameTooltip:AddLine(" ")
-  end
-  if st.liveT then
-    line("Lowest listed", st.live and (money(st.live) .. (st.liveN and ("  (" .. st.liveN .. " out)") or "")) or "none")
-  end
-  local target = NS.SellPrice(it.key)
+  -- the post
+  head("This post")
   if st.price then
-    line("Post at", money(st.price) .. (target and target ~= st.price and ("  (planned " .. money(target) .. ")") or ""))
-    if NS.OddsLine then NS.OddsLine(st.info, o) end
-  elseif target then line("Planned when bought", money(target)) end
+    local odds = st.odds or (st.info and NS.SellOdds and NS.SellOdds(st.info, o))
+    local day = odds and NS.DayOdds(odds, o.hours)
+    local r, g, b = 1, 1, 1
+    if day then r, g, b = NS.OddsColor(day) end
+    line("Post at " .. money(st.price), day and string.format("%d%% sells within a day", math.floor(day * 100 + 0.5)) or "", r, g, b)
+  end
+  if st.why then GameTooltip:AddLine("Why: " .. st.why, 0.8, 0.8, 0.8, true) end
+  if st.note then GameTooltip:AddLine(st.note, 1, 0.3, 0.3, true) end
+  if st.worth then
+    local parts = {}
+    local ok, sh = pcall(NS.ValueSources or function() end, st.key, st.id)
+    if ok and type(sh) == "table" then
+      local NAME = { api = "market", own = "your sales", base = "shared list" }
+      for src, v in pairs(sh) do
+        if v.share >= 0.02 then parts[#parts + 1] = { v.share, string.format("%d%% %s", math.floor(v.share * 100 + 0.5), NAME[src] or src) } end
+      end
+      table.sort(parts, function(x, y) return x[1] > y[1] end)
+      for i, x in ipairs(parts) do parts[i] = x[2] end
+    end
+    line("Base price", money(st.worth) .. (#parts > 0 and ("  |cffa0a0a0(" .. table.concat(parts, " + ") .. ")|r") or ""))
+  end
+  -- the market (Blizzard's snapshots, not ours)
+  head("Market")
+  local sold, exp, ns, ne = marketRecent(st.key)
+  if sold and (#sold > 0 or #exp > 0) then
+    line("Last 48 h", string.format("%d sold, %d unsold", ns, ne))
+    if sold[#sold] then line("Last sold", money(sold[#sold]), 0.3, 1, 0.3) end
+    if exp[#exp] then line("Last unsold", money(exp[#exp]), 1, 0.4, 0.4) end
+  end
+  local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices
+  local a = P and P.keys[st.key]
+  if a then
+    local f = {}
+    for x in (tostring(a) .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+    local med, n, p25, p75 = tonumber(f[1]), tonumber(f[4]), tonumber(f[15]), tonumber(f[16])
+    local days = P.since and math.max(1, math.floor((time() - P.since) / 86400 + 0.5)) or 30
+    if med then
+      line(string.format("Sold, %d d (%d)", days, n or 0), (p25 and p75 and (money(p25) .. " - " .. money(p75) .. "  ") or "")
+        .. "|cffa0a0a0median " .. money(med) .. "|r")
+    end
+    if (tonumber(f[8]) or 0) > 0 then line(string.format("Unsold, %d d", days), f[8] .. ", lowest " .. money(tonumber(f[6]) or 0)) end
+  elseif not sold then GameTooltip:AddLine("no sales seen", 0.6, 0.6, 0.6) end
+  if st.liveT then line("Listed now", st.live and (money(st.live) .. (st.liveN and ("  (" .. st.liveN .. " out)") or "")) or "none") end
+  -- ours
+  local own = NS.OwnPosts and NS.OwnPosts(st.key)
+  if own and #own > 0 then
+    head("Your posts")
+    local t, s, e, ps = {}, 0, 0, {}
+    for i = math.max(1, #own - 7), #own do t[#t + 1] = mark(own[i][1], own[i][3] == "S") end
+    for _, x in ipairs(own) do
+      if x[3] == "S" then s = s + 1; ps[#ps + 1] = x[1] else e = e + 1 end
+    end
+    GameTooltip:AddLine(table.concat(t, " ") .. "  |cffa0a0a0(newest last)|r", 1, 1, 1)
+    local run = NS.OwnRun and NS.OwnRun(st.key) or 0
+    line("Sold / unsold", string.format("%d / %d%s", s, e, run > 0 and string.format(", %d unsold in a row", run) or ""),
+      1, run > 0 and 0.5 or 1, run > 0 and 0.3 or 1)
+    local q25, q50, q75 = quart(ps)
+    if q25 then line("Sold for", money(q25) .. " - " .. money(q75) .. "  |cffa0a0a0median " .. money(q50) .. "|r") end
+  end
   local f = NS.FlipSoFar and NS.FlipSoFar(it.key, st.price, st.vendor)
+  if f or (st.vendor and st.vendor > 0) then GameTooltip:AddLine(" ") end
   if f then
     line("Bought for", money(f.paid) .. (f.fails > 0 and string.format("  (+%s deposits)", money(f.lost)) or ""))
     if f.net then
       local bad = f.net < 2 * f.dep
-      line("Profit", (f.net < 0 and "-" or "+") .. money(math.abs(f.net)), bad and 1 or 0.3, bad and 0.3 or 1, 0.3)
+      line("Profit at this price", (f.net < 0 and "-" or "+") .. money(math.abs(f.net)), bad and 1 or 0.3, bad and 0.3 or 1, 0.3)
     end
-  elseif st.price then line("You get", money(0.95 * st.price) .. "  (after the cut)") end
-  local h = st.hist
-  if h and (h.P or 0) > 0 then
-    local warn = (h.since or 0) > 0
-    line("Your posts", string.format("%d: %d sold, %d expired%s", h.P, h.S or 0, h.E or 0,
-      warn and (", " .. h.since .. " in a row") or ""), 1, warn and 0.5 or 1, warn and 0.3 or 1)
   end
   if st.vendor and st.vendor > 0 then line("Vendor", money(st.vendor)) end
   if st.status == "buy" then
     GameTooltip:AddLine(string.format("Post next buys %d cheaper deal%s first (up to %s each).", st.buyN or 1,
       (st.buyN or 1) == 1 and "" or "s", money(st.buyR and st.buyR.hi or 0)), 1, 0.82, 0, true)
     if st.buyNote then GameTooltip:AddLine("Then: " .. st.buyNote, 1, 0.3, 0.3, true) end
-  elseif st.note then GameTooltip:AddLine(st.note, 1, 0.3, 0.3, true) end
+  end
   GameTooltip:AddLine("Click: its auctions, and its price in the boxes below.", 0.5, 0.5, 0.5)
   GameTooltip:Show()
 end
@@ -823,8 +910,13 @@ refresh = function()
       c[PRICE_COL]:SetText(st.price and money(st.price) or "-")
       -- the chance it sells within a day at its price, red - yellow - green (NS.SellOdds, NS.DayOdds)
       local odds = st.odds or (st.info and NS.SellOdds and NS.SellOdds(st.info, sellAsk(st)))
-      if odds then row.odds:SetColorTexture(NS.OddsColor(NS.DayOdds(odds, sellAsk(st).hours))); row.odds:Show() else row.odds:Hide() end
-      c[6]:SetText(info(st))
+      local day = odds and st.status ~= "hold" and NS.DayOdds(odds, sellAsk(st).hours)
+      if day then
+        local r, g, b = NS.OddsColor(day)
+        row.badge:SetColorTexture(r, g, b, 0.35); row.badge:Show()
+        c[6]:SetText(math.floor(day * 100 + 0.5) .. "%")
+      else row.badge:Hide(); c[6]:SetText("") end
+      c[7]:SetText(info(st))
       row.sel:SetShown(selected == it.key)
       row.nxt:SetShown(nxt == it and ahOpen and not posting)
       row:Show()
@@ -916,7 +1008,8 @@ local function build(win)
     end)
     row.icon = row:CreateTexture(nil, "ARTWORK"); row.icon:SetSize(16, 16); row.icon:SetPoint("LEFT", 24, 0)
     row.cell = cells(row, "GameFontHighlightSmall")
-    row.odds = row:CreateTexture(nil, "ARTWORK"); row.odds:SetSize(6, 10); row.odds:SetPoint("LEFT", COLS[PRICE_COL][3] + 2, 0)
+    -- the chance it sells within a day as a badge: red - yellow - green behind the percent (15.12.2026)
+    row.badge = row:CreateTexture(nil, "ARTWORK"); row.badge:SetSize(COLS[6][4], 14); row.badge:SetPoint("LEFT", COLS[6][3], 0)
     row:SetScript("OnEnter", rowTooltip)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     row:SetScript("OnClick", function(self)

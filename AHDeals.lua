@@ -746,6 +746,9 @@ NS.OwnLast = function(key, rk, now)
   if not o or (now or time()) - o[2] > PRM.HALF_OWN * 86400 then return nil end
   return o[1], o[3]
 end
+-- our posts of a key with an outcome, oldest first: { { price each, time, "S" / "E" } } (the Sell page's row and
+-- tooltip, 15.12.2026)
+NS.OwnPosts = function(key) return key and ownSales(realmKey())[key] or nil end
 local SRC_LETTER = { own = "o", api = "a", sold = "s", hist = "h", prior = "x", unsold = "u", alt = "c", fam = "f", base = "b" }
 
 -- item: as Demand.lua sees it (nil: not gear, no demand known); ratio: the price against the cheapest other auction.
