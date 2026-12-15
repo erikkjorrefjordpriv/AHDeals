@@ -207,24 +207,21 @@ local function decide(key, st)
     -- often) - wait for it to go
     st.src, st.status, st.hours, st.odds = lowest, "hold", nil, nil
     st.note = "the cheapest (" .. money(live) .. ") is far below its worth (" .. money(plan.worth) .. ") - wait for it to go"
-  elseif plan.src == "faster" then
-    st.src = string.format("%d%% of its worth (sells faster)", math.floor(100 * plan.price / plan.worth + 0.5))
-  elseif plan.src == "test" then
-    -- (the price trial - NS.TrialPick: so far that price sold t.s of t.n first posts like this one)
-    local t = plan.trial
-    st.src = string.format("price test: %d%% of its worth (so far %d of %d sold at that)", math.floor(100 * plan.price / plan.worth + 0.5),
-      t and t.s or 0, t and t.n or 0)
-  elseif plan.src == "step" then
-    -- (14.12.2026, NS.SellPlan: from our last post of the key)
-    -- (15.12.2026: "94% - sold, up" read as a fall - the step is from our last price, not the worth)
-    st.src = string.format("%d%% of its worth (%s %s last time)", math.floor(100 * plan.price / plan.worth + 0.5),
-      plan.step == "S" and "sold for" or "came back at", money(plan.last or 0))
-  elseif plan.src == "lift" then
-    st.src = string.format("%d%% of its worth (nothing cheaper close)", math.floor(100 * plan.price / plan.worth + 0.5))
-  elseif plan.src == "worth" then st.src = "worth (under the cheapest)"
-  elseif plan.src == "none" then st.src = "worth (none listed)"
-  else st.src = lowest end
-  if plan.capped then st.src = st.src .. " - worth capped at the usual cheapest" end
+  else
+    -- (15.12.2026, the owner: "hard to grasp, where do the numbers come from" - each row: how far from its worth and
+    -- why, in a few words; the worth itself and what it is made of are in the tooltip)
+    local pct = math.floor(100 * plan.price / plan.worth - 100 + 0.5)
+    local why
+    if plan.src == "faster" then why = "sells faster"
+    elseif plan.src == "test" then local t = plan.trial; why = string.format("price test, %d/%d sold", t and t.s or 0, t and t.n or 0)
+    elseif plan.src == "step" then why = (plan.step == "S" and "sold " or "unsold ") .. money(plan.last or 0) .. " last"
+    elseif plan.src == "lift" then why = "none cheaper"
+    elseif plan.src == "lowest" then why = "under cheapest"
+    else why = nil end
+    if pct == 0 then st.src = why and ("worth, " .. why) or "worth"
+    else st.src = string.format("%+d%%, %s", pct, why or "worth") end
+  end
+  if plan.capped then st.src = st.src .. " (worth capped)" end
   -- never next to what a vendor pays: the auction house must bring 1.5 x that after its cut, else the vendor
   if plan.status == "vendor" then
     st.status, st.note = "hold", "sell to a vendor (" .. money(plan.vendor) .. ") - " .. money(st.price) .. " on the AH is too close"

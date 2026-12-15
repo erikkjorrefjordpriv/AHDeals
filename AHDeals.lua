@@ -106,7 +106,9 @@ local PRM = {
   -- the first post where nothing cheaper sits close (none out, or the cheapest other 1.3 x its worth and more): at
   -- SELL_LIFT x its worth, under the cheapest (6.12.2026, the price trial's first posts: 1.2 x and 1.35 x brought 0.99 -
   -- 1.01 x the worth against 0.85 at 1.0 x, sold 66-83 %; with the cheapest other 1.1-1.3 x no gain seen). 1: off
-  SELL_LIFT = 1.2,
+  -- (1.1 since 15.12.2026, was 1.2: the worth is now the base price - what it sells for - and the owner wants the
+  -- post near it, "adjusted a little by live data"; ups are held to STEP_MAX)
+  SELL_LIFT = 1.1,
   -- the next post of a key from our last (NS.SellPlan, 14.12.2026 - the owner: "unsold back: lower the price, sold: raise
   -- it next time"): sold -> at least STEP_UP over its price, ran out -> at most STEP_DOWN under it; STEP_MAX x its worth
   -- at most. Measured on 10 872 of our posts (3-13.12), the next post of the same key within 3 days: after a sale, the
@@ -114,7 +116,8 @@ local PRM = {
   -- same price sold 37 %, 8 % and more under it 64 %. The steps settle where q x up = (1 - q) x down: 60 % sold a post.
   -- (STEP_MAX 1.25 since 15.12.2026, was 1.4: a step up from a SELL_LIFT post went to 1.3-1.4 x; posts over 1.23 x
   -- sold 63-67 % and brought 0.86 x the worth a post, against 78 % and 0.93 x at 1.2 x - 137 posts)
-  STEP_UP = 0.08, STEP_DOWN = 0.12, STEP_MAX = 1.25,
+  -- (1.1 since 15.12.2026 with the base price: the worth takes our sales in already, a step is a small nudge)
+  STEP_UP = 0.08, STEP_DOWN = 0.12, STEP_MAX = 1.1,
   -- VALUE_X: the price list x this is what things sell for (the private sellmodel.py fits it on the market's sales against
   -- the price list before them, Prices.lua params - 5.12.2026: 1.12); NS.Value gives it so, db.values keeps it without
   VALUE_X = 1,
@@ -3285,8 +3288,8 @@ end
 -- (each source's share of the weight, x its segment's VALUE_X), then one line per source - what it sold for (p25 -
 -- p75, the median in brackets), how many and over how long. o: what NS.SellOdds is asked, and key, id, link.
 do
-  local SRC_NAME = { api = "API", own = "own", sold = "scan sales", hist = "asks", prior = "model", unsold = "API unsold",
-    alt = "alternatives", fam = "other suffixes", base = "shared list" }
+  local SRC_NAME = { api = "base price", own = "own sales", sold = "scan sales", hist = "asks", prior = "model", unsold = "API unsold",
+    alt = "alternatives", fam = "other suffixes", base = "shared base" }
   local SURE = { high = "sure", mid = "fair", low = "guess" }
   local shown -- lines added
   local function quart(lo, med, hi)
@@ -3342,7 +3345,7 @@ do
       end
       local x = o.x or (NS.ValueX and NS.ValueX(key))
       if #parts > 0 then
-        GameTooltip:AddLine(table.concat(parts, " + ") .. (x and string.format(", x%.2f", x) or ""), 0.6, 0.6, 0.6)
+        GameTooltip:AddLine(table.concat(parts, " + "), 0.6, 0.6, 0.6) -- (15.12.2026: no x - the base is what it sells for)
       end
     end
     local function uses(src) return not sh or sh[src] ~= nil end
