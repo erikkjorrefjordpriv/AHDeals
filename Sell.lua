@@ -70,10 +70,10 @@ end
 local HOURS = { 2, 8, 24 }
 local REQUIRED = { "SendSearchQuery", "GetItemKeyFromItem", "GetItemCommodityStatus", "PostItem", "PostCommodity" }
 local COLS = { -- title, justify, x, width
-  { "Lvl", "RIGHT", 44, 20 }, { "Type", "LEFT", 70, 70 }, { "Item", "LEFT", 144, 118 }, { "Qty", "RIGHT", 264, 22 },
-  { "Price each", "RIGHT", 290, 80 }, { "24 h", "CENTER", 378, 34 }, { "Your last posts", "LEFT", 420, 172 },
+  { "Lvl", "RIGHT", 44, 20 }, { "Type", "LEFT", 70, 76 }, { "Item", "LEFT", 150, 124 },
+  { "Price", "RIGHT", 278, 74 }, { "24 h", "CENTER", 360, 36 }, { "Your last posts", "LEFT", 404, 188 },
 }
-local PRICE_COL = 5
+local PRICE_COL, ODDS_COL, HIST_COL = 4, 5, 6
 
 local money, msg = NS.money, NS.msg
 local page, ahOpen = nil, false
@@ -739,7 +739,7 @@ local function recentText(st, n)
   end
   local sold, exp = marketRecent(st.key)
   if not sold then return "|cff808080no history|r" end
-  local t = { "|cff808080market|r" }
+  local t = { "|cff808080others:|r" } -- (none of ours: other sellers' last sale and return, 48 h)
   if sold[#sold] then t[#t + 1] = mark(sold[#sold], true) end
   if exp[#exp] then t[#t + 1] = mark(exp[#exp], false) end
   return table.concat(t, " ")
@@ -906,17 +906,16 @@ refresh = function()
       c[1]:SetText(it.level or "")
       c[2]:SetText((it.order or 99) <= 2 and ("|cffffd000" .. (it.typeName or "") .. "|r") or (it.typeName or "")) -- Amulet, Ring
       c[3]:SetText(it.short or it.link)
-      c[4]:SetText(it.count)
       c[PRICE_COL]:SetText(st.price and money(st.price) or "-")
       -- the chance it sells within a day at its price, red - yellow - green (NS.SellOdds, NS.DayOdds)
       local odds = st.odds or (st.info and NS.SellOdds and NS.SellOdds(st.info, sellAsk(st)))
       local day = odds and st.status ~= "hold" and NS.DayOdds(odds, sellAsk(st).hours)
       if day then
         local r, g, b = NS.OddsColor(day)
-        row.badge:SetColorTexture(r, g, b, 0.35); row.badge:Show()
-        c[6]:SetText(math.floor(day * 100 + 0.5) .. "%")
-      else row.badge:Hide(); c[6]:SetText("") end
-      c[7]:SetText(info(st))
+        -- (a dark badge, the percent in its color: a green fill read as one with the green "next" row - 15.12.2026)
+        row.badge:Show(); c[ODDS_COL]:SetText(math.floor(day * 100 + 0.5) .. "%"); c[ODDS_COL]:SetTextColor(r, g, b)
+      else row.badge:Hide(); c[ODDS_COL]:SetText("") end
+      c[HIST_COL]:SetText(info(st))
       row.sel:SetShown(selected == it.key)
       row.nxt:SetShown(nxt == it and ahOpen and not posting)
       row:Show()
@@ -1009,7 +1008,8 @@ local function build(win)
     row.icon = row:CreateTexture(nil, "ARTWORK"); row.icon:SetSize(16, 16); row.icon:SetPoint("LEFT", 24, 0)
     row.cell = cells(row, "GameFontHighlightSmall")
     -- the chance it sells within a day as a badge: red - yellow - green behind the percent (15.12.2026)
-    row.badge = row:CreateTexture(nil, "ARTWORK"); row.badge:SetSize(COLS[6][4], 14); row.badge:SetPoint("LEFT", COLS[6][3], 0)
+    row.badge = row:CreateTexture(nil, "ARTWORK"); row.badge:SetSize(COLS[ODDS_COL][4], 14); row.badge:SetPoint("LEFT", COLS[ODDS_COL][3], 0)
+    row.badge:SetColorTexture(0, 0, 0, 0.7)
     row:SetScript("OnEnter", rowTooltip)
     row:SetScript("OnLeave", function() GameTooltip:Hide() end)
     row:SetScript("OnClick", function(self)
