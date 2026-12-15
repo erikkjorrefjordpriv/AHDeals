@@ -3221,7 +3221,10 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
   -- up, it stays (a step up buys nothing more)
   local lastP, lastK = NS.OwnLast(key)
   if lastP and lastP > 0 and r.status == "ready" then
-    local cap = math.floor(math.min(cheapest and cheapest - 1 or math.huge, worth * PRM.STEP_MAX))
+    -- (the cap counts from the last sale too, if over its worth - 15.12.2026: Ivycloth Pants of the Elder sold 3/3 at
+    -- 72-80s and was told 65s, 1.1 x a worth of 60s)
+    local cap = math.floor(math.min(cheapest and cheapest - 1 or math.huge,
+      math.max(worth, lastK == "S" and lastP or 0) * PRM.STEP_MAX))
     local old = r.price
     if lastK == "S" then
       r.price = math.max(r.price, math.min(cap, math.floor(lastP * (1 + PRM.STEP_UP))))
