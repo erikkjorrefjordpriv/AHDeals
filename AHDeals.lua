@@ -1354,40 +1354,21 @@ local function worthOf(key, g, ctx)
   g.model2 = model2
 end
 
--- The price list: what an item sells for within one posting, from every source there is, weighed (the private PLAN.md "Säljpris
--- och säkerhet", 3.12.2026). Each source says a price, times a factor that makes it what the item goes for (asking
--- prices are over it - the factors are the old safety margins), with a weight per observation that halves every HALF
--- days; the value is the weighted mean in log scale:
---   own   our own sales (the mail): just what we got                            W_OWN 1, HALF_OWN 14 days
---         our own that came back unsold: the price was too high                x F_OWNE 0.85, W_OWNE 0.5 (only
---         pulls it down, as the unsold - 8.12.2026)
---   api   the market's sales in Blizzard's snapshots (Prices.lua, the private pricing.py)  x F_API 0.95 (gone is not sold),
---         W_API 0.5 per sale, HALF_API 7
---   sold  the market's sales seen in our scans - only from before the API's first snapshot (the same sales after it)
---         x SFX_SAFE_SOLD, W_SOLD 0.3, HALF_SOLD 7
---   hist  the usual price of earlier scans (asks)                              x SELL_Q, W_HIST 0.2 per scan (7 at
---         most), HALF_HIST 3
---   unsold the market's lowest auction that ran out or had under 30 minutes left (Prices.lua) - a price it did not
---         sell at (the scans' asks count up to it, no more):
---         x F_UNSOLD 0.85 (3.12.2026: those were asked 1.16-1.25 x what the same key sold for), W_UNSOLD 0.3 each;
---         only pulls it down (or stands alone when nothing else knows the key)
---   fam   the item's sales with its other suffixes (Prices.lua: each moved by how its suffix sells against the others)
---         x F_API, W_FAM 0.25 per sale (FAM_MAXW sales' worth at most), HALF_API; not counted as the key's own sales;
---         left out when the prior is the suffix model from sales (it has the item's effect)
---   prior the suffix model from sales (Prices.lua sfx2, x F_API), else the scans' (base x index x SFX_SAFE) or the
---         sales of its segment (x SFX_SAFE_SOLD) - W_PRIOR 0.5, not
---         counted as evidence
---   alt   what other gear of its kind sells it down to (Prices.lua cap: the private pricing.py, the alternatives rule on today's
---         market, crafted gear too) x F_ALT 1.5 (3.12.2026: 10 539 suffix keys sold for a median 1.48 x it, p25 1.02,
---         p75 2.29 - a pull, not a ceiling), W_ALT 0.5, not counted as evidence, only pulls it down (3.12.2026: with
---         it in, auctions at the value sold as often far over the alternatives as near them)
--- How sure: by the sales seen (ours, the API's, the scans' before it): "high" 2 and more, "mid" 1, "low" none (the
--- search asks LOW_ROI x Min ROI of those, and buys at most 1 + QTY_PER_SALE x sales copies). n = the weight of the
--- evidence (the prior left out) and spread = its weighted mean distance from the value are shown, not used. Without a sale of any kind: at most what the model says it is worth (WORTH_CAP), and
--- not known for a suffix item or a thin history without one (as before).
--- Returns the value, how (the source that weighs the most: o own, a api, s sold, h hist, u unsold, x prior, c alt, f the other suffixes)
--- and the info "how|index|conf|n|spread|own sold/own unsold/api/sold/scans/api unsold/other suffixes|latest|cap|alternatives|cap by|
--- api spread" (latest: the time of the newest evidence; api spread: how far the API's sales were from their median).
+-- The value (15.12.2026 - the old price list of weighed sources and safety factors is gone): ONE base price per key
+-- from the private pricing.py (methods/v_base2 - the key's market sales, its expired copies as an upper bound, shrunk to
+-- the suffix model from sales): what it sells for, and n0, how much that rests on. Out of sample it was at least as
+-- good as the old list on every kind of key, with no bias and no VALUE_X, and it values every suffix key. Blended here
+-- with only our own freshest trade:
+--   ln v = (n0 ln base + sum W_OWN d ln own sale) / (n0 + sum W_OWN d)       d halves every HALF_OWN days
+--   ours that ran out: x F_OWNE, weight W_OWNE d - only pull it down (a price it did not sell at)
+--   a key with no base in Prices.lua: the suffix model (sfx2Of) x e^cal, weight base.k; without Prices.lua the shared
+--   list (Base.lua, the owner's values: x ValueX back to what it sells for)
+--   OWN_RUN rounds and more of ours ran out in a row under OWN_CAP: F_OWNE x the lowest of them at most
+-- How sure: by the sales seen (ours, the API's): "high" 2 and more, "mid" 1, "low" none.
+-- Returns the price list - the value / ValueX (db.values: the sell models are fit on it, NS.Value multiplies it back),
+-- how (the source that weighs the most: a base, o own, b the shared list), the info "how|index|conf|n|spread|own sold/
+-- own unsold/api/0/0/api unsold/other suffixes/shared|latest|cap|alternatives|cap by|api spread" and the observations
+-- ({ log price, weight, source } - what the tooltip shows it is made of).
 local function valueOf(g, key)
   local rk, now = realmKey(), time()
   local sw, slw, obs, by = 0, 0, {}, {}
@@ -1399,6 +1380,36 @@ local function valueOf(g, key)
     sw, slw, by[src] = sw + w, slw + w * lp, (by[src] or 0) + w
   end
   local function decay(age, half) return 0.5 ^ (math.max(0, age) / (half * 86400)) end
+  local x = NS.ValueX(key, g.id)
+  local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
+  local apiSpread, cap, capN, capBy, base, n0
+  local a = P and key and P.keys[key]
+  if a then
+    -- "sold price|weight|spread|count|newest|lowest unsold|weight|count|cap|alternatives|cap set by|other suffixes:
+    -- price|weight|count|sold p25|sold p75|base|n0" (the private pricing.py)
+    local f = {}
+    for v in (tostring(a) .. "|"):gmatch("([^|]*)|") do f[#f + 1] = v end
+    apiSpread = tonumber(f[3])
+    cnt[3], cnt[6], cnt[7] = tonumber(f[4]) or 0, tonumber(f[8]) or 0, tonumber(f[14]) or 0
+    if (tonumber(f[5]) or 0) > latest then latest = tonumber(f[5]) end
+    cap, capN, capBy = tonumber(f[9]), tonumber(f[10]), f[11] ~= "" and f[11] or nil
+    base, n0 = tonumber(f[17]), tonumber(f[18])
+  end
+  local BP = P and type(P.base) == "table" and P.base
+  if not base and BP and g.model2 then base, n0 = g.model2 * math.exp(BP.cal or 0), BP.k or 2 end
+  if base and n0 and n0 > 0 then add("api", base, n0) end
+  -- the shared price list (Base.lua) when there is no Prices.lua: "value|the sales behind it|their spread"
+  local B = not P and type(AHDealsBase) == "table" and type(AHDealsBase.keys) == "table" and AHDealsBase or nil
+  local b = B and key and B.keys[key]
+  if b then
+    local bv, bn, bs = tostring(b):match("^(%d+)|?(%d*)|?([%d.]*)")
+    bv, bn = tonumber(bv), tonumber(bn) or 0
+    if bv then
+      add("base", bv * x, PRM.W_BASE * (1 + math.min(bn, PRM.BASE_MAXN)) * decay(now - (B.t or now), PRM.HALF_API))
+      apiSpread, cnt[8] = tonumber(bs), bn
+      if (B.t or 0) > latest then latest = B.t end
+    end
+  end
   local ownE = {}
   for _, o in ipairs(key and ownSales(rk)[key] or {}) do
     local d = decay(now - o[2], PRM.HALF_OWN)
@@ -1406,155 +1417,29 @@ local function valueOf(g, key)
     else ownE[#ownE + 1] = { o[1] * PRM.F_OWNE, PRM.W_OWNE * d }; cnt[2] = cnt[2] + 1 end
     if o[2] > latest then latest = o[2] end
   end
-  local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
-  local apiSpread, apiW, cap, capN, capBy, unsoldP, unsoldW, unsoldLo
-  local a = P and key and P.keys[key]
-  if a then
-    -- "sold price|weight|spread|count|newest|lowest unsold|weight|count|cap|alternatives|cap set by" (the private pricing.py)
-    local f = {}
-    for x in (tostring(a) .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
-    local age = decay(now - (P.t or now), PRM.HALF_API)
-    local price, w = tonumber(f[1]), tonumber(f[2])
-    if price and w then
-      apiW = PRM.W_API * w * age
-      apiSpread = tonumber(f[3])
-      add("api", price * PRM.F_API, apiW)
-      cnt[3] = tonumber(f[4]) or 0
-      if (tonumber(f[5]) or 0) > latest then latest = tonumber(f[5]) end
-    end
-    local up, uw = tonumber(f[6]), tonumber(f[7])
-    if up and uw then
-      unsoldLo, unsoldP, unsoldW = up, up * PRM.F_UNSOLD, PRM.W_UNSOLD * uw * age
-      cnt[6] = tonumber(f[8]) or 0
-    end
-    cap, capN, capBy = tonumber(f[9]), tonumber(f[10]), f[11] ~= "" and f[11] or nil
-    -- the item's sales with its other suffixes, each moved by how its suffix sells against the others (the private
-    -- pricing.py families - 5.12.2026: one 150g "sale" made 26g of an item that sold for 1g30-4g60 with every other suffix)
-    local fp, fw = tonumber(f[12]), tonumber(f[13])
-    if fp and fw then
-      -- (not beside the suffix model from sales: it has the item's effect already - 8.12.2026 vfacit, keys with 3-8 ended
-      -- auctions: median miss 0.184 -> 0.152, 1-2 sold 0.276 -> 0.258; W_PRIOR 0.5 measured best of 0.25-4)
-      if not g.model2 then add("fam", fp * PRM.F_API, PRM.W_FAM * math.min(fw, PRM.FAM_MAXW) * age) end
-      cnt[7] = tonumber(f[14]) or 0
-    end
-  end
-  -- the shared price list (Base.lua) when there is no Prices.lua: "value|the sales behind it|their spread" - the owner's
-  -- price list (all its sources weighed already, before VALUE_X), as one source next to our own sales and scans
-  local B = not P and type(AHDealsBase) == "table" and type(AHDealsBase.keys) == "table" and AHDealsBase or nil
-  local b = B and key and B.keys[key]
-  local baseSold, baseV
-  if b then
-    local bv, bn, bs = tostring(b):match("^(%d+)|?(%d*)|?([%d.]*)")
-    bv, bn = tonumber(bv), tonumber(bn) or 0
-    if bv then
-      apiW = PRM.W_BASE * (1 + math.min(bn, PRM.BASE_MAXN)) * decay(now - (B.t or now), PRM.HALF_API)
-      apiSpread = tonumber(bs)
-      add("base", bv, apiW)
-      cnt[8], baseSold, baseV = bn, bn > 0, bv
-      if (B.t or 0) > latest then latest = B.t end
-    end
-  end
-  local sales = key and db.sales[rk] and db.sales[rk].key and db.sales[rk].key[key]
-  if type(sales) == "table" and type(sales.v) == "table" then
-    local since = P and P.since and math.floor(P.since / 86400) or math.huge
-    for i = 1, #sales.v do
-      local d = tonumber(sales.d[i]) or 0
-      if d < since then
-        add("sold", sales.v[i] * PRM.SFX_SAFE_SOLD, PRM.W_SOLD * decay(now - d * 86400, PRM.HALF_SOLD))
-        cnt[4] = cnt[4] + 1
-        if d * 86400 > latest then latest = d * 86400 end
-      end
-    end
-  end
-  local histSpread, histW
-  if g.h then
-    local n = math.min(7, g.hn or 1)
-    histW = PRM.W_HIST * n * decay((g.hAge or 0) * 86400, PRM.HALF_HIST)
-    -- asking more than it went unsold at is no sign of what it sells for: no more than that
-    add("hist", math.min(g.h, unsoldLo or g.h) * PRM.SELL_Q, histW)
-    cnt[5] = n
-    -- how far the scans' prices were from their usual one (one source alone has no spread against the value)
-    local hl = key and db.hist[rk] and db.hist[rk][key]
-    if type(hl) == "table" and #hl > 1 then
-      local d = 0
-      for i = 1, #hl do d = d + math.abs(math.log(math.max(1, hl[i]) / g.h)) end
-      histSpread = d / #hl
-    end
-    local t = now - (g.hAge or 0) * 86400
-    if t > latest then latest = t end
-  end
-  local prior
-  if g.model2 then prior = g.model2 * PRM.F_API -- (fit on the API's sales: like them)
-  elseif g.worth and g.worthBy == "sold" and g.soldBy ~= "item" then prior = g.worth * PRM.SFX_SAFE_SOLD
-  elseif g.expected then prior = g.expected * PRM.SFX_SAFE end
-  if prior then add("prior", prior, PRM.W_PRIOR) end
-  -- ours that ran out: a price it did not sell at - only pulls it down, as the unsold do (8.12.2026: one posted at
-  -- SELL_LIFT 1.2 x its worth that ran out put 1.02 x its worth in and raised it)
-  for _, o in ipairs(ownE) do
-    if sw <= 0 or slw / sw > math.log(o[1]) then add("own", o[1], o[2]) end
-  end
-  -- the unsold and the alternatives only pull it down (a price it did not sell at, a cheaper choice for the buyer):
-  -- weighed in when the rest says more than they do; the unsold stand in for it when nothing else knows the key
-  if unsoldP and (sw <= 0 or slw / sw > math.log(unsoldP)) then add("unsold", unsoldP, unsoldW) end
-  if cap and sw > 0 and slw / sw > math.log(cap * PRM.F_ALT) then add("alt", cap * PRM.F_ALT, PRM.W_ALT) end
   if sw <= 0 then return nil end
-  -- one far from the rest weighs less: x 1 / (1 + (its distance from the weighted median / OUT_D)^2) - 2 x off 0.7, 3 x
-  -- off 0.5, 25 x off 0.1 (5.12.2026: an API "sale" at 150g - a listing seen in one snapshot, likely taken back -
-  -- against 1-5g for the item with every other suffix and its own unsold at 3g50 made it 26g)
-  if #obs > 1 then
-    table.sort(obs, function(x, y) return x[1] < y[1] end)
-    local half, acc, med = sw / 2, 0, obs[#obs][1]
-    for _, o in ipairs(obs) do
-      acc = acc + o[2]
-      if acc >= half then med = o[1]; break end
-    end
-    sw, slw, by = 0, 0, {}
-    for _, o in ipairs(obs) do
-      o[2] = o[2] / (1 + ((o[1] - med) / PRM.OUT_D) ^ 2)
-      sw, slw, by[o[3]] = sw + o[2], slw + o[2] * o[1], (by[o[3]] or 0) + o[2]
-    end
+  for _, o in ipairs(ownE) do
+    if slw / sw > math.log(o[1]) then add("own", o[1], o[2]) end
   end
   local lv = slw / sw
-  local n = sw - (by.prior or 0) - (by.alt or 0)
-  local dev = 0
-  for _, o in ipairs(obs) do
-    if o[3] ~= "prior" and o[3] ~= "alt" then dev = dev + o[2] * math.abs(o[1] - lv) end
-  end
-  if apiSpread and apiW then dev = dev + apiW * apiSpread end
-  if histSpread and histW then dev = dev + histW * histSpread end
-  local spread = n > 0 and (math.exp(dev / n) - 1) or 1
-  -- how sure it sells at the value: by the sales seen (3.12.2026, 18 961 suffix auctions after a cut against the price
-  -- list before it - at 0.8-1.25 x the value sold: no sale seen 37 %, one 46 %, two or three 54 %, four and more 69 %;
-  -- the spread and how far over the alternatives it is said nothing: 42-47 % and 37-47 % in every band of them)
-  local sales = cnt[1] + cnt[3] + cnt[4] + cnt[8]
-  local conf = sales >= 2 and "high" or sales == 1 and "mid" or "low"
-  -- without a sale of any kind it is asks only: no more than what it is worth by the model (the old WORTH_CAP - one
-  -- seldom listed has one asking price per scan, often one that does not sell), and never sure
-  local sold = (by.own or 0) + (by.api or 0) + (by.sold or 0) + (by.fam or 0) + (baseSold and by.base or 0) > 0
-  if not sold then
-    -- (the shared list's value stands in for the model's worth when there is none: the owner's was held to it already)
-    local worth = g.worth or baseV
-    if worth and lv > math.log(worth * PRM.WORTH_CAP) then lv = math.log(worth * PRM.WORTH_CAP) end
-    if conf == "high" then conf = "mid" end
-    if (g.hThin or g.sfx) and not worth then return nil end -- as before: not known
-  end
-  -- ours that ran out OWN_RUN rounds and more in a row (NS.OwnRun), under OWN_CAP: it sells for F_OWNE x the lowest of
-  -- them at most - what it sells for is the list x VALUE_X, so the list is held under that / x. Each post that runs out
-  -- after it was made at the lowered price, so the ceiling falls with every round until it sells
   local rounds, low = NS.OwnRun(key, rk, now)
-  if rounds >= PRM.OWN_RUN and low and low < PRM.OWN_CAP then
-    local ceil = math.log(low * PRM.F_OWNE / (NS.ValueX and NS.ValueX(key, g.id) or PRM.VALUE_X))
-    if lv > ceil then lv = ceil end
+  if rounds >= PRM.OWN_RUN and low and low < PRM.OWN_CAP then lv = math.min(lv, math.log(low * PRM.F_OWNE)) end
+  local dev = (apiSpread or 0) * (by.api or by.base or 0)
+  for _, o in ipairs(obs) do
+    if o[3] == "own" then dev = dev + o[2] * math.abs(o[1] - lv) end
   end
-  local top, how = 0, "x"
+  local spread = math.exp(dev / sw) - 1
+  local sales = cnt[1] + cnt[3] + cnt[8]
+  local conf = sales >= 2 and "high" or sales == 1 and "mid" or "low"
+  local top, how = 0, "a"
   for src, w in pairs(by) do
     if w > top then top, how = w, SRC_LETTER[src] end
   end
   local info = string.format("%s|%s|%s|%.1f|%.2f|%d/%d/%d/%d/%d/%d/%d/%d|%d|%s|%s|%s|%s", how,
-    g.ix and string.format("%.2f", g.ix) or "", conf, n, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], cnt[8],
+    g.ix and string.format("%.2f", g.ix) or "", conf, sw, spread, cnt[1], cnt[2], cnt[3], cnt[4], cnt[5], cnt[6], cnt[7], cnt[8],
     latest,
     cap and tostring(math.floor(cap + 0.5)) or "", capN or "", capBy or "", apiSpread and string.format("%.2f", apiSpread) or "")
-  return math.exp(lv), how, info, obs -- (obs: { log price, weight, source } - what the tooltip shows it is made of)
+  return math.exp(lv) / x, how, info, obs
 end
 
 -- a group for a key the scan did not have (from a search): what the game and the history know of it, no auctions
@@ -4168,7 +4053,8 @@ ev:SetScript("OnEvent", function(_, e, arg)
     local AP = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices or nil
     if AP and AP.t ~= db.pricesT then
       local rk = realmKey()
-      for key in pairs(AP.keys) do NS.ForgetValue(key, rk) end
+      -- (every key: the base's calibration and the suffix model are new too - 15.12.2026)
+      for key in pairs(type(db.values) == "table" and db.values[rk] or {}) do NS.ForgetValue(key, rk) end
       db.pricesT = AP.t
     end
     rebandAll()
