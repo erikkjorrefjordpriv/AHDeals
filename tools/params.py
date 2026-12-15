@@ -41,7 +41,10 @@ def current():
 
 def lua(measured=None):
     """the 'params = { ... }' lines of Market.lua; measured: {name: value} measured from the data (None: the default)"""
-    d = current()
+    # only what differs from the defaults (15.12.2026: the whole set was written, so a default changed in AHDeals.lua
+    # stayed at its old value until market.py ran again - SELL_LIFT 1.1 / STEP_MAX 1.1 showed as 1.2 / 1.25)
+    current()  # (checks OVERRIDES)
+    d = dict(OVERRIDES)
     d.update({k: v for k, v in (measured or {}).items() if v is not None and k not in OVERRIDES})
     return ['  params = {'] + ['    %s = %s,' % (k, repr(v)) for k, v in sorted(d.items())] + ['  },']
 
