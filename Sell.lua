@@ -214,12 +214,17 @@ local function decide(key, st)
     local why
     if plan.src == "faster" then why = "sells faster"
     elseif plan.src == "test" then local t = plan.trial; why = string.format("price test, %d/%d sold", t and t.s or 0, t and t.n or 0)
-    elseif plan.src == "step" then why = (plan.step == "S" and "sold " or "unsold ") .. money(plan.last or 0) .. " last"
     elseif plan.src == "lift" then why = "none cheaper"
     elseif plan.src == "lowest" then why = "under cheapest"
     else why = nil end
     if pct == 0 then st.src = why and ("worth, " .. why) or "worth"
     else st.src = string.format("%+d%%, %s", pct, why or "worth") end
+    -- our last post of the key, sold or not, and the price now against it (15.12.2026, the owner: "unsold - at what
+    -- price? as it says what it sold for")
+    if plan.step and plan.last and plan.last > 0 then
+      st.src = string.format("%s; %s %s last (%+d%%)", st.src, plan.step == "S" and "sold" or "unsold", money(plan.last),
+        math.floor(100 * plan.price / plan.last - 100 + 0.5))
+    end
   end
   if plan.capped then st.src = st.src .. " (worth capped)" end
   -- never next to what a vendor pays: the auction house must bring 1.5 x that after its cut, else the vendor
