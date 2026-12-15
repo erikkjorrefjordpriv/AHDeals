@@ -44,6 +44,11 @@ local ADDON, NS = ...
 
 local HELD_FAILED_MAX = 2 -- units of the key that ran out, from which nothing more of it is bought
 local HELD_DAYS = 7 -- a unit nothing was heard of for so long is not held any more (sold, vendored, sent away)
+-- 15.12.2026 (the owner: "which ones to be careful with buying again"): a unit we bought here and sold to a vendor
+-- blocks its key for VENDOR_BLOCK_DAYS from that sale (none are bought to be vendored in practice - every one is a
+-- flip that failed). Loot and units not bought here do not count. Lifted early when the key's 7 days, all of them
+-- after the sale, show it selling again: VENDOR_LIFT_SOLD sales or more and no fewer than ran out near its price.
+local VENDOR_BLOCK_DAYS, VENDOR_LIFT_SOLD = 14, 3
 local SHADOW_KEEP, SHADOW_X = 8000, 0.25
 local MAIL_DAYS = 30 * 86400 -- a mail runs out 30 days after it was sent
 
@@ -52,7 +57,7 @@ local held = { n = -1 } -- { n, last, at, map = { key = { held, failed } } }
 
 local function build(L)
   local now = time()
-  local units, xs = {}, {} -- xs: the sales seen at the auction house (X) not met by their mail (S) yet
+  local units, xs, vend = {}, {}, {} -- vend: key = the last sale to a vendor of a unit we bought; xs: the sales seen at the auction house (X) not met by their mail (S) yet
   for i = 1, #L do
     local e = L[i]
     local kind, t, k = e[1], tonumber(e[2]) or 0, e[3]
@@ -61,7 +66,7 @@ local function build(L)
       if not U then U = {}; units[k] = U end
       local q = math.max(1, tonumber(e[5]) or 1)
       if kind == "B" then
-        for _ = 1, q do U[#U + 1] = { f = 0, s = 0, t = t } end -- s: 0 not posted yet, 1 out, 2 back
+        for _ = 1, q do U[#U + 1] = { f = 0, s = 0, t = t, b = true } end -- s: 0 not posted yet, 1 out, 2 back
       elseif kind == "P" then
         local price = tonumber(e[6]) or 0
         for _ = 1, q do
@@ -86,7 +91,10 @@ local function build(L)
             end
             if at then break end
           end
-          if at then table.remove(U, at) end
+          if at then
+            if U[at].b then vend[k] = math.max(vend[k] or 0, t) end -- (one we bought: blocks the key)
+            table.remove(U, at)
+          end
         end
       elseif kind == "X" or kind == "S" then
         local skip = false
@@ -134,6 +142,13 @@ local function build(L)
     end
     if n > 0 then map[k] = { n, failed } end
   end
+  local vcut = now - VENDOR_BLOCK_DAYS * 86400
+  for k, t in pairs(vend) do
+    if t >= vcut then
+      map[k] = map[k] or { 0, 0 }
+      map[k][3] = t
+    end
+  end
   return map
 end
 
@@ -149,13 +164,24 @@ function NS.Held(key)
   end
   local h = held.map[key]
   if not h then return 0, 0 end
-  return h[1], h[2]
+  return h[1], h[2], h[3]
+end
+
+-- when a unit of the key we bought was last sold to a vendor (nil: not in VENDOR_BLOCK_DAYS, or it sells again)
+function NS.Vendored(key)
+  local _, _, vt = NS.Held(key)
+  if not vt then return nil end
+  if time() - vt >= 7 * 86400 then -- the key's 7 days all after the sale
+    local sold, near = NS.Key7(key)
+    if sold >= VENDOR_LIFT_SOLD and sold >= near then return nil end
+  end
+  return vt
 end
 
 function NS.BuyBlocked(key)
   if not key then return false end
   local _, failed = NS.Held(key)
-  return failed >= HELD_FAILED_MAX
+  return failed >= HELD_FAILED_MAX or NS.Vendored(key) ~= nil
 end
 
 -- the shadow rule ---------------------------------------------------------------------------------------------------
