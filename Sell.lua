@@ -202,6 +202,10 @@ local function decide(key, st)
   if not plan then st.price, st.src, st.status, st.note = nil, nil, "hold", "not known - type a price"; return end
   st.worth = plan.worth
   st.price, st.hours, st.odds, st.status, st.arm = plan.price, plan.hours, plan.odds, "ready", plan.arm
+  -- (17.12.2026, the owner: we bought it to sell at about the cheapest - the guard must not block that) bought cheap: the
+  -- cheapest still pays well (the tooltip's "Profit at this price" not red) - post at it instead of waiting
+  local flip = plan.status == "guard" and NS.FlipSoFar and NS.FlipSoFar(key, plan.price, st.vendor)
+  if flip and flip.net and flip.net >= 2 * flip.dep then plan.status, plan.src, plan.paid = "ready", "bought", flip.paid end
   if plan.status == "guard" then
     -- far under its worth: that one is a deal, soon bought (1.12.2026: ours under 0.7 x the usual price sold no more
     -- often) - wait for it to go
@@ -219,6 +223,8 @@ local function decide(key, st)
     elseif plan.src == "faster" then why = string.format("%d%% under the base price sells faster and brings more", -pct)
     elseif plan.src == "test" then local t = plan.trial; why = string.format("price test (%d of %d sold at it)", t and t.s or 0, t and t.n or 0)
     elseif plan.src == "lift" then why = string.format("nothing cheaper listed: %+d%% over the base price", pct)
+    elseif plan.src == "bought" then
+      why = "at the cheapest listed (" .. money(p) .. ") - far under its worth, but bought for " .. money(plan.paid)
     elseif plan.src == "lowest" then why = "just under the cheapest listed (" .. money(live or p) .. ")"
     else why = "the base price" end
     if plan.capped then why = why .. " - base held to the usual cheapest" end
