@@ -680,7 +680,7 @@ end
 -- timed out|deals|seconds in all|to send the search (the game's throttle)|its answer (to the first rows)|ms on the rows|
 -- s before the look-ups (throttle, buying, more rows; .05 s after each answer)|s to their answers|s timed out|ms on the
 -- answers|of the wait: throttle|buying|more rows|failed|deals from a later page of the list (8.12.2026)|sent how: ui /
--- direct (19.12.2026; searchModeNow)"
+-- direct (19.12.2026; searchModeNow)|rows of quality poor/common|rows of commodities|the query sent (qText)"
 local TIMES_MAX = 500
 local function timed(c)
   if not c or c.timed then return end
@@ -691,10 +691,10 @@ local function timed(c)
   if type(d.searchTimes) ~= "table" then d.searchTimes = {} end
   local T, now = d.searchTimes, GetTime()
   local sent = st.tSent and st.tSent - st.t0 or now - st.t0
-  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s|%d|%s", time(),
+  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s|%d|%s|%d|%d|%s", time(),
     c.name, c.chain and 1 or 0, st.rows, st.cands, st.looked, st.got, st.timeout, st.deals, now - st.t0, sent,
     st.tRows and st.tRows - (st.tSent or st.t0) or 0, st.cpuRows, st.wait, st.net, st.netTO, st.cpuJudge, st.throttle,
-    st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0, st.mode or "")
+    st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0, st.mode or "", st.low or 0, st.comm or 0, st.q or "")
   -- the sweep's line (statusText): a search's trouble, for ALERT_FOR s
   if c.chain then
     local who = shortName(c.name)
@@ -1061,6 +1061,9 @@ local function onBrowse(fresh, tAns)
   for i, res in ipairs(rows) do
     local k, info, price = res.itemKey, infos[i], res.minPrice or 0
     st.rows = st.rows + 1
+    -- (19.12.2026: the search box's filters seem not to hold - white items, an elixir: counted, searchTimes 24-25)
+    if type(info.quality) == "number" and info.quality <= 1 then st.low = (st.low or 0) + 1 end
+    if info.isCommodity then st.comm = (st.comm or 0) + 1 end
     if #st.sample < 12 then
       st.sample[#st.sample + 1] = string.format("%s|%s|%d|%d|%s", ikText(k), info.itemName or "?", price, res.totalQuantity or 0,
         info.isCommodity and "commodity" or "")
@@ -1279,6 +1282,19 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   updateUI()
 end
 
+-- a query as sent, short (searchTimes' last field): "lv min-max f filters c categories s sorts" - "/" between values
+local function qList(t, f)
+  if type(t) ~= "table" then return tostring(t) end
+  local out = {}
+  for _, v in ipairs(t) do out[#out + 1] = f and f(v) or tostring(v) end
+  return table.concat(out, "/")
+end
+local function qText(q)
+  return string.format("lv %s-%s f %s c %d s %s", tostring(q.minLevel), tostring(q.maxLevel), qList(q.filters),
+    type(q.itemClassFilters) == "table" and #q.itemClassFilters or -1,
+    qList(q.sorts, function(s) return type(s) == "table" and tostring(s.sortOrder) .. (s.reverseSort and "r" or "") or tostring(s) end))
+end
+
 -- the text of every search sent (the auction house's own search box, ours): a new search starts with it
 if hooksecurefunc and A and A.SendBrowseQuery then
   hooksecurefunc(A, "SendBrowseQuery", function(q)
@@ -1288,6 +1304,7 @@ if hooksecurefunc and A and A.SendBrowseQuery then
     if NS.Refresh then C_Timer.After(0, NS.Refresh) end
     asked = type(q) == "table" and type(q.searchString) == "string" and q.searchString:lower():match("^%s*(.-)%s*$") or ""
     if not direct and type(q) == "table" then uiQuery = q end -- (the window's: its filters, for a direct search)
+    if cur and cur.state == "searching" and type(q) == "table" then local ok, s = pcall(qText, q); cur.st.q = ok and s or "?" end
   end)
   -- a purchase (ours or the game's own window's): the game's query after it (busy, BID_SETTLE)
   for _, f in ipairs({ "PlaceBid", "ConfirmCommoditiesPurchase" }) do
