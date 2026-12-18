@@ -679,7 +679,8 @@ end
 -- all - tools/timing.py, "/ahdeals timing"): "end time|suffix|in a sweep (1/0)|rows|candidates|looked up|answered|
 -- timed out|deals|seconds in all|to send the search (the game's throttle)|its answer (to the first rows)|ms on the rows|
 -- s before the look-ups (throttle, buying, more rows; .05 s after each answer)|s to their answers|s timed out|ms on the
--- answers|of the wait: throttle|buying|more rows|failed|deals from a later page of the list (8.12.2026)"
+-- answers|of the wait: throttle|buying|more rows|failed|deals from a later page of the list (8.12.2026)|sent how: ui /
+-- direct (19.12.2026; searchModeNow)"
 local TIMES_MAX = 500
 local function timed(c)
   if not c or c.timed then return end
@@ -690,10 +691,10 @@ local function timed(c)
   if type(d.searchTimes) ~= "table" then d.searchTimes = {} end
   local T, now = d.searchTimes, GetTime()
   local sent = st.tSent and st.tSent - st.t0 or now - st.t0
-  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s|%d", time(),
+  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s|%d|%s", time(),
     c.name, c.chain and 1 or 0, st.rows, st.cands, st.looked, st.got, st.timeout, st.deals, now - st.t0, sent,
     st.tRows and st.tRows - (st.tSent or st.t0) or 0, st.cpuRows, st.wait, st.net, st.netTO, st.cpuJudge, st.throttle,
-    st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0)
+    st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0, st.mode or "")
   -- the sweep's line (statusText): a search's trouble, for ALERT_FOR s
   if c.chain then
     local who = shortName(c.name)
@@ -779,6 +780,36 @@ lookUp = function(c)
   end)
 end
 
+-- How a suffix search is sent (19.12.2026, a measurement): "ui" = the auction house's own search box (StartSearch),
+-- "direct" = C_AuctionHouse.SendBrowseQuery ourselves, with the box's last query (its filters, categories, levels,
+-- sorts) and only the text changed - as Dealinator does, but with the player's filters. db.searchMode: "ab" (nil) =
+-- every other search each way, to compare them at the same time of day ("/ahdeals timing"); "ui" / "direct" = only it.
+local uiQuery    -- the last query the game's own window sent (the hook below)
+local direct     -- true while we send one ourselves
+local abFlip = false
+local function copyQuery(q, text)
+  local t = {}
+  for k, v in pairs(q) do t[k] = v end
+  t.searchString = text
+  return t
+end
+local function searchModeNow()
+  local d = getDB() or {}
+  local m = d.searchMode
+  if m == "ui" then return "ui" end
+  if not uiQuery then return "ui" end -- (no query of the window's to copy yet: its filters unknown)
+  if m == "direct" then return "direct" end
+  abFlip = not abFlip
+  return abFlip and "direct" or "ui"
+end
+NS.SetSearchMode = function(m)
+  local d = getDB()
+  if not d then return end
+  if m == "ui" or m == "direct" then d.searchMode = m else d.searchMode = nil end
+  print("|cff33ff99AHDeals:|r suffix searches: " .. (d.searchMode or "ab (every other one direct)") ..
+    (uiQuery and "" or " - the first one through the search box, to learn its filters"))
+end
+
 local function searchSuffix(name)
   name = name or current()
   local ah = AuctionHouseFrame
@@ -796,10 +827,19 @@ local function searchSuffix(name)
     if cur ~= c or c.state ~= "searching" then return end
     c.waiting = nil
     c.st.tSent = GetTime()
+    local mode = searchModeNow()
+    c.st.mode = mode
     local ok = pcall(function()
+      if NS.AHTag then NS.AHTag("browse") end
+      if mode == "direct" then
+        direct = true
+        local ok2, err = pcall(A.SendBrowseQuery, copyQuery(uiQuery, name))
+        direct = nil
+        if not ok2 then error(err) end
+        return
+      end
       if ah.SetDisplayMode and AuctionHouseFrameDisplayMode then ah:SetDisplayMode(AuctionHouseFrameDisplayMode.Buy) end
       ah.SearchBar.SearchBox:SetText(name)
-      if NS.AHTag then NS.AHTag("browse") end
       ah.SearchBar:StartSearch()
     end)
     if not ok then c.state, c.failed = "done", "send"; timed(c) end
@@ -913,6 +953,9 @@ NS.TimingReport = function()
   local d = getDB()
   local T = d and type(d.searchTimes) == "table" and d.searchTimes or {}
   local from, n, sw, gaps, gapN, prevEnd = time() - 2 * 3600, 0, 0, 0, 0, nil
+  -- by how they were sent (field 23): searches, s to send, s to the answer, rows, look-ups, s throttled before them,
+  -- s from the search before's end (in a sweep: the gap after a search, put on that search's way)
+  local M, prevMode = {}, nil
   local s = { total = 0, send = 0, answer = 0, rows = 0, wait = 0, net = 0, to = 0, judge = 0, thr = 0, buy = 0, more = 0,
     looked = 0, got = 0, timeout = 0, deals = 0 }
   for _, line in ipairs(T) do
@@ -924,9 +967,22 @@ NS.TimingReport = function()
       if f[3] == "1" then
         sw = sw + 1
         local start = t - total
-        if prevEnd and start - prevEnd >= 0 and start - prevEnd < 30 then gaps, gapN = gaps + start - prevEnd, gapN + 1 end
+        if prevEnd and start - prevEnd >= 0 and start - prevEnd < 30 then
+          gaps, gapN = gaps + start - prevEnd, gapN + 1
+          local pm = prevMode and M[prevMode]
+          if pm then pm.gap, pm.gapN = pm.gap + start - prevEnd, pm.gapN + 1 end
+        end
         prevEnd = t
       else prevEnd = nil end
+      local mode = f[23] ~= "" and f[23] or nil
+      prevMode = f[3] == "1" and mode or nil
+      if mode then
+        M[mode] = M[mode] or { n = 0, send = 0, answer = 0, rows = 0, looked = 0, thr = 0, gap = 0, gapN = 0, failed = 0 }
+        local m = M[mode]
+        m.n, m.send, m.answer = m.n + 1, m.send + (tonumber(f[11]) or 0), m.answer + (tonumber(f[12]) or 0)
+        m.rows, m.looked, m.thr = m.rows + (tonumber(f[4]) or 0), m.looked + (tonumber(f[6]) or 0), m.thr + (tonumber(f[18]) or 0)
+        if f[21] ~= "" and f[21] ~= "empty" then m.failed = m.failed + 1 end
+      end
       s.total, s.send, s.answer = s.total + total, s.send + (tonumber(f[11]) or 0), s.answer + (tonumber(f[12]) or 0)
       s.rows, s.wait, s.net = s.rows + (tonumber(f[13]) or 0) / 1000, s.wait + (tonumber(f[14]) or 0), s.net + (tonumber(f[15]) or 0)
       s.to, s.judge = s.to + (tonumber(f[16]) or 0), s.judge + (tonumber(f[17]) or 0) / 1000
@@ -947,6 +1003,14 @@ NS.TimingReport = function()
     s.looked, s.wait, pc(s.wait), s.thr, s.buy, s.more, s.net, pc(s.net), s.timeout, s.to, pc(s.to)))
   out(string.format("5 judging the answers: %.1f s (%d%%). The rest: %.0f s (%d%%). A look-up: %.1f s.", s.judge, pc(s.judge),
     rest, pc(rest), s.looked > 0 and (s.wait + s.net + s.to + s.judge) / s.looked or 0))
+  for _, mode in ipairs({ "ui", "direct" }) do
+    local m = M[mode]
+    if m and m.n > 0 then
+      out(string.format("%s: %d searches, %.2f s to send, %.2f s to the answer, %d rows, throttled %.2f s per look-up, %s, %d failed.",
+        mode == "ui" and "Search box" or "Direct", m.n, m.send / m.n, m.answer / m.n, m.rows / m.n,
+        m.looked > 0 and m.thr / m.looked or 0, m.gapN > 0 and string.format("%.2f s to the next search", m.gap / m.gapN) or "-", m.failed))
+    end
+  end
 end
 
 -- the lowest price of each item in the latest suffix searches, when none of ours was among its auctions (the Sell page
@@ -1198,6 +1262,7 @@ if hooksecurefunc and A and A.SendBrowseQuery then
     -- (the Buy buttons' tick / ? - AHDeals.lua NS.ReadyMark: the deals looked up before are not ready any more)
     if NS.Refresh then C_Timer.After(0, NS.Refresh) end
     asked = type(q) == "table" and type(q.searchString) == "string" and q.searchString:lower():match("^%s*(.-)%s*$") or ""
+    if not direct and type(q) == "table" then uiQuery = q end -- (the window's: its filters, for a direct search)
   end)
   -- a purchase (ours or the game's own window's): the game's query after it (busy, BID_SETTLE)
   for _, f in ipairs({ "PlaceBid", "ConfirmCommoditiesPurchase" }) do
