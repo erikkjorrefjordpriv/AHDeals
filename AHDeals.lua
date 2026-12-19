@@ -2585,7 +2585,8 @@ local function buyClick(r)
       -- (logged since 8.12.2026: such clicks were not counted)
       b.clickT, b.thr, b.age = GetTime(), false, time() - (r.at or time())
       NS.BuyLog(b, "busy", a)
-      note("The auction house is busy - click again.")
+      -- (no note since 19.12.2026, the owner: it showed all the time with the Buy button always clickable - the click
+      -- holds the sweep, the next one buys; PlaceBid needs the click itself, so it cannot wait for the throttle)
       return
     end
     lastSearch = { key = b.key, t = GetTime() }
