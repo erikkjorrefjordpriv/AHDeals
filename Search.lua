@@ -42,9 +42,11 @@ local ADDON, NS = ...
 -- Sweep all (6.12.2026, the owner: "some want to sweep and buy all they see, some sweep long and buy a few"): the same
 -- sweep, but it does not wait at the deals - every ticked suffix once, the deals piling up in the list (KEEP), bought
 -- from the list or with Sweep when one likes. A deal found before a later suffix search takes two clicks: the game has
--- let its auction go, the first looks it up again. A click while it runs stops it ("Stop"); a click while a Sweep waits
--- at its deals lets that one go on without waiting. While the player buys (busy: a click, a deal looked up again for
--- one, the mouse on a Buy button) it waits too, as Sweep (8.12.2026).
+-- let its auction go, the first looks it up again. A click while it runs stops it ("Stop"). While the player buys
+-- (busy: a click, a deal looked up again for one, the mouse on a Buy button) it waits too, as Sweep (8.12.2026).
+-- 19.12.2026: Sweep searches boxes instead of suffixes (BOXES, pickNext - the box sweep: page 1 of 25 queries, cheapest
+-- first, with a slow loop of the ticked suffixes, all pages); the weights above only order the menu now. Sweep all:
+-- each ticked suffix once, in the list's order, all pages; a click on it while Sweep runs starts it instead.
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -680,21 +682,38 @@ end
 -- timed out|deals|seconds in all|to send the search (the game's throttle)|its answer (to the first rows)|ms on the rows|
 -- s before the look-ups (throttle, buying, more rows; .05 s after each answer)|s to their answers|s timed out|ms on the
 -- answers|of the wait: throttle|buying|more rows|failed|deals from a later page of the list (8.12.2026)|sent how: ui /
--- direct (19.12.2026; searchModeNow)|rows of quality poor/common|rows of commodities|the query sent (qText)"
+-- direct (19.12.2026; searchModeNow; box: the box sweep)|rows of quality poor/common|rows of commodities|the query sent
+-- (qText)|the box (its number; "" a suffix)|its page 2 asked for (the guard, 1/0)|the dearest price of its rows (copper)"
 local TIMES_MAX = 500
+local boxMsgs, boxBack = 0, 0 -- the sweep's messages (pages) and the slow loop's of them, since the reload (pickNext)
 local function timed(c)
   if not c or c.timed then return end
   c.timed = true
   recordRun(c)
   local d, st = getDB(), c.st
+  -- the sweep's messages (pickNext): the slow loop's share
+  if c.chain and not (c.failed and c.failed ~= "empty") then
+    local p = c.page or 1
+    boxMsgs = boxMsgs + p
+    if not c.box then boxBack = boxBack + p end
+  end
   if not d then return end
+  -- a box's searches (db.boxFound[n]: t the last, s searches, n deals, v their profit, g guard, r rows)
+  if c.box and not (c.failed and c.failed ~= "empty") then
+    d.boxFound = type(d.boxFound) == "table" and d.boxFound or {}
+    local r = d.boxFound[c.box.n]
+    if type(r) ~= "table" then r = { s = 0, n = 0, v = 0, g = 0, r = 0 }; d.boxFound[c.box.n] = r end
+    r.t, r.s, r.n = time(), (r.s or 0) + 1, (r.n or 0) + (st.deals or 0)
+    r.v, r.g, r.r = (r.v or 0) + (c.val or 0), (r.g or 0) + (st.guard or 0), (r.r or 0) + (st.rows or 0)
+  end
   if type(d.searchTimes) ~= "table" then d.searchTimes = {} end
   local T, now = d.searchTimes, GetTime()
   local sent = st.tSent and st.tSent - st.t0 or now - st.t0
-  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s|%d|%s|%d|%d|%s", time(),
+  T[#T + 1] = string.format("%d|%s|%d|%d|%d|%d|%d|%d|%d|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%.0f|%.1f|%.1f|%.1f|%s|%d|%s|%d|%d|%s|%s|%d|%d", time(),
     c.name, c.chain and 1 or 0, st.rows, st.cands, st.looked, st.got, st.timeout, st.deals, now - st.t0, sent,
     st.tRows and st.tRows - (st.tSent or st.t0) or 0, st.cpuRows, st.wait, st.net, st.netTO, st.cpuJudge, st.throttle,
-    st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0, st.mode or "", st.low or 0, st.comm or 0, st.q or "")
+    st.busy, st.more, c.failed and tostring(c.failed) or "", st.deals2 or 0, st.mode or "", st.low or 0, st.comm or 0, st.q or "",
+    c.box and tostring(c.box.n) or "", st.guard or 0, st.top or 0)
   -- the sweep's line (statusText): a search's trouble, for ALERT_FOR s
   if c.chain then
     local who = shortName(c.name)
@@ -810,27 +829,94 @@ NS.SetSearchMode = function(m)
     (uiQuery and "" or " - the first one through the search box, to learn its filters"))
 end
 
-local function searchSuffix(name)
-  name = name or current()
+-- the box sweep (19.12.2026; the analysis: AHDealsPrivate PLAN.md): Sweep searches "boxes" - a text, item classes, a
+-- level range, green and better, cheapest first (two sort keys: one alone is ignored) - page 1 only: 25 boxes hold ~95 %
+-- of the deals' profit in ~25 messages, where the suffixes took ~50. A box: text, class groups, levels, cut (the price
+-- page 1 must reach, gold; nil: it fits one page), seconds between its searches by day / evening / late / night.
+-- (The auction house ignores one-letter words: "of the b" is "of the".)
+local BOX_GROUP = { Misc = { { 4, 0 } }, Cloth = { { 4, 1 } }, Leather = { { 4, 2 } }, Mail = { { 4, 3 } }, Plate = { { 4, 4 } },
+  Shield = { { 4, 6 } }, W1h = { { 2, 0 }, { 2, 4 }, { 2, 7 }, { 2, 13 }, { 2, 15 } }, W2h = { { 2, 1 }, { 2, 5 }, { 2, 6 }, { 2, 8 } },
+  Staff = { { 2, 10 } }, Ranged = { { 2, 2 }, { 2, 3 }, { 2, 16 }, { 2, 18 }, { 2, 19 } } } -- (a bare weapon class is ignored)
+local BOX_QUALITY = { 8, 9, 10, 11, 12 }
+local BOX_SORTS = { { sortOrder = Enum and Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price or 0, reverseSort = false },
+  { sortOrder = 1, reverseSort = true } }
+local BOX_GUARD = 0.7 -- page 2 only when page 1 is full and stops below this x its cut (a box gone wrong)
+local BOX_BACKSTOP = { 0.09, 0.05, 0.05, 0.27 } -- the share of the messages for the slow loop (a ticked suffix, all pages)
+local BOXES = {
+  { "of the Tiger", { "Misc", "Cloth", "Leather", "Plate", "W1h", "Staff" }, 5, 60, 10.36, { 14, 14, 14, 20 } },
+  { "of the", { "Misc" }, 5, 60, 1.29, { 12, 12, 12, 17 } },
+  { "of", { "Misc", "Cloth", "Ranged" }, 55, 60, 3.96, { 21, 19, 19, 29 } },
+  { "of the", { "Cloth", "Leather", "Staff" }, 10, 29, 0.22, { 20, 18, 18, 29 } },
+  { "of Agility", { "Misc", "Leather", "Mail", "W1h", "Ranged" }, 10, 60, 10.36, { 16, 14, 14, 22 } },
+  { "wrath", { "Misc", "Cloth", "Mail", "Plate" }, 15, 54, 1.51, { 21, 19, 19, 28 } },
+  { "of the", { "Leather", "Plate", "Staff" }, 30, 60, 0.94, { 28, 26, 26, 37 } },
+  { "of Healing", { "Misc", "Cloth", "Leather", "Plate", "Shield", "Staff", "Ranged" }, 5, 60, 4.65, { 23, 21, 21, 26 } },
+  { "of Power", { "Misc", "Cloth", "Leather", "Mail", "Plate", "W1h", "W2h", "Staff" }, 5, 60, 2.09, { 23, 23, 23, 28 } },
+  { "of Magic", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 8.83, { 25, 24, 24, 32 } },
+  { "of the", { "Misc", "Mail", "Plate", "Shield" }, 55, 60, 6.41, { 19, 18, 18, 26 } },
+  { "of the", { "Mail" }, 35, 49, 1.51, { 32, 30, 30, 40 } },
+  { "of the Sorcerer", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 2.45, { 30, 29, 29, 32 } },
+  { "wrath", { "Misc", "Cloth", "Plate", "Ranged" }, 45, 60, 27.11, { 38, 36, 36, 48 } },
+  { "of the", { "Misc", "Mail", "Plate", "Shield" }, 45, 49, 2.45, { 34, 32, 32, 43 } },
+  { "of Strength", { "Misc", "Cloth", "Leather", "Mail", "Plate", "Shield", "W2h" }, 5, 60, 2.09, { 42, 42, 42, 51 } },
+  { "of the", { "Misc", "Plate", "Shield" }, 50, 54, 3.38, { 57, 54, 54, 70 } },
+  { "of the Monkey", { "Misc", "Cloth", "Leather", "Mail", "W1h" }, 5, 60, 3.96, { 37, 37, 37, 37 } },
+  { "of the", { "Plate", "Shield" }, 30, 44, 1.78, { 39, 38, 38, 50 } },
+  { "of", { "Misc", "Cloth", "Staff" }, 5, 14, 0.42, { 52, 54, 54, 58 } },
+  { "of the", { "Mail", "Staff" }, 20, 34, 0.68, { 38, 38, 38, 47 } },
+  { "of Healing", { "Mail", "Plate", "Ranged" }, 5, 60, nil, { 75, 111, 111, 55 } },
+  { "of the Bandit", { "Misc", "Cloth", "Leather", "W1h", "Ranged" }, 5, 60, nil, { 38, 38, 38, 37 } },
+  { "of the", { "Leather", "Mail", "Shield" }, 5, 19, 0.42, { 53, 53, 53, 61 } },
+  { "of the", { "Cloth", "Leather" }, 20, 29, 0.42, { 59, 61, 61, 64 } },
+}
+for i, b in ipairs(BOXES) do
+  b.n, b.text, b.groups, b.lo, b.hi, b.cut, b.iv = i, b[1], b[2], b[3], b[4], b[5], b[6]
+  b.label = string.format("box %d %s", i, b[1])
+end
+-- 1 day (7-17), 2 evening (17-21), 3 late (21-24), 4 night (0-7)
+local function boxBlock()
+  local h = tonumber(date("%H")) or 12
+  return h < 7 and 4 or h < 17 and 1 or h < 21 and 2 or 3
+end
+local function boxQuery(b)
+  local classes = {}
+  for _, g in ipairs(b.groups) do
+    for _, x in ipairs(BOX_GROUP[g] or {}) do classes[#classes + 1] = { classID = x[1], subClassID = x[2] } end
+  end
+  return { searchString = b.text, sorts = BOX_SORTS, filters = BOX_QUALITY, itemClassFilters = classes, minLevel = b.lo, maxLevel = b.hi }
+end
+NS.BoxQuery = function(n) return BOXES[n] and boxQuery(BOXES[n]) end -- (for tests)
+
+-- a suffix (name), or a box (its label)
+local function searchSuffix(name, box)
+  name = box and box.label or name or current()
   local ah = AuctionHouseFrame
   if not name then return end
   if not (ahOpen and ah and ah:IsShown()) then NS.SetStatus("Open the auction house first."); return end
   if running() then return end
   local d = getDB()
-  if d then d.sfxAt = name end
+  if d and not box then d.sfxAt = name end
   if ui and ui.panel then ui.panel:Hide() end
   if not chain then note = nil end -- (a sweep's: a purchase's note stays its 10 s - statusText)
-  begin(name, name)
+  begin(name, not box and name or nil)
   local c = cur
+  c.box, c.qtext = box, box and box.text
   -- sent when the game's throttle lets it (else the auction house may answer nothing - Send.lua), at most 3 s later
   local function send()
     if cur ~= c or c.state ~= "searching" then return end
     c.waiting = nil
     c.st.tSent = GetTime()
-    local mode = searchModeNow()
+    local mode = box and "box" or searchModeNow()
     c.st.mode = mode
     local ok = pcall(function()
       if NS.AHTag then NS.AHTag("browse") end
+      if mode == "box" then
+        direct = true
+        local ok2, err = pcall(A.SendBrowseQuery, boxQuery(box))
+        direct = nil
+        if not ok2 then error(err) end
+        return
+      end
       if mode == "direct" then
         direct = true
         local ok2, err = pcall(A.SendBrowseQuery, copyQuery(uiQuery, name))
@@ -847,7 +933,7 @@ local function searchSuffix(name)
       if cur == c and c.state == "searching" then
         c.state, c.failed = "done", "no answer"; timed(c)
         -- the sweep's: searched again once, at once (chainStep - 8.12.2026: it went on to the next suffix)
-        if chain and c.chain and not (chain.retried and chain.retried[name]) then chain.retry = name end
+        if chain and c.chain and not (chain.retried and chain.retried[name]) then chain.retry = box or name end
         updateUI()
       end
     end)
@@ -862,25 +948,45 @@ NS.SearchSuffix = function(name) searchSuffix(name) end
 NS.StatusText = function() return statusText() end -- (for tests)
 
 -- the sweep ---------------------------------------------------------------------------------------------------------
--- the sweep's next suffix (see the top): of its own (ch.set) the one worth most now - not searched by it yet, or
--- searched W_GAP s ago or more while it has repeats left (ch.extra); nil: none
-local function pickSuffix(ch)
-  local list, d = suffixList(), getDB() or {}
-  local F = type(d.sfxFound) == "table" and d.sfxFound or {}
-  local W, now = weights(list), time()
-  local best, bs
-  for _, e in ipairs(list) do
-    local name = e[1]
-    if ch.set[name] then
-      local r = F[name]
-      local dt = type(r) == "table" and r.t and now - r.t or 1e9
-      if not ch.done[name] or (ch.extra > 0 and dt >= W_GAP) then
-        local x = (W[name] or 0) * grow(dt)
-        if not best or x > bs then best, bs = name, x end
+-- Sweep's next search (19.12.2026, the box sweep): the slow loop's suffix when it is behind its share of the messages
+-- (BOX_BACKSTOP: the ticked one searched longest ago, all pages), else the box most overdue - the time since its last
+-- search over its interval now (db.boxFound[n].t). A box of one suffix that is not ticked is not searched.
+local BACK_COST = 1.7 -- the messages of a suffix search, about
+local function pickNext(ch)
+  local d = getDB() or {}
+  local blk, now = boxBlock(), time()
+  if boxBack + BACK_COST <= BOX_BACKSTOP[blk] * (boxMsgs + BACK_COST) then
+    local F = type(d.sfxFound) == "table" and d.sfxFound or {}
+    local best, bt
+    for _, e in ipairs(suffixList()) do
+      if ch.set[e[1]] then
+        local r = F[e[1]]
+        local t = type(r) == "table" and tonumber(r.t) or 0
+        if not best or t < bt then best, bt = e[1], t end
       end
     end
+    if best then return best end
   end
-  return best
+  local B = type(d.boxFound) == "table" and d.boxFound or {}
+  local best, bs
+  for _, b in ipairs(BOXES) do
+    if ch.boxOn[b.n] then
+      local r = B[b.n]
+      local x = (type(r) == "table" and r.t and now - r.t or 1e9) / b.iv[blk]
+      if not best or x > bs then best, bs = b, x end
+    end
+  end
+  return nil, best
+end
+-- the boxes Sweep searches: all but those of one suffix not ticked
+local function boxesOn(set)
+  local on, single = {}, {}
+  for _, e in ipairs(suffixList()) do single[e[1]:lower()] = e[1] end
+  for _, b in ipairs(BOXES) do
+    local s = single[b.text:lower()]
+    on[b.n] = not s or set[s] or false
+  end
+  return on
 end
 
 local function endChain(text)
@@ -902,37 +1008,48 @@ local function chainStep()
   if ch.now then ch.now, ch.wait = nil, GetTime() + CHAIN_GAP end -- its search is over
   -- a search the auction house did not answer: once more (searchSuffix)
   if ch.retry then
-    local name = ch.retry
+    local x = ch.retry
+    local box = type(x) == "table" and x or nil
+    local name = box and box.label or x
     ch.retry, ch.retried = nil, ch.retried or {}
     ch.retried[name], ch.now, ch.last = true, name, name
-    searchSuffix(name)
+    searchSuffix(not box and name or nil, box)
     return
   end
   -- the end of a sweep, short: "Sweep done: 3 deals · 14 suffixes"
   local function done()
-    return string.format("Sweep done: %s · %d suffixes", ch.found > 0 and string.format("|cff40ff40%d deal%s|r", ch.found,
-      ch.found == 1 and "" or "s") or "|cff909090no deals|r", ch.i)
+    return string.format("Sweep done: %s · %d %s", ch.found > 0 and string.format("|cff40ff40%d deal%s|r", ch.found,
+      ch.found == 1 and "" or "s") or "|cff909090no deals|r", ch.i, ch.all and "suffixes" or "searches")
   end
   if ch.left <= 0 then endChain(done()); return end
   if GetTime() < (ch.wait or 0) then return end
-  local name = pickSuffix(ch)
-  if not name then endChain(ch.i == 0 and "|cff909090No suffixes ticked|r" or done()); return end
-  if ch.done[name] then ch.extra = ch.extra - 1 else ch.left = ch.left - 1 end
-  ch.i, ch.now, ch.last, ch.done[name] = ch.i + 1, name, name, true
-  searchSuffix(name)
+  local name, box
+  if ch.all then
+    -- Sweep all: each ticked suffix once, in the list's order, all pages
+    for _, e in ipairs(suffixList()) do if ch.set[e[1]] and not ch.done[e[1]] then name = e[1]; break end end
+  else
+    name, box = pickNext(ch)
+  end
+  if not (name or box) then endChain(ch.i == 0 and "|cff909090No suffixes ticked|r" or done()); return end
+  local label = box and box.label or name
+  ch.left = ch.left - 1
+  ch.i, ch.now, ch.last, ch.done[label] = ch.i + 1, label, label, true
+  searchSuffix(name, box)
 end
 
 -- the Sweep button; all: Sweep all (it does not wait at the deals)
 local function startSweep(all)
   if chain then
-    if all then chain.all = true; updateUI() end
-    return
+    if not (all and not chain.all) then return end
+    chain = nil -- (Sweep all while Sweep runs: Sweep all instead)
   end
   if not (ahOpen and AuctionHouseFrame and AuctionHouseFrame:IsShown()) then NS.SetStatus("Open the auction house first."); return end
   local d, n, set = getDB() or {}, 0, {}
-  local now = current()
-  for _, e in ipairs(suffixList()) do if isOn(d, e) or e[1] == now then n, set[e[1]] = n + 1, true end end
-  local ch = { left = n, extra = n, set = set, i = 0, found = 0, done = {}, all = all or nil }
+  for _, e in ipairs(suffixList()) do if isOn(d, e) then n, set[e[1]] = n + 1, true end end
+  if not all and n == 0 then set[current() or ""] = true end -- (none ticked: the one shown)
+  -- Sweep: 2 x the boxes' searches (about two rounds), then it stops as before
+  local ch = { left = all and n or 2 * #BOXES, set = set, i = 0, found = 0, done = {}, all = all or nil }
+  if not all then ch.boxOn = boxesOn(set) end
   chain = ch
   if ui and ui.panel then ui.panel:Hide() end
   local t
@@ -1033,7 +1150,7 @@ local function onBrowse(fresh, tAns)
   local text = fresh and asked or nil
   if fresh then asked = nil end
   if text == nil and not cur and fresh then text = boxText() end -- (no hook)
-  if text ~= nil and not (cur and cur.state == "searching" and text == cur.name:lower()) then
+  if text ~= nil and not (cur and cur.state == "searching" and text == (cur.qtext or cur.name):lower()) then
     if text == "" then return end
     local sfx
     for _, e in ipairs(suffixList()) do if e[1]:lower() == text then sfx = e[1] end end
@@ -1084,7 +1201,17 @@ local function onBrowse(fresh, tAns)
   c.total = c.checked + #queue + (inflight and 1 or 0)
   -- the rest of a long list
   c.more = nil
-  if A.HasFullBrowseResults and A.RequestMoreBrowseResults and not A.HasFullBrowseResults() then
+  local more = A.HasFullBrowseResults and A.RequestMoreBrowseResults and not A.HasFullBrowseResults()
+  if c.box then
+    -- a box: page 1 only (cheapest first: its deals are there), page 2 when page 1 is full and stops below BOX_GUARD x
+    -- its cut (the box holds more than it should: searchTimes' guard field)
+    local top = 0
+    for _, res in ipairs(list) do if (res.minPrice or 0) > top then top = res.minPrice end end
+    st.top = top
+    more = more and (c.page or 1) == 1 and c.box.cut ~= nil and #list >= 500 and top < BOX_GUARD * c.box.cut * 1e4
+    if more then st.guard = 1 end
+  end
+  if more then
     -- (asked for when the throttle is free, before the look-ups - Send.lua: 9.12.2026, asked for at once the game queued
     -- it, and dropped it for a look-up sent before it went; c.more: its rows are coming, sendNext waits for them)
     c.more = GetTime()
