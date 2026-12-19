@@ -45,9 +45,11 @@ local ADDON, NS = ...
 -- let its auction go, the first looks it up again. A click while it runs stops it ("Stop"). While the player buys
 -- (busy: a click, a deal looked up again for one, the mouse on a Buy button) it waits too, as Sweep (8.12.2026).
 -- 19.12.2026: Sweep searches boxes instead of suffixes (BOXES, pickNext - the box sweep: page 1 of 25 queries, cheapest
--- first, with a slow loop of the ticked suffixes, all pages); the weights above only order the menu now. Sweep all:
--- each ticked suffix once, in the list's order, all pages. Sweep runs until stopped: Sweep all's button is "Stop" while
--- either runs.
+-- first, with a slow loop of the ticked suffixes, all pages).
+-- 19.12.2026, the owner: two ticks by the rules instead of Sweep / Sweep all - Segment (db.sweepSegment): the boxes, else
+-- the ticked suffixes; Stop at deal (db.stopAtDeal): wait at the deals and go on until Stop, else one round (each box /
+-- suffix once, in order) without waiting. So: both = the box sweep; neither = the old Sweep all; Stop at deal alone =
+-- the old Sweep, the suffixes by their weights (pickSuffix), on until Stop. One button searches (and buys), Stop stops.
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -408,8 +410,7 @@ local function updateButtons()
   on = on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false
   ui.sweep:SetText(text)
   ui.sweep:SetEnabled(on)
-  ui.all:SetText(chain and "Stop" or "Sweep all")
-  ui.all:SetEnabled(ahOpen and (chain ~= nil or current() ~= nil) or false)
+  ui.all:SetEnabled(chain ~= nil)
 end
 local function updateUI()
   if not ui then return end
@@ -948,6 +949,27 @@ NS.SearchSuffix = function(name) searchSuffix(name) end
 NS.StatusText = function() return statusText() end -- (for tests)
 
 -- the sweep ---------------------------------------------------------------------------------------------------------
+-- the next suffix of a suffix sweep that waits at deals (Segment off, Stop at deal on - the sweep before the boxes): the
+-- ticked one worth most now (see the top), W_GAP s since its last search at least; nil: none yet
+local function pickSuffix(ch)
+  local list, d = suffixList(), getDB() or {}
+  local F = type(d.sfxFound) == "table" and d.sfxFound or {}
+  local W, now = weights(list), time()
+  local best, bs
+  for _, e in ipairs(list) do
+    local name = e[1]
+    if ch.set[name] then
+      local r = F[name]
+      local dt = type(r) == "table" and r.t and now - r.t or 1e9
+      if dt >= W_GAP then
+        local x = (W[name] or 0) * grow(dt)
+        if not best or x > bs then best, bs = name, x end
+      end
+    end
+  end
+  return best
+end
+
 -- Sweep's next search (19.12.2026, the box sweep): the slow loop's suffix when it is behind its share of the messages
 -- (BOX_BACKSTOP: the ticked one searched longest ago, all pages), else the box most overdue - the time since its last
 -- search over its interval now (db.boxFound[n].t). A box of one suffix that is not ticked is not searched.
@@ -1019,16 +1041,23 @@ local function chainStep()
   -- the end of a sweep, short: "Sweep done: 3 deals · 14 suffixes"
   local function done()
     return string.format("Sweep done: %s · %d %s", ch.found > 0 and string.format("|cff40ff40%d deal%s|r", ch.found,
-      ch.found == 1 and "" or "s") or "|cff909090no deals|r", ch.i, ch.all and "suffixes" or "searches")
+      ch.found == 1 and "" or "s") or "|cff909090no deals|r", ch.i, ch.seg and "boxes" or "suffixes")
   end
   if ch.left <= 0 then endChain(done()); return end
   if GetTime() < (ch.wait or 0) then return end
   local name, box
-  if ch.all then
-    -- Sweep all: each ticked suffix once, in the list's order, all pages
-    for _, e in ipairs(suffixList()) do if ch.set[e[1]] and not ch.done[e[1]] then name = e[1]; break end end
-  else
+  if ch.round then
+    -- one round: each box / ticked suffix once, in order
+    if ch.seg then
+      for _, b in ipairs(BOXES) do if ch.boxOn[b.n] and not ch.done[b.label] then box = b; break end end
+    else
+      for _, e in ipairs(suffixList()) do if ch.set[e[1]] and not ch.done[e[1]] then name = e[1]; break end end
+    end
+  elseif ch.seg then
     name, box = pickNext(ch)
+  else
+    name = pickSuffix(ch)
+    if not name and (ch.i > 0 or current()) then return end -- (each searched within W_GAP s: the next tick)
   end
   if not (name or box) then endChain(ch.i == 0 and "|cff909090No suffixes ticked|r" or done()); return end
   local label = box and box.label or name
@@ -1037,20 +1066,18 @@ local function chainStep()
   searchSuffix(name, box)
 end
 
--- the Sweep button; all: Sweep all (it does not wait at the deals)
-local function startSweep(all)
-  if chain then
-    if not (all and not chain.all) then return end
-    chain = nil -- (Sweep all while Sweep runs: Sweep all instead)
-  end
+-- the Sweep button: the sweep the two ticks say (see the top)
+local function startSweep()
+  if chain then return end
   if not (ahOpen and AuctionHouseFrame and AuctionHouseFrame:IsShown()) then NS.SetStatus("Open the auction house first."); return end
   local d, n, set = getDB() or {}, 0, {}
   for _, e in ipairs(suffixList()) do if isOn(d, e) then n, set[e[1]] = n + 1, true end end
-  if not all and n == 0 then set[current() or ""] = true end -- (none ticked: the one shown)
-  -- Sweep: on until stopped (Sweep all's button, "Stop" while it runs - 19.12.2026, the owner: "it only needs to stop
-  -- when it finds deals": it waits at them, as before) or the auction house closes
-  local ch = { left = all and n or math.huge, set = set, i = 0, found = 0, done = {}, all = all or nil }
-  if not all then ch.boxOn = boxesOn(set) end
+  if n == 0 then set[current() or ""] = true end -- (none ticked: the one shown)
+  local seg, wait = d.sweepSegment ~= false, d.stopAtDeal ~= false
+  -- ch.all: it does not wait at the deals (busy, chainStep; Stop at deal counts at once - NS.SweepOptions); ch.round:
+  -- one round, else on until Stop or the auction house closes
+  local ch = { left = math.huge, set = set, i = 0, found = 0, done = {}, all = not wait or nil, round = not wait or nil,
+    seg = seg or nil, boxOn = boxesOn(set) }
   chain = ch
   if ui and ui.panel then ui.panel:Hide() end
   local t
@@ -1062,6 +1089,12 @@ NS.Sweep = startSweep -- (for tests)
 NS.StartSweep = startSweep
 NS.SweepStep = chainStep
 NS.StopSweep = function() if chain then endChain("Sweep stopped.") end end
+-- a tick changed (AHDeals.lua): Stop at deal counts at once for a sweep running; Segment from the next one
+NS.SweepOptions = function()
+  local d = getDB() or {}
+  if chain then chain.all = d.stopAtDeal == false or nil end
+  updateUI()
+end
 NS.Sweeping = function() return chain end -- (for tests)
 NS.Deals = function() return deals end
 
@@ -1332,7 +1365,7 @@ end
 
 -- the bar: the status line, the suffix menu, Sweep
 NS.BuildSearchBar = function(win, page, buyX, buyW)
-  -- under the rules (AHDeals.lua): the status line on the left; on the right the menu (a click on a suffix searches it), Sweep all and Sweep above
+  -- under the rules (AHDeals.lua): the status line on the left; on the right the menu (a click on a suffix searches it), Stop and Sweep above
   -- the Buy buttons (8.12.2026: the menu by the Sweep buttons, the owner: "the suffixes nearer the search")
   -- named, for a macro: "/click AHDealsGo" (it does something only while the Deals page shows)
   local sweepBtn = CreateFrame("Button", "AHDealsGo", page, "UIPanelButtonTemplate")
@@ -1344,13 +1377,10 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   -- the mouse on it while it buys: the sweep's queries wait (busy)
   sweepBtn:HookScript("OnEnter", function() NS.buyHover = GetTime() end)
   sweepBtn:HookScript("OnLeave", function() NS.buyHover = nil end)
-  -- Sweep all, left of it ("/click AHDealsSweepAll"): every ticked suffix without waiting at the deals; Stop while it runs
-  local allBtn = CreateFrame("Button", "AHDealsSweepAll", page, "UIPanelButtonTemplate")
-  allBtn:SetSize(76, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Sweep all")
-  allBtn:SetScript("OnClick", function()
-    if not page:IsVisible() then return end
-    if chain then NS.StopSweep() else startSweep(true) end
-  end)
+  -- Stop, left of it ("/click AHDealsStop"; Sweep all before 19.12.2026 - the two ticks by the rules say how it sweeps)
+  local allBtn = CreateFrame("Button", "AHDealsStop", page, "UIPanelButtonTemplate")
+  allBtn:SetSize(76, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Stop")
+  allBtn:SetScript("OnClick", function() if chain then NS.StopSweep() end end)
   local pick = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
   pick:SetSize(140, 24); pick:SetPoint("RIGHT", allBtn, "LEFT", -6, 0)
   pick:HookScript("OnEnter", function(self)
@@ -1376,7 +1406,7 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   bg:SetColorTexture(0.05, 0.05, 0.07, 0.98); bg:SetAllPoints()
   local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
   hint:SetPoint("TOPLEFT", 10, -8)
-  hint:SetText("Click a suffix to search it now; Sweep searches the ticked ones (Sweep all: without stopping at deals). By each: deals found, time since the last.")
+  hint:SetText("Click a suffix to search it now; Sweep searches the ticked ones (Segment: the boxes, those of a suffix not ticked left out). By each: deals found, time since the last.")
   panel.entries = {}
   pick:SetScript("OnClick", function()
     if panel:IsShown() then panel:Hide() else panel:Show(); fillPanel() end

@@ -3661,8 +3661,35 @@ local function buildWindow()
   local l3, u3 = setting("Max price", 44, "g", "No deal with a unit dearer than this. Empty: no limit. Enter to apply.",
     function() return db.maxPrice and tostring(db.maxPrice / 10000) or "" end,
     function(v) db.maxPrice = (v and v > 0) and math.floor(v * 10000 + 0.5) or nil end)
+  -- the sweep's two ticks (19.12.2026, the owner - Search.lua, the top), right of the rules, nearest Sweep: Segment =
+  -- the boxes, else the ticked suffixes; Stop at deal = wait at the deals and go on until Stop, else one round
+  local function tick(label, key, tip)
+    local cb = CreateFrame("CheckButton", nil, page, "UICheckButtonTemplate")
+    cb:SetSize(22, 22)
+    local l = page:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    l:SetText(label); l:SetPoint("LEFT", cb, "RIGHT", 0, 1)
+    cb:SetChecked(db[key] ~= false)
+    cb:SetScript("OnClick", function(self)
+      db[key] = self:GetChecked() and true or false
+      if NS.SweepOptions then NS.SweepOptions() end
+    end)
+    cb:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_TOP")
+      GameTooltip:AddLine(label, 1, 0.82, 0)
+      GameTooltip:AddLine(tip, 1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    cb:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    return cb, l
+  end
+  local cbStop, lStop = tick("Stop at deal", "stopAtDeal", "On: Sweep waits at each deal and goes on until Stop. "
+    .. "Off: one round without waiting - the deals pile up in the list. Counts at once.")
+  local cbSeg, lSeg = tick("Segment", "sweepSegment", "On: Sweep searches the boxes - text, item classes and levels, "
+    .. "cheapest first, page 1 (the ticked suffixes now and then too). Off: the ticked suffixes, all pages. From the next Sweep.")
   -- right-aligned with Sweep's right edge, in the row above it
-  u3:SetPoint("RIGHT", page, "TOPRIGHT", -10, -42)
+  cbStop:SetPoint("RIGHT", page, "TOPRIGHT", -14 - math.max(60, lStop:GetStringWidth()), -42)
+  cbSeg:SetPoint("RIGHT", cbStop, "LEFT", -10 - math.max(40, lSeg:GetStringWidth()), 0)
+  u3:SetPoint("RIGHT", cbSeg, "LEFT", -14, 0)
   u2:SetPoint("RIGHT", l3, "LEFT", -18, 0)
   u1:SetPoint("RIGHT", l2, "LEFT", -18, 0)
 
