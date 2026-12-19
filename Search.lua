@@ -644,7 +644,11 @@ local function addDeal(key, f, v, how, res, conf, info)
       if i <= c.at then c.at = c.at - 1 end
     end
   end
-  if c.chain and chain then chain.found = chain.found + 1 end
+  -- (a key once a sweep: overlapping boxes find the same deal again - 19.12.2026, "4 deals" with 3 in the list)
+  if c.chain and chain then
+    chain.keys = chain.keys or {}
+    if not chain.keys[key] then chain.keys[key] = true; chain.found = chain.found + 1 end
+  end
   c.at = c.at + 1
   table.insert(deals, c.at, r)
   c.deals = c.deals + 1
