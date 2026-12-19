@@ -2809,11 +2809,10 @@ NS.MainLabel = function(sweeping, canSweep)
     local c = r.list[1].price
     local p = c >= 10000 and string.format("%dg%02d", math.floor(c / 10000), math.floor(c / 100) % 100)
       or c >= 100 and (math.floor(c / 100) .. "s") or (c .. "c")
-    -- grey while the game's throttle is busy - a click then would be turned away (8.12.2026; Record.lua tells the
-    -- button when it goes free)
-    local A = C_AuctionHouse
-    local free = not (A and A.IsThrottledMessageSystemReady) or A.IsThrottledMessageSystemReady()
-    return NS.ReadyMark(r) .. "Buy " .. p .. (n > 1 and (" (" .. n .. ")") or ""), free and true or false
+    -- always clickable (19.12.2026, the owner: grey through a whole sweep that does not wait at deals - its searches
+    -- hold the throttle; it was grey while the throttle was busy since 8.12.2026): a click then is turned away ("click
+    -- again"), but it holds the sweep (BUY_HOLD), so the next one buys - as the list's Buy buttons
+    return NS.ReadyMark(r) .. "Buy " .. p .. (n > 1 and (" (" .. n .. ")") or ""), true
   end
   if sweeping then return "Sweeping...", false end
   return "Sweep", canSweep and true or false
