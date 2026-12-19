@@ -1023,6 +1023,7 @@ end
 
 -- the result list of a search: the rows worth a look-up, the most promising first
 local function onBrowse(fresh, tAns)
+  if NS.FilterTesting then return end -- (FilterTest.lua's queries)
   local d = getDB()
   if not d then return end
   local ok, list = pcall(A.GetBrowseResults)
@@ -1298,6 +1299,7 @@ end
 -- the text of every search sent (the auction house's own search box, ours): a new search starts with it
 if hooksecurefunc and A and A.SendBrowseQuery then
   hooksecurefunc(A, "SendBrowseQuery", function(q)
+    if NS.FilterTesting then return end -- (FilterTest.lua's queries: not a search, not the window's filters)
     -- (each suffix search lets the game forget the auctions looked up before it: NS.BrowseGen - a deal's r.gen)
     NS.BrowseGen = (NS.BrowseGen or 0) + 1
     -- (the Buy buttons' tick / ? - AHDeals.lua NS.ReadyMark: the deals looked up before are not ready any more)

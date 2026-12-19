@@ -4460,6 +4460,7 @@ SlashCmdList["AHDEALS"] = function(s)
   if s == "log" then logSummary()
   elseif s == "selltest" or s == "trial" then NS.TrialReport()
   elseif s == "timing" then if NS.TimingReport then NS.TimingReport() end
+  elseif s:match("^filtertest") then if NS.FilterTest then NS.FilterTest(s:match("^filtertest%s*(.-)%s*$")) end
   elseif s:match("^searchmode") then if NS.SetSearchMode then NS.SetSearchMode(s:match("^searchmode%s*(%a*)")) end
   elseif s == "scan" then
     local left = cooldownLeft()

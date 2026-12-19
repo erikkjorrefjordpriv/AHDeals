@@ -17,6 +17,7 @@ Rule.lua
 AHDeals.lua
 Sell.lua
 Search.lua
+FilterTest.lua
 Record.lua
 Mail.lua
 Stats.lua
