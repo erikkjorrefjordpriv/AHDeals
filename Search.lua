@@ -802,8 +802,8 @@ end
 
 -- How a suffix search is sent (19.12.2026, a measurement): "ui" = the auction house's own search box (StartSearch),
 -- "direct" = C_AuctionHouse.SendBrowseQuery ourselves, with the box's last query (its filters, categories, levels,
--- sorts) and only the text changed - as Dealinator does, but with the player's filters. db.searchMode: "ab" (nil) =
--- every other search each way, to compare them at the same time of day ("/ahdeals timing"); "ui" / "direct" = only it.
+-- sorts) and only the text changed - as Dealinator does, but with the player's filters. db.searchMode: nil = direct
+-- (the default since 19.12.2026); "ab" = every other search each way ("/ahdeals timing"); "ui" = the search box only.
 local uiQuery    -- the last query the game's own window sent (the hook below)
 local direct     -- true while we send one ourselves
 local abFlip = false
@@ -818,15 +818,14 @@ local function searchModeNow()
   local m = d.searchMode
   if m == "ui" then return "ui" end
   if not uiQuery then return "ui" end -- (no query of the window's to copy yet: its filters unknown)
-  if m == "direct" then return "direct" end
-  abFlip = not abFlip
-  return abFlip and "direct" or "ui"
+  if m == "ab" then abFlip = not abFlip; return abFlip and "direct" or "ui" end
+  return "direct" -- (since 19.12.2026 the default, its button gone: the A/B measurement found them as fast, direct smoother)
 end
 NS.SetSearchMode = function(m)
   local d = getDB()
   if not d then return end
-  if m == "ui" or m == "direct" then d.searchMode = m else d.searchMode = nil end
-  print("|cff33ff99AHDeals:|r suffix searches: " .. (d.searchMode or "ab (every other one direct)") ..
+  if m == "ui" or m == "ab" then d.searchMode = m else d.searchMode = nil end
+  print("|cff33ff99AHDeals:|r suffix searches: " .. (d.searchMode or "direct") ..
     (uiQuery and "" or " - the first one through the search box, to learn its filters"))
 end
 
@@ -1363,33 +1362,8 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   pick:HookScript("OnLeave", function() GameTooltip:Hide() end)
   local arrow = pick:CreateTexture(nil, "OVERLAY")
   arrow:SetSize(16, 16); arrow:SetPoint("RIGHT", -6, 0); arrow:SetTexture("Interface\\ChatFrame\\UI-ChatIcon-ScrollDown-Up")
-  -- how the suffix searches are sent (searchModeNow, 19.12.2026): click = the next way, right-click = /ahdeals timing
-  local modeBtn = CreateFrame("Button", "AHDealsSearchMode", page, "UIPanelButtonTemplate")
-  modeBtn:SetSize(58, 24); modeBtn:SetPoint("RIGHT", pick, "LEFT", -6, 0)
-  modeBtn:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-  local MODES, LABEL = { "ab", "ui", "direct" }, { ab = "A/B", ui = "Box", direct = "Direct" }
-  local function modeNow() local d = getDB() or {}; return d.searchMode == "ui" and "ui" or d.searchMode == "direct" and "direct" or "ab" end
-  local function showMode() modeBtn:SetText(LABEL[modeNow()]) end
-  modeBtn:SetScript("OnClick", function(self, button)
-    if button == "RightButton" then NS.TimingReport(); return end
-    local m = modeNow()
-    for i, x in ipairs(MODES) do if x == m then m = MODES[i % #MODES + 1]; break end end
-    NS.SetSearchMode(m)
-    showMode()
-    if GameTooltip:GetOwner() == self then self:GetScript("OnEnter")(self) end
-  end)
-  modeBtn:SetScript("OnEnter", function(self)
-    GameTooltip:SetOwner(self, "ANCHOR_TOP")
-    GameTooltip:AddLine("How the suffix searches are sent: " .. LABEL[modeNow()], 1, 0.82, 0)
-    GameTooltip:AddLine("A/B: every other one each way, to compare them. Box: through the auction house's search box. Direct: sent straight to the server, with the search box's filters.", 1, 1, 1, true)
-    GameTooltip:AddLine("Click: the next way. Right-click: the timing of the last 2 hours (each way).", 0.6, 0.8, 1, true)
-    GameTooltip:Show()
-  end)
-  modeBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
-  modeBtn:SetScript("OnShow", showMode)
-  showMode()
   local status = page:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  status:SetPoint("LEFT", page, "TOPLEFT", 10, -68); status:SetPoint("RIGHT", modeBtn, "LEFT", -8, 0)
+  status:SetPoint("LEFT", page, "TOPLEFT", 10, -68); status:SetPoint("RIGHT", pick, "LEFT", -8, 0)
   status:SetJustifyH("LEFT"); status:SetWordWrap(false) -- one line
   -- the menu: every suffix, ticked = searched in turn, a click on a name = search it next (under the Sweep buttons,
   -- growing to the left)
