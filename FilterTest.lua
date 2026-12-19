@@ -38,6 +38,58 @@ local function variants()
     { name = "Tiger p1, 0 alone", text = "of the Tiger", sorts = { { sortOrder = 0, reverseSort = false } }, pages = 1 },
   }
 end
+
+-- "/ahdeals filtertest boxes": the boxes searched once each, as the box sweep would (two sort keys: price ascending;
+-- page 1 only): per box its rows, whether page 1 held them all, its last (dearest) price against the analysis' cut, the
+-- rows of ticked suffixes; at the end the whole pass's seconds. Out: db.boxTest.
+-- the B95 boxes (analysis 19.12.2026: 24 one-page boxes, ~95 % of the deal profit in-sample): text, class groups, levels, price cut g
+local BOXES = {
+  { "of the Tiger", { "Misc", "Cloth", "Leather", "Plate", "W1h", "Staff" }, 5, 60, 43.84 },
+  { "of the", { "Misc" }, 5, 60, 1.29 },
+  { "of", { "Misc", "Cloth", "Ranged" }, 55, 60, 4.65 },
+  { "of the", { "Cloth", "Leather", "Staff" }, 10, 29, 0.26 },
+  { "of Agility", { "Misc", "Leather", "Mail", "W1h", "Ranged" }, 10, 60, 16.76 },
+  { "wrath", { "Misc", "Cloth", "Mail", "Plate" }, 15, 54, 1.78 },
+  { "of the", { "Leather", "Plate", "Staff" }, 30, 60, 0.94 },
+  { "of Healing", { "Misc", "Cloth", "Leather", "Plate", "Shield", "Staff", "Ranged" }, 5, 60, 4.65 },
+  { "of Power", { "Misc", "Cloth", "Leather", "Mail", "Plate", "W1h", "W2h", "Staff" }, 5, 60, 2.45 },
+  { "of Magic", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 300.00 },
+  { "of the", { "Misc", "Mail", "Plate", "Shield" }, 55, 60, 6.41 },
+  { "of the", { "Mail" }, 35, 49, 1.78 },
+  { "of the Sorcerer", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 4.65 },
+  { "of the b", { "Leather", "Mail", "Shield", "Staff", "Ranged" }, 5, 34, 2.45 },
+  { "wrath", { "Misc", "Cloth", "Plate", "Ranged" }, 45, 60, 43.84 },
+  { "of the", { "Misc", "Mail", "Plate", "Shield" }, 45, 49, 2.45 },
+  { "of Strength", { "Misc", "Cloth", "Leather", "Mail", "Plate", "Shield", "W2h" }, 5, 60, 2.45 },
+  { "of the", { "Misc", "Plate", "Shield" }, 50, 54, 3.38 },
+  { "of the Monkey", { "Misc", "Cloth", "Leather", "Mail", "W1h" }, 5, 60, 4.65 },
+  { "of the", { "Plate", "Shield" }, 30, 44, 1.78 },
+  { "of", { "Misc", "Cloth", "Staff" }, 5, 14, 0.49 },
+  { "of the", { "Mail", "Staff" }, 20, 34, 0.68 },
+  { "of the p", { "Cloth", "Leather" }, 30, 60, 8.83 },
+  { "of Healing", { "Mail", "Plate", "Ranged" }, 5, 60, 300.00 },
+}
+local SUFFIXES = { "of the Tiger", "of Agility", "of the Sorcerer", "of Healing", "of Shadow Wrath", "of the Gorilla", "of the Bear", "of the Monkey", "of Magic", "of the Bandit", "of the Prophet", "of Frozen Wrath", "of Power", "of the Knight", "of the Falcon", "of the Eagle", "of the Defender", "of Holy Wrath", "of the Physician", "of the Beast", "of the Elder", "of Strength", "of the Champion", "of Arcane Wrath", "of Fiery Wrath", "of the Wolf", "of the Owl", "of the Channeler", "of Intellect" }
+local GROUP = { Misc = { { ARMOR, 0 } }, Cloth = { { ARMOR, 1 } }, Leather = { { ARMOR, 2 } }, Mail = { { ARMOR, 3 } },
+  Plate = { { ARMOR, 4 } }, Shield = { { ARMOR, 6 } }, W1h = { { WEAPON, 0 }, { WEAPON, 4 }, { WEAPON, 7 }, { WEAPON, 13 }, { WEAPON, 15 } },
+  W2h = { { WEAPON, 1 }, { WEAPON, 5 }, { WEAPON, 6 }, { WEAPON, 8 } }, Staff = { { WEAPON, 10 } },
+  Ranged = { { WEAPON, 2 }, { WEAPON, 3 }, { WEAPON, 16 }, { WEAPON, 18 }, { WEAPON, 19 } } }
+local function boxVariants()
+  local list = {}
+  for i, b in ipairs(BOXES) do
+    local classes = {}
+    for _, g in ipairs(b[2]) do for _, c in ipairs(GROUP[g]) do classes[#classes + 1] = { classID = c[1], subClassID = c[2] } end end
+    list[#list + 1] = { name = string.format("box %d %s [%s] %d-%d", i, b[1], table.concat(b[2], "+"), b[3], b[4]), text = b[1],
+      classes = classes, minLevel = b[3], maxLevel = b[4], cut = b[5], pages = 1, box = true,
+      sorts = { { sortOrder = PRICE, reverseSort = false }, { sortOrder = 1, reverseSort = true } } }
+  end
+  return list
+end
+local function ticked(name)
+  if type(name) ~= "string" then return false end
+  for _, s in ipairs(SUFFIXES) do if name:sub(-#s) == s then return true end end
+  return false
+end
 -- an item's required level and class (no GetItemInfoInstant in this client): nil while the game has not loaded it
 local function itemFacts(id)
   local get = GetItemInfo or (C_Item and C_Item.GetItemInfo)
@@ -61,6 +113,7 @@ local function judge(v)
   local rows, lvl, cls, unknown, text, weap, up, down, first, last = 0, 0, 0, 0, 0, 0, 0, 0, nil, nil
   local prev, P = nil, {}
   local want = v.text ~= "" and v.text:lower() or nil
+  local tick = 0
   for _, r in ipairs(A.GetBrowseResults() or {}) do
     local k = r.itemKey
     if type(k) == "table" and k.itemID then
@@ -83,13 +136,18 @@ local function judge(v)
         local name = ok and type(info) == "table" and info.itemName
         if type(name) == "string" and not name:lower():find(want, 1, true) then text = text + 1 end
       end
+      if v.box then
+        local ok, info = pcall(A.GetItemKeyInfo, k)
+        if ok and type(info) == "table" and ticked(info.itemName) then tick = tick + 1 end
+      end
     end
   end
   table.sort(P)
   run.spread = #P > 0 and string.format("min %.2f median %.2f max %.2f g", P[1] / 1e4, P[math.ceil(#P / 2)] / 1e4, P[#P] / 1e4) or ""
   run.order = string.format("price %s..%s g, %d up %d down", first and string.format("%.2f", first / 1e4) or "?",
     last and string.format("%.2f", last / 1e4) or "?", up, down)
-  run.weap = weap
+  run.weap, run.tick, run.last = weap, tick, #P > 0 and P[#P] or nil
+  run.full = not A.HasFullBrowseResults or A.HasFullBrowseResults()
   return rows, lvl, cls, unknown, text
 end
 
@@ -108,7 +166,9 @@ local function finish(v, note)
   local ok, rows, lvl, cls, unknown, text = pcall(judge, v)
   if not ok then say(v.name .. ": " .. tostring(rows)); rows, lvl, cls, unknown, text = 0, 0, 0, 0, 0 end
   local secs = GetTime() - run.t0
-  local line = string.format("%s: %d rows (%d weapons), %d pages, %.2f s%s, %s, %s",
+  local line = v.box and string.format("%s: %d rows%s, %d ticked, dearest %.2f g (cut %.2f), %.2f s%s, %d of another class, %d outside the levels",
+      v.name, rows, run.full and "" or " (MORE PAGES)", run.tick or 0, (run.last or 0) / 1e4, v.cut, secs, note or "", cls, lvl)
+    or string.format("%s: %d rows (%d weapons), %d pages, %.2f s%s, %s, %s",
     v.name, rows, run.weap or 0, run.page, secs, note or "", run.spread or "", run.order or "")
   say(line)
   run.out[#run.out + 1] = line
@@ -121,8 +181,9 @@ step = function()
   local v = run.list[run.i]
   if not v then
     local d = NS.DB and NS.DB()
-    if d then d.filterTest5 = { at = date("%d.%m %H:%M"), lines = run.out } end
-    say("done.")
+    local key = run.boxes and "boxTest" or "filterTest5"
+    if d then d[key] = { at = date("%d.%m %H:%M"), lines = run.out, secs = GetTime() - run.start } end
+    say(string.format("done: %d queries in %.1f s.", #run.list, GetTime() - run.start))
     run, NS.FilterTesting = nil, nil
     return
   end
@@ -163,11 +224,12 @@ ev:SetScript("OnEvent", function(_, e)
   finish(v)
 end)
 
-NS.FilterTest = function()
+NS.FilterTest = function(arg)
   if run then say("already running."); return end
   if not (AuctionHouseFrame and AuctionHouseFrame:IsShown()) then say("open the auction house first."); return end
   if NS.Sweeping and NS.Sweeping() then say("stop the sweep first."); return end
-  run = { list = variants(), i = 1, page = 0, out = {}, times = {} }
+  local boxes = arg == "boxes"
+  run = { list = boxes and boxVariants() or variants(), i = 1, page = 0, out = {}, times = {}, boxes = boxes, start = GetTime() }
   NS.FilterTesting = true
   say(string.format("%d queries, about a minute ...", #run.list))
   whenReady(step)
