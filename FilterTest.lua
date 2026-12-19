@@ -42,38 +42,35 @@ end
 -- "/ahdeals filtertest boxes": the boxes searched once each, as the box sweep would (two sort keys: price ascending;
 -- page 1 only): per box its rows, whether page 1 held them all, its last (dearest) price against the analysis' cut, the
 -- rows of ticked suffixes; at the end the whole pass's seconds. Out: db.boxTest.
--- the B95 boxes (analysis 19.12.2026: 24 one-page boxes, ~95 % of the deal profit in-sample): text, class groups, levels, price cut g
+-- the B95 boxes (analysis 19.12.2026, v2 after the 13:10 test: 25 one-page boxes; the AH ignores one-letter words, so "of the b"
+-- was "of the"; cut nil = the box fits one page, ~95 % of the deal profit in-sample): text, class groups, levels, price cut g
 local BOXES = {
-  { "of the Tiger", { "Misc", "Cloth", "Leather", "Plate", "W1h", "Staff" }, 5, 60, 43.84 },
+  { "of the Tiger", { "Misc", "Cloth", "Leather", "Plate", "W1h", "Staff" }, 5, 60, 10.36 },
   { "of the", { "Misc" }, 5, 60, 1.29 },
-  { "of", { "Misc", "Cloth", "Ranged" }, 55, 60, 4.65 },
-  { "of the", { "Cloth", "Leather", "Staff" }, 10, 29, 0.26 },
-  { "of Agility", { "Misc", "Leather", "Mail", "W1h", "Ranged" }, 10, 60, 16.76 },
-  { "wrath", { "Misc", "Cloth", "Mail", "Plate" }, 15, 54, 1.78 },
+  { "of", { "Misc", "Cloth", "Ranged" }, 55, 60, 3.96 },
+  { "of the", { "Cloth", "Leather", "Staff" }, 10, 29, 0.22 },
+  { "of Agility", { "Misc", "Leather", "Mail", "W1h", "Ranged" }, 10, 60, 10.36 },
+  { "wrath", { "Misc", "Cloth", "Mail", "Plate" }, 15, 54, 1.51 },
   { "of the", { "Leather", "Plate", "Staff" }, 30, 60, 0.94 },
   { "of Healing", { "Misc", "Cloth", "Leather", "Plate", "Shield", "Staff", "Ranged" }, 5, 60, 4.65 },
-  { "of Power", { "Misc", "Cloth", "Leather", "Mail", "Plate", "W1h", "W2h", "Staff" }, 5, 60, 2.45 },
-  { "of Magic", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 300.00 },
+  { "of Power", { "Misc", "Cloth", "Leather", "Mail", "Plate", "W1h", "W2h", "Staff" }, 5, 60, 2.09 },
+  { "of Magic", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 8.83 },
   { "of the", { "Misc", "Mail", "Plate", "Shield" }, 55, 60, 6.41 },
-  { "of the", { "Mail" }, 35, 49, 1.78 },
-  { "of the Sorcerer", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 4.65 },
-  { "of the b", { "Leather", "Mail", "Shield", "Staff", "Ranged" }, 5, 34, 2.45 },
-  { "wrath", { "Misc", "Cloth", "Plate", "Ranged" }, 45, 60, 43.84 },
+  { "of the", { "Mail" }, 35, 49, 1.51 },
+  { "of the Sorcerer", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 2.45 },
+  { "wrath", { "Misc", "Cloth", "Plate", "Ranged" }, 45, 60, 27.11 },
   { "of the", { "Misc", "Mail", "Plate", "Shield" }, 45, 49, 2.45 },
-  { "of Strength", { "Misc", "Cloth", "Leather", "Mail", "Plate", "Shield", "W2h" }, 5, 60, 2.45 },
+  { "of Strength", { "Misc", "Cloth", "Leather", "Mail", "Plate", "Shield", "W2h" }, 5, 60, 2.09 },
   { "of the", { "Misc", "Plate", "Shield" }, 50, 54, 3.38 },
-  { "of the Monkey", { "Misc", "Cloth", "Leather", "Mail", "W1h" }, 5, 60, 4.65 },
+  { "of the Monkey", { "Misc", "Cloth", "Leather", "Mail", "W1h" }, 5, 60, 3.96 },
   { "of the", { "Plate", "Shield" }, 30, 44, 1.78 },
-  { "of", { "Misc", "Cloth", "Staff" }, 5, 14, 0.49 },
+  { "of", { "Misc", "Cloth", "Staff" }, 5, 14, 0.42 },
   { "of the", { "Mail", "Staff" }, 20, 34, 0.68 },
-  { "of the p", { "Cloth", "Leather" }, 30, 60, 8.83 },
-  { "of Healing", { "Mail", "Plate", "Ranged" }, 5, 60, 300.00 },
+  { "of Healing", { "Mail", "Plate", "Ranged" }, 5, 60, nil },
+  { "of the Bandit", { "Misc", "Cloth", "Leather", "W1h", "Ranged" }, 5, 60, nil },
+  { "of the", { "Leather", "Mail", "Shield" }, 5, 19, 0.42 },
+  { "of the", { "Cloth", "Leather" }, 20, 29, 0.42 },
 }
-local SUFFIXES = { "of the Tiger", "of Agility", "of the Sorcerer", "of Healing", "of Shadow Wrath", "of the Gorilla", "of the Bear", "of the Monkey", "of Magic", "of the Bandit", "of the Prophet", "of Frozen Wrath", "of Power", "of the Knight", "of the Falcon", "of the Eagle", "of the Defender", "of Holy Wrath", "of the Physician", "of the Beast", "of the Elder", "of Strength", "of the Champion", "of Arcane Wrath", "of Fiery Wrath", "of the Wolf", "of the Owl", "of the Channeler", "of Intellect" }
-local GROUP = { Misc = { { ARMOR, 0 } }, Cloth = { { ARMOR, 1 } }, Leather = { { ARMOR, 2 } }, Mail = { { ARMOR, 3 } },
-  Plate = { { ARMOR, 4 } }, Shield = { { ARMOR, 6 } }, W1h = { { WEAPON, 0 }, { WEAPON, 4 }, { WEAPON, 7 }, { WEAPON, 13 }, { WEAPON, 15 } },
-  W2h = { { WEAPON, 1 }, { WEAPON, 5 }, { WEAPON, 6 }, { WEAPON, 8 } }, Staff = { { WEAPON, 10 } },
-  Ranged = { { WEAPON, 2 }, { WEAPON, 3 }, { WEAPON, 16 }, { WEAPON, 18 }, { WEAPON, 19 } } }
 -- green and better, as the search box sends them (searchTimes "f 8/9/10/11/12"; 19.12.2026 13:07 the boxes without it:
 -- "of the b" / "of the p" full of white items?)
 local QUALITY = { 8, 9, 10, 11, 12 }
@@ -170,8 +167,8 @@ local function finish(v, note)
   local ok, rows, lvl, cls, unknown, text = pcall(judge, v)
   if not ok then say(v.name .. ": " .. tostring(rows)); rows, lvl, cls, unknown, text = 0, 0, 0, 0, 0 end
   local secs = GetTime() - run.t0
-  local line = v.box and string.format("%s: %d rows%s, %d ticked, %d grey/white, dearest %.2f g (cut %.2f), %.2f s%s, %d of another class, %d outside the levels",
-      v.name, rows, run.full and "" or " (MORE PAGES)", run.tick or 0, run.low or 0, (run.last or 0) / 1e4, v.cut, secs, note or "", cls, lvl)
+  local line = v.box and string.format("%s: %d rows%s, %d ticked, %d grey/white, dearest %.2f g (cut %s), %.2f s%s, %d of another class, %d outside the levels",
+      v.name, rows, run.full and "" or " (MORE PAGES)", run.tick or 0, run.low or 0, (run.last or 0) / 1e4, v.cut and string.format("%.2f", v.cut) or "none", secs, note or "", cls, lvl)
     or string.format("%s: %d rows (%d weapons), %d pages, %.2f s%s, %s, %s",
     v.name, rows, run.weap or 0, run.page, secs, note or "", run.spread or "", run.order or "")
   say(line)
