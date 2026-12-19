@@ -14,20 +14,31 @@ local ARMOR, WEAPON = (E.ItemClass and E.ItemClass.Armor) or 4, (E.ItemClass and
 local MISC, CLOTH, LEATHER, PLATE = 0, 1, 2, 4 -- Armor subclasses (Miscellaneous = rings, necks, trinkets, off-hands)
 local PAGES_MAX, STEP_TIMEOUT, READY_WAIT = 40, 10, 1.5
 
+local PRICE = (E.AuctionHouseSortOrder and E.AuctionHouseSortOrder.Price) or 0
+-- weapon subclasses (classic): axes, bows, guns, maces, polearms, swords, staves, fist, daggers, thrown, crossbows, wands
+local WEAPON_SUBS = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 13, 15, 16, 18, 19 }
+local function weapons()
+  local t = {}
+  for _, s in ipairs(WEAPON_SUBS) do t[#t + 1] = { classID = WEAPON, subClassID = s } end
+  return t
+end
+local function plus(a, b) local t = {} for _, x in ipairs(a) do t[#t + 1] = x end for _, x in ipairs(b) do t[#t + 1] = x end return t end
+
+-- v3 (19.12.2026 10:39 answered v2: several subclasses in one query, no text, 0.64 s a page): the sort order, and
+-- Weapon next to armor subclasses (v2's Leather+Plate+Cloth+Weapon gave 287 rows = the armor alone?)
 local function variants()
+  local LPC = { { classID = ARMOR, subClassID = LEATHER }, { classID = ARMOR, subClassID = PLATE }, { classID = ARMOR, subClassID = CLOTH } }
   return {
-    { name = "Tiger, no filter", text = "of the Tiger" },
-    { name = "Tiger, Leather+Plate+Cloth+Weapon", text = "of the Tiger",
-      classes = { { classID = ARMOR, subClassID = LEATHER }, { classID = ARMOR, subClassID = PLATE },
-                  { classID = ARMOR, subClassID = CLOTH }, { classID = WEAPON } } },
-    { name = "Tiger, Leather", text = "of the Tiger", classes = { { classID = ARMOR, subClassID = LEATHER } } },
-    { name = "no text, Armor/Misc 54-60", text = "", classes = { { classID = ARMOR, subClassID = MISC } }, minLevel = 54, maxLevel = 60 },
-    { name = "no text, Armor/Misc 5-23", text = "", classes = { { classID = ARMOR, subClassID = MISC } }, minLevel = 5, maxLevel = 23 },
-    { name = "of the, Armor", text = "of the", classes = { { classID = ARMOR } } },
-    { name = "Tiger, no filter (again)", text = "of the Tiger" },
+    { name = "Tiger, price, reverse=false", text = "of the Tiger", sorts = { { sortOrder = PRICE, reverseSort = false } } },
+    { name = "Tiger, price, reverse=true", text = "of the Tiger", sorts = { { sortOrder = PRICE, reverseSort = true } } },
+    { name = "Tiger, no sort", text = "of the Tiger", sorts = {} },
+    { name = "Tiger, Weapon alone", text = "of the Tiger", classes = { { classID = WEAPON } } },
+    { name = "Tiger, Weapon subclasses", text = "of the Tiger", classes = weapons() },
+    { name = "Tiger, L+P+C + Weapon", text = "of the Tiger", classes = plus(LPC, { { classID = WEAPON } }) },
+    { name = "Tiger, L+P+C + Weapon subclasses", text = "of the Tiger", classes = plus(LPC, weapons()) },
+    { name = "Tiger, L+P+C", text = "of the Tiger", classes = LPC },
   }
 end
-
 -- an item's required level and class (no GetItemInfoInstant in this client): nil while the game has not loaded it
 local function itemFacts(id)
   local get = GetItemInfo or (C_Item and C_Item.GetItemInfo)
@@ -48,13 +59,21 @@ local run -- { list, i, v, page, t0, tPage, times = {}, out = {} }
 local function say(s) print("|cff33ff99AHDeals filtertest:|r " .. s) end
 
 local function judge(v)
-  local rows, lvl, cls, unknown, text = 0, 0, 0, 0, 0
+  local rows, lvl, cls, unknown, text, weap, up, down, first, last = 0, 0, 0, 0, 0, 0, 0, 0, nil, nil
+  local prev
   local want = v.text ~= "" and v.text:lower() or nil
   for _, r in ipairs(A.GetBrowseResults() or {}) do
     local k = r.itemKey
     if type(k) == "table" and k.itemID then
       rows = rows + 1
+      local p = r.minPrice
+      if type(p) == "number" then
+        first = first or p; last = p
+        if prev then if p > prev then up = up + 1 elseif p < prev then down = down + 1 end end
+        prev = p
+      end
       local level, classID, subID = itemFacts(k.itemID)
+      if classID == WEAPON then weap = weap + 1 end
       if type(level) ~= "number" then unknown = unknown + 1
       else
         if v.minLevel and level > 0 and (level < v.minLevel or level > v.maxLevel) then lvl = lvl + 1 end
@@ -67,6 +86,9 @@ local function judge(v)
       end
     end
   end
+  run.order = string.format("price %s..%s g, %d up %d down", first and string.format("%.2f", first / 1e4) or "?",
+    last and string.format("%.2f", last / 1e4) or "?", up, down)
+  run.weap = weap
   return rows, lvl, cls, unknown, text
 end
 
@@ -85,8 +107,8 @@ local function finish(v, note)
   local ok, rows, lvl, cls, unknown, text = pcall(judge, v)
   if not ok then say(v.name .. ": " .. tostring(rows)); rows, lvl, cls, unknown, text = 0, 0, 0, 0, 0 end
   local secs = GetTime() - run.t0
-  local line = string.format("%s: %d rows, %d pages, %.2f s (%.2f s/page; pages %s)%s, %d outside the levels, %d of another class, %d without the text, %d unknown",
-    v.name, rows, run.page, secs, secs / math.max(run.page, 1), table.concat(run.times, " "), note or "", lvl, cls, text, unknown)
+  local line = string.format("%s: %d rows (%d weapons), %d pages, %.2f s%s, %s, %d of another class, %d unknown",
+    v.name, rows, run.weap or 0, run.page, secs, note or "", run.order or "", cls, unknown)
   say(line)
   run.out[#run.out + 1] = line
   run.i, run.v = run.i + 1, nil
@@ -98,7 +120,7 @@ step = function()
   local v = run.list[run.i]
   if not v then
     local d = NS.DB and NS.DB()
-    if d then d.filterTest2 = { at = date("%d.%m %H:%M"), lines = run.out } end
+    if d then d.filterTest3 = { at = date("%d.%m %H:%M"), lines = run.out } end
     say("done.")
     run, NS.FilterTesting = nil, nil
     return
@@ -106,7 +128,7 @@ step = function()
   run.v, run.page, run.times = v, 1, {}
   run.t0 = GetTime()
   run.tPage = run.t0
-  local q = { searchString = v.text, sorts = {}, filters = {}, itemClassFilters = v.classes or {},
+  local q = { searchString = v.text, sorts = v.sorts or {}, filters = {}, itemClassFilters = v.classes or {},
     minLevel = v.minLevel, maxLevel = v.maxLevel }
   local my = run
   if not pcall(A.SendBrowseQuery, q) then return finish(v, ", not sent") end
