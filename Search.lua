@@ -46,7 +46,8 @@ local ADDON, NS = ...
 -- (busy: a click, a deal looked up again for one, the mouse on a Buy button) it waits too, as Sweep (8.12.2026).
 -- 19.12.2026: Sweep searches boxes instead of suffixes (BOXES, pickNext - the box sweep: page 1 of 25 queries, cheapest
 -- first, with a slow loop of the ticked suffixes, all pages); the weights above only order the menu now. Sweep all:
--- each ticked suffix once, in the list's order, all pages; a click on it while Sweep runs starts it instead.
+-- each ticked suffix once, in the list's order, all pages. Sweep runs until stopped: Sweep all's button is "Stop" while
+-- either runs.
 -- The value a deal is judged by is at most the usual cheapest (NS.MarketFair) when over CAP_X x that (3.12.2026, API
 -- forward test: such keys sold at the usual cheapest, 0.44-0.79 x the value; 10 of 156 deals, every one false).
 -- db.liveDiag: the last search - its first rows (item ID : suffix : item level | name | cheapest | units) and counts.
@@ -407,7 +408,7 @@ local function updateButtons()
   on = on == nil and (chain == nil and ahOpen and current() ~= nil) or on or false
   ui.sweep:SetText(text)
   ui.sweep:SetEnabled(on)
-  ui.all:SetText(chain and chain.all and "Stop" or "Sweep all")
+  ui.all:SetText(chain and "Stop" or "Sweep all")
   ui.all:SetEnabled(ahOpen and (chain ~= nil or current() ~= nil) or false)
 end
 local function updateUI()
@@ -1047,8 +1048,9 @@ local function startSweep(all)
   local d, n, set = getDB() or {}, 0, {}
   for _, e in ipairs(suffixList()) do if isOn(d, e) then n, set[e[1]] = n + 1, true end end
   if not all and n == 0 then set[current() or ""] = true end -- (none ticked: the one shown)
-  -- Sweep: 2 x the boxes' searches (about two rounds), then it stops as before
-  local ch = { left = all and n or 2 * #BOXES, set = set, i = 0, found = 0, done = {}, all = all or nil }
+  -- Sweep: on until stopped (Sweep all's button, "Stop" while it runs - 19.12.2026, the owner: "it only needs to stop
+  -- when it finds deals": it waits at them, as before) or the auction house closes
+  local ch = { left = all and n or math.huge, set = set, i = 0, found = 0, done = {}, all = all or nil }
   if not all then ch.boxOn = boxesOn(set) end
   chain = ch
   if ui and ui.panel then ui.panel:Hide() end
@@ -1348,7 +1350,7 @@ NS.BuildSearchBar = function(win, page, buyX, buyW)
   allBtn:SetSize(76, 24); allBtn:SetPoint("RIGHT", sweepBtn, "LEFT", -6, 0); allBtn:SetText("Sweep all")
   allBtn:SetScript("OnClick", function()
     if not page:IsVisible() then return end
-    if chain and chain.all then NS.StopSweep() else startSweep(true) end
+    if chain then NS.StopSweep() else startSweep(true) end
   end)
   local pick = CreateFrame("Button", nil, page, "UIPanelButtonTemplate")
   pick:SetSize(140, 24); pick:SetPoint("RIGHT", allBtn, "LEFT", -6, 0)
