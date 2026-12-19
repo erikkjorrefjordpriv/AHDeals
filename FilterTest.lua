@@ -74,13 +74,16 @@ local GROUP = { Misc = { { ARMOR, 0 } }, Cloth = { { ARMOR, 1 } }, Leather = { {
   Plate = { { ARMOR, 4 } }, Shield = { { ARMOR, 6 } }, W1h = { { WEAPON, 0 }, { WEAPON, 4 }, { WEAPON, 7 }, { WEAPON, 13 }, { WEAPON, 15 } },
   W2h = { { WEAPON, 1 }, { WEAPON, 5 }, { WEAPON, 6 }, { WEAPON, 8 } }, Staff = { { WEAPON, 10 } },
   Ranged = { { WEAPON, 2 }, { WEAPON, 3 }, { WEAPON, 16 }, { WEAPON, 18 }, { WEAPON, 19 } } }
+-- green and better, as the search box sends them (searchTimes "f 8/9/10/11/12"; 19.12.2026 13:07 the boxes without it:
+-- "of the b" / "of the p" full of white items?)
+local QUALITY = { 8, 9, 10, 11, 12 }
 local function boxVariants()
   local list = {}
   for i, b in ipairs(BOXES) do
     local classes = {}
     for _, g in ipairs(b[2]) do for _, c in ipairs(GROUP[g]) do classes[#classes + 1] = { classID = c[1], subClassID = c[2] } end end
     list[#list + 1] = { name = string.format("box %d %s [%s] %d-%d", i, b[1], table.concat(b[2], "+"), b[3], b[4]), text = b[1],
-      classes = classes, minLevel = b[3], maxLevel = b[4], cut = b[5], pages = 1, box = true,
+      classes = classes, minLevel = b[3], maxLevel = b[4], cut = b[5], pages = 1, box = true, filters = QUALITY,
       sorts = { { sortOrder = PRICE, reverseSort = false }, { sortOrder = 1, reverseSort = true } } }
   end
   return list
@@ -190,7 +193,7 @@ step = function()
   run.v, run.page, run.times = v, 1, {}
   run.t0 = GetTime()
   run.tPage = run.t0
-  local q = { searchString = v.text, sorts = v.sorts or {}, filters = {}, itemClassFilters = v.classes or {},
+  local q = { searchString = v.text, sorts = v.sorts or {}, filters = v.filters or {}, itemClassFilters = v.classes or {},
     minLevel = v.minLevel, maxLevel = v.maxLevel }
   local my = run
   if not pcall(A.SendBrowseQuery, q) then return finish(v, ", not sent") end
