@@ -24,17 +24,18 @@ local function weapons()
 end
 local function plus(a, b) local t = {} for _, x in ipairs(a) do t[#t + 1] = x end for _, x in ipairs(b) do t[#t + 1] = x end return t end
 
--- v4 (19.12.2026 11:37 answered v3: weapon subclasses work next to armor ones, a bare Weapon entry does not; the three
--- sorts gave the same list of both pages - not in price order): page 1 alone, per sort - which 500 rows come first?
+-- v5 (19.12.2026 11:39 answered v4: page 1 the same 500 rows whatever ONE sort key says): the search box sends TWO keys
+-- ("0/1r" in searchTimes: price, then key 1 reversed) - the server may want both. Page 1 alone, Owl and Tiger in turn
+-- (no answer from a cache of the same text)
 local function variants()
-  local up, down = { { sortOrder = PRICE, reverseSort = false } }, { { sortOrder = PRICE, reverseSort = true } }
+  local function s(a, ar, b, br) return { { sortOrder = a, reverseSort = ar }, { sortOrder = b, reverseSort = br } } end
   return {
-    { name = "Tiger p1, reverse=false", text = "of the Tiger", sorts = up, pages = 1 },
-    { name = "Tiger p1, reverse=true", text = "of the Tiger", sorts = down, pages = 1 },
-    { name = "Tiger p1, no sort", text = "of the Tiger", sorts = {}, pages = 1 },
-    { name = "Owl p1, reverse=false", text = "of the Owl", sorts = up, pages = 1 },
-    { name = "Owl p1, reverse=true", text = "of the Owl", sorts = down, pages = 1 },
-    { name = "Owl all, reverse=false", text = "of the Owl", sorts = up },
+    { name = "Owl p1, 0 + 1r (the box's)", text = "of the Owl", sorts = s(0, false, 1, true), pages = 1 },
+    { name = "Tiger p1, 0r + 1r", text = "of the Tiger", sorts = s(0, true, 1, true), pages = 1 },
+    { name = "Owl p1, 0r + 1r", text = "of the Owl", sorts = s(0, true, 1, true), pages = 1 },
+    { name = "Tiger p1, 0 + 1r (the box's)", text = "of the Tiger", sorts = s(0, false, 1, true), pages = 1 },
+    { name = "Owl p1, 0 + 1", text = "of the Owl", sorts = s(0, false, 1, false), pages = 1 },
+    { name = "Tiger p1, 0 alone", text = "of the Tiger", sorts = { { sortOrder = 0, reverseSort = false } }, pages = 1 },
   }
 end
 -- an item's required level and class (no GetItemInfoInstant in this client): nil while the game has not loaded it
@@ -120,7 +121,7 @@ step = function()
   local v = run.list[run.i]
   if not v then
     local d = NS.DB and NS.DB()
-    if d then d.filterTest4 = { at = date("%d.%m %H:%M"), lines = run.out } end
+    if d then d.filterTest5 = { at = date("%d.%m %H:%M"), lines = run.out } end
     say("done.")
     run, NS.FilterTesting = nil, nil
     return
