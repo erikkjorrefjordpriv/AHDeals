@@ -71,6 +71,11 @@ local BOXES = {
   { "of the", { "Leather", "Mail", "Shield" }, 5, 19, 0.42 },
   { "of the", { "Cloth", "Leather" }, 20, 29, 0.42 },
 }
+local SUFFIXES = { "of the Tiger", "of Agility", "of the Sorcerer", "of Healing", "of Shadow Wrath", "of the Gorilla", "of the Bear", "of the Monkey", "of Magic", "of the Bandit", "of the Prophet", "of Frozen Wrath", "of Power", "of the Knight", "of the Falcon", "of the Eagle", "of the Defender", "of Holy Wrath", "of the Physician", "of the Beast", "of the Elder", "of Strength", "of the Champion", "of Arcane Wrath", "of Fiery Wrath", "of the Wolf", "of the Owl", "of the Channeler", "of Intellect" }
+local GROUP = { Misc = { { ARMOR, 0 } }, Cloth = { { ARMOR, 1 } }, Leather = { { ARMOR, 2 } }, Mail = { { ARMOR, 3 } },
+  Plate = { { ARMOR, 4 } }, Shield = { { ARMOR, 6 } }, W1h = { { WEAPON, 0 }, { WEAPON, 4 }, { WEAPON, 7 }, { WEAPON, 13 }, { WEAPON, 15 } },
+  W2h = { { WEAPON, 1 }, { WEAPON, 5 }, { WEAPON, 6 }, { WEAPON, 8 } }, Staff = { { WEAPON, 10 } },
+  Ranged = { { WEAPON, 2 }, { WEAPON, 3 }, { WEAPON, 16 }, { WEAPON, 18 }, { WEAPON, 19 } } }
 -- green and better, as the search box sends them (searchTimes "f 8/9/10/11/12"; 19.12.2026 13:07 the boxes without it:
 -- "of the b" / "of the p" full of white items?)
 local QUALITY = { 8, 9, 10, 11, 12 }
