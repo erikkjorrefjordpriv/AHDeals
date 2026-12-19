@@ -24,19 +24,17 @@ local function weapons()
 end
 local function plus(a, b) local t = {} for _, x in ipairs(a) do t[#t + 1] = x end for _, x in ipairs(b) do t[#t + 1] = x end return t end
 
--- v3 (19.12.2026 10:39 answered v2: several subclasses in one query, no text, 0.64 s a page): the sort order, and
--- Weapon next to armor subclasses (v2's Leather+Plate+Cloth+Weapon gave 287 rows = the armor alone?)
+-- v4 (19.12.2026 11:37 answered v3: weapon subclasses work next to armor ones, a bare Weapon entry does not; the three
+-- sorts gave the same list of both pages - not in price order): page 1 alone, per sort - which 500 rows come first?
 local function variants()
-  local LPC = { { classID = ARMOR, subClassID = LEATHER }, { classID = ARMOR, subClassID = PLATE }, { classID = ARMOR, subClassID = CLOTH } }
+  local up, down = { { sortOrder = PRICE, reverseSort = false } }, { { sortOrder = PRICE, reverseSort = true } }
   return {
-    { name = "Tiger, price, reverse=false", text = "of the Tiger", sorts = { { sortOrder = PRICE, reverseSort = false } } },
-    { name = "Tiger, price, reverse=true", text = "of the Tiger", sorts = { { sortOrder = PRICE, reverseSort = true } } },
-    { name = "Tiger, no sort", text = "of the Tiger", sorts = {} },
-    { name = "Tiger, Weapon alone", text = "of the Tiger", classes = { { classID = WEAPON } } },
-    { name = "Tiger, Weapon subclasses", text = "of the Tiger", classes = weapons() },
-    { name = "Tiger, L+P+C + Weapon", text = "of the Tiger", classes = plus(LPC, { { classID = WEAPON } }) },
-    { name = "Tiger, L+P+C + Weapon subclasses", text = "of the Tiger", classes = plus(LPC, weapons()) },
-    { name = "Tiger, L+P+C", text = "of the Tiger", classes = LPC },
+    { name = "Tiger p1, reverse=false", text = "of the Tiger", sorts = up, pages = 1 },
+    { name = "Tiger p1, reverse=true", text = "of the Tiger", sorts = down, pages = 1 },
+    { name = "Tiger p1, no sort", text = "of the Tiger", sorts = {}, pages = 1 },
+    { name = "Owl p1, reverse=false", text = "of the Owl", sorts = up, pages = 1 },
+    { name = "Owl p1, reverse=true", text = "of the Owl", sorts = down, pages = 1 },
+    { name = "Owl all, reverse=false", text = "of the Owl", sorts = up },
   }
 end
 -- an item's required level and class (no GetItemInfoInstant in this client): nil while the game has not loaded it
@@ -60,7 +58,7 @@ local function say(s) print("|cff33ff99AHDeals filtertest:|r " .. s) end
 
 local function judge(v)
   local rows, lvl, cls, unknown, text, weap, up, down, first, last = 0, 0, 0, 0, 0, 0, 0, 0, nil, nil
-  local prev
+  local prev, P = nil, {}
   local want = v.text ~= "" and v.text:lower() or nil
   for _, r in ipairs(A.GetBrowseResults() or {}) do
     local k = r.itemKey
@@ -68,7 +66,7 @@ local function judge(v)
       rows = rows + 1
       local p = r.minPrice
       if type(p) == "number" then
-        first = first or p; last = p
+        first = first or p; last = p; P[#P + 1] = p
         if prev then if p > prev then up = up + 1 elseif p < prev then down = down + 1 end end
         prev = p
       end
@@ -86,6 +84,8 @@ local function judge(v)
       end
     end
   end
+  table.sort(P)
+  run.spread = #P > 0 and string.format("min %.2f median %.2f max %.2f g", P[1] / 1e4, P[math.ceil(#P / 2)] / 1e4, P[#P] / 1e4) or ""
   run.order = string.format("price %s..%s g, %d up %d down", first and string.format("%.2f", first / 1e4) or "?",
     last and string.format("%.2f", last / 1e4) or "?", up, down)
   run.weap = weap
@@ -107,8 +107,8 @@ local function finish(v, note)
   local ok, rows, lvl, cls, unknown, text = pcall(judge, v)
   if not ok then say(v.name .. ": " .. tostring(rows)); rows, lvl, cls, unknown, text = 0, 0, 0, 0, 0 end
   local secs = GetTime() - run.t0
-  local line = string.format("%s: %d rows (%d weapons), %d pages, %.2f s%s, %s, %d of another class, %d unknown",
-    v.name, rows, run.weap or 0, run.page, secs, note or "", run.order or "", cls, unknown)
+  local line = string.format("%s: %d rows (%d weapons), %d pages, %.2f s%s, %s, %s",
+    v.name, rows, run.weap or 0, run.page, secs, note or "", run.spread or "", run.order or "")
   say(line)
   run.out[#run.out + 1] = line
   run.i, run.v = run.i + 1, nil
@@ -120,7 +120,7 @@ step = function()
   local v = run.list[run.i]
   if not v then
     local d = NS.DB and NS.DB()
-    if d then d.filterTest3 = { at = date("%d.%m %H:%M"), lines = run.out } end
+    if d then d.filterTest4 = { at = date("%d.%m %H:%M"), lines = run.out } end
     say("done.")
     run, NS.FilterTesting = nil, nil
     return
@@ -147,7 +147,7 @@ ev:SetScript("OnEvent", function(_, e)
   local v = run.v
   if e == "AUCTION_HOUSE_BROWSE_FAILURE" then return finish(v, ", the server refused it") end
   run.times[#run.times + 1] = string.format("%.2f", GetTime() - run.tPage)
-  if A.HasFullBrowseResults and not A.HasFullBrowseResults() and run.page < PAGES_MAX then
+  if A.HasFullBrowseResults and not A.HasFullBrowseResults() and run.page < (v.pages or PAGES_MAX) then
     run.page = run.page + 1
     local my = run
     whenReady(function()
