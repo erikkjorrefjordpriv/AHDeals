@@ -142,6 +142,7 @@ local function judge(v)
       if v.box then
         local ok, info = pcall(A.GetItemKeyInfo, k)
         if ok and type(info) == "table" and ticked(info.itemName) then tick = tick + 1 end
+        if ok and type(info) == "table" and type(info.quality) == "number" and info.quality <= 1 then run.low = (run.low or 0) + 1 end
       end
     end
   end
@@ -169,8 +170,8 @@ local function finish(v, note)
   local ok, rows, lvl, cls, unknown, text = pcall(judge, v)
   if not ok then say(v.name .. ": " .. tostring(rows)); rows, lvl, cls, unknown, text = 0, 0, 0, 0, 0 end
   local secs = GetTime() - run.t0
-  local line = v.box and string.format("%s: %d rows%s, %d ticked, dearest %.2f g (cut %.2f), %.2f s%s, %d of another class, %d outside the levels",
-      v.name, rows, run.full and "" or " (MORE PAGES)", run.tick or 0, (run.last or 0) / 1e4, v.cut, secs, note or "", cls, lvl)
+  local line = v.box and string.format("%s: %d rows%s, %d ticked, %d grey/white, dearest %.2f g (cut %.2f), %.2f s%s, %d of another class, %d outside the levels",
+      v.name, rows, run.full and "" or " (MORE PAGES)", run.tick or 0, run.low or 0, (run.last or 0) / 1e4, v.cut, secs, note or "", cls, lvl)
     or string.format("%s: %d rows (%d weapons), %d pages, %.2f s%s, %s, %s",
     v.name, rows, run.weap or 0, run.page, secs, note or "", run.spread or "", run.order or "")
   say(line)
@@ -190,7 +191,7 @@ step = function()
     run, NS.FilterTesting = nil, nil
     return
   end
-  run.v, run.page, run.times = v, 1, {}
+  run.v, run.page, run.times, run.low = v, 1, {}, 0
   run.t0 = GetTime()
   run.tPage = run.t0
   local q = { searchString = v.text, sorts = v.sorts or {}, filters = v.filters or {}, itemClassFilters = v.classes or {},
