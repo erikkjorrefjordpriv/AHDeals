@@ -27,6 +27,15 @@ local function variants()
   return v
 end
 
+-- an item's required level and class (19.12.2026: no GetItemInfoInstant in this client; NS.ItemInfo knew no level of
+-- 473 rows): GetItemInfo, or C_Item's - nil while the game has not loaded the item
+local function itemFacts(id)
+  local get = GetItemInfo or (C_Item and C_Item.GetItemInfo)
+  if not get then return end
+  local ok, _, _, _, _, req, _, _, _, _, _, _, classID, subID = pcall(get, id)
+  if ok then return req, classID, subID end
+end
+
 local run -- { text, list, i, page, t, out = {} }
 local function say(s) print("|cff33ff99AHDeals filtertest:|r " .. s) end
 
@@ -39,14 +48,11 @@ local function judge(v)
       local ok, info = pcall(A.GetItemKeyInfo, k)
       local q = ok and type(info) == "table" and info.quality
       if v.minQ and type(q) == "number" and q < v.minQ then low = low + 1 end
-      if v.lo then
-        local _, level = NS.ItemInfo and NS.ItemInfo(k.itemID)
-        if type(level) ~= "number" then unknown = unknown + 1
-        elseif level > 0 and (level < v.lo or level > v.hi) then lvl = lvl + 1 end
-      end
-      if v.class then
-        local _, _, _, _, _, classID, subID = GetItemInfoInstant(k.itemID)
-        if classID ~= v.class or (v.sub and subID ~= v.sub) then cls = cls + 1 end
+      local level, classID, subID = itemFacts(k.itemID)
+      if (v.lo or v.class) and type(level) ~= "number" then unknown = unknown + 1
+      else
+        if v.lo and level > 0 and (level < v.lo or level > v.hi) then lvl = lvl + 1 end
+        if v.class and (classID ~= v.class or (v.sub and subID ~= v.sub)) then cls = cls + 1 end
       end
     end
   end
@@ -55,10 +61,12 @@ end
 
 local step
 local function finish(v, note)
-  local rows, low, lvl, cls, unknown = judge(v)
+  -- (an error here must not leave NS.FilterTesting on: the sweep would ignore every answer)
+  local ok, rows, low, lvl, cls, unknown = pcall(judge, v)
+  if not ok then say(v.name .. ": " .. tostring(rows)); rows, low, lvl, cls, unknown = 0, 0, 0, 0, 0 end
   local line = string.format("%s: %d rows (%d pages%s)%s%s%s%s", v.name, rows, run.page, note or "",
     v.minQ and string.format(", %d white/grey", low) or "", v.lo and string.format(", %d outside the levels (%d unknown)", lvl, unknown) or "",
-    v.class and string.format(", %d of another class", cls) or "", "")
+    v.class and string.format(", %d of another class (%d unknown)", cls, unknown) or "", "")
   say(line)
   run.out[#run.out + 1] = line
   run.i, run.page = run.i + 1, 0
