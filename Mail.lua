@@ -113,6 +113,13 @@ step = function()
   local r = run
   if not r or r.wait then return end
   if not open then run = nil; return end
+  -- the last take not done yet on the server (as the game's own Open All waits - 19.12.2026, the owner: red "internal
+  -- mail database error" / "item not found" all the time: the inbox's update came before the take was done, the next
+  -- take went for a mail on its way out)
+  if C_Mail and C_Mail.IsCommandPending and C_Mail.IsCommandPending() then
+    C_Timer.After(STEP, function() if run == r then step() end end)
+    return
+  end
   settle(r)
   local free = freeSlots()
   for i = GetInboxNumItems() or 0, 1, -1 do
