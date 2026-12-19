@@ -848,7 +848,7 @@ local BOXES = {
   { "of", { "Misc", "Cloth", "Ranged" }, 55, 60, 3.96, { 21, 19, 19, 29 } },
   { "of the", { "Cloth", "Leather", "Staff" }, 10, 29, 0.22, { 20, 18, 18, 29 } },
   { "of Agility", { "Misc", "Leather", "Mail", "W1h", "Ranged" }, 10, 60, 10.36, { 16, 14, 14, 22 } },
-  { "wrath", { "Misc", "Cloth", "Mail", "Plate" }, 15, 54, 1.51, { 21, 19, 19, 28 } },
+  { "wrath", { "Misc", "Cloth", "Mail", "Plate" }, 15, 54, 1.51, { 14, 14, 14, 20 } }, -- (wrath: as often as Tiger - Shadow Wrath, extreme competition; the analysis 21 / 19 / 28)
   { "of the", { "Leather", "Plate", "Staff" }, 30, 60, 0.94, { 28, 26, 26, 37 } },
   { "of Healing", { "Misc", "Cloth", "Leather", "Plate", "Shield", "Staff", "Ranged" }, 5, 60, 4.65, { 23, 21, 21, 26 } },
   { "of Power", { "Misc", "Cloth", "Leather", "Mail", "Plate", "W1h", "W2h", "Staff" }, 5, 60, 2.09, { 23, 23, 23, 28 } },
@@ -856,7 +856,7 @@ local BOXES = {
   { "of the", { "Misc", "Mail", "Plate", "Shield" }, 55, 60, 6.41, { 19, 18, 18, 26 } },
   { "of the", { "Mail" }, 35, 49, 1.51, { 32, 30, 30, 40 } },
   { "of the Sorcerer", { "Misc", "Cloth", "Leather", "Shield", "W1h", "Staff" }, 5, 60, 2.45, { 30, 29, 29, 32 } },
-  { "wrath", { "Misc", "Cloth", "Plate", "Ranged" }, 45, 60, 27.11, { 38, 36, 36, 48 } },
+  { "wrath", { "Misc", "Cloth", "Plate", "Ranged" }, 45, 60, 27.11, { 14, 14, 14, 20 } }, -- (the dear Shadow Wrath, 258 g 8-19.12; the analysis 38 / 36 / 48)
   { "of the", { "Misc", "Mail", "Plate", "Shield" }, 45, 49, 2.45, { 34, 32, 32, 43 } },
   { "of Strength", { "Misc", "Cloth", "Leather", "Mail", "Plate", "Shield", "W2h" }, 5, 60, 2.09, { 42, 42, 42, 51 } },
   { "of the", { "Misc", "Plate", "Shield" }, 50, 54, 3.38, { 57, 54, 54, 70 } },
