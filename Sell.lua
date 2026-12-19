@@ -71,7 +71,7 @@ local HOURS = { 2, 8, 24 }
 local REQUIRED = { "SendSearchQuery", "GetItemKeyFromItem", "GetItemCommodityStatus", "PostItem", "PostCommodity" }
 local COLS = { -- title, justify, x, width
   { "Lvl", "RIGHT", 44, 20 }, { "Type", "LEFT", 70, 76 }, { "Item", "LEFT", 150, 124 },
-  { "Price", "RIGHT", 278, 74 }, { "24 h", "CENTER", 360, 36 }, { "Your last posts", "LEFT", 404, 188 },
+  { "Price", "RIGHT", 278, 74 }, { "24 h", "CENTER", 360, 36 }, { "Sold / unsold", "LEFT", 404, 188 },
 }
 local PRICE_COL, ODDS_COL, HIST_COL = 4, 5, 6
 
@@ -734,8 +734,33 @@ local function marketRecent(key)
   for x in (f[5] or ""):gmatch("%d+") do exp[#exp + 1] = tonumber(x) end
   return sold, exp, tonumber(f[1]) or 0, tonumber(f[2]) or 0
 end
+-- the median of a list of prices (nil when empty)
+local function median(t)
+  if not t or #t == 0 then return nil end
+  local c = {}
+  for i, v in ipairs(t) do c[i] = v end
+  table.sort(c)
+  local m = math.floor((#c + 1) / 2)
+  return #c % 2 == 1 and c[m] or (c[m] + c[m + 1]) / 2
+end
+-- a count and a price after the check/cross: "(check)13 2g00"
+local function tally(n, price, sold)
+  return (sold and YES .. "|cff40ff40" or NO .. "|cffff5050") .. n .. (price and (" " .. short(price)) or "") .. "|r"
+end
+-- the key's market summary over the price list's window (Prices.lua keys): median sold, sold, lowest unsold, unsold, days
+local function marketLong(key)
+  local P = type(AHDealsPrices) == "table" and type(AHDealsPrices.keys) == "table" and AHDealsPrices
+  local a = P and key and P.keys[key]
+  if not a then return nil end
+  local f = {}
+  for x in (tostring(a) .. "|"):gmatch("([^|]*)|") do f[#f + 1] = x end
+  local days = P.since and math.max(1, math.floor((time() - P.since) / 86400 + 0.5)) or 30
+  return tonumber(f[1]), math.floor((tonumber(f[4]) or 0) + 0.5), tonumber(f[6]), math.floor((tonumber(f[8]) or 0) + 0.5), days
+end
 -- the row's history (15.12.2026, the owner: "my last posts right in the row, a check or a cross"): ours, the newest
--- last; without any of ours the market's last sale and return (grey "market")
+-- last; without any of ours the market (19.12.2026, the owner: "clearer, and never 'no history' when there is data"):
+-- the last 48 h as counts with the median price of each ("48h (check)3 2g00 (cross)7 2g20"), else the price list's
+-- whole window with the median sold and the lowest unsold ("17d (check)13 2g00 (cross)16 1g99")
 local function recentText(st, n)
   local own = NS.OwnPosts and NS.OwnPosts(st.key)
   if own and #own > 0 then
@@ -743,12 +768,21 @@ local function recentText(st, n)
     for i = math.max(1, #own - (n or 4) + 1), #own do t[#t + 1] = mark(own[i][1], own[i][3] == "S") end
     return table.concat(t, " ")
   end
-  local sold, exp = marketRecent(st.key)
-  if not sold then return "|cff808080no history|r" end
-  local t = { "|cff808080others:|r" } -- (none of ours: other sellers' last sale and return, 48 h)
-  if sold[#sold] then t[#t + 1] = mark(sold[#sold], true) end
-  if exp[#exp] then t[#t + 1] = mark(exp[#exp], false) end
-  return table.concat(t, " ")
+  local sold, exp, ns, ne = marketRecent(st.key)
+  if sold and (ns > 0 or ne > 0) then
+    local t = { "|cff808080others 48h|r" }
+    if ns > 0 then t[#t + 1] = tally(ns, median(sold), true) end
+    if ne > 0 then t[#t + 1] = tally(ne, median(exp), false) end
+    return table.concat(t, " ")
+  end
+  local med, n2, low, ne2, days = marketLong(st.key)
+  if med or (ne2 and ne2 > 0) then
+    local t = { "|cff808080others " .. days .. "d|r" }
+    if med and n2 > 0 then t[#t + 1] = tally(n2, med, true) end
+    if ne2 > 0 then t[#t + 1] = tally(ne2, low, false) end
+    return table.concat(t, " ")
+  end
+  return "|cff808080no history|r"
 end
 
 local function info(st)
