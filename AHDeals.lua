@@ -3248,7 +3248,8 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
       local net = r.price * 0.95
       local rounds, _, ran = NS.OwnRun(key)
       if net < (NS.VENDOR_X or 1.5) * vendor then r.status = "vendor"
-      elseif rounds >= 1 then
+      -- (20.12.2026, the owner: the vendor after 1 unsold is too soon - his model gives it ~3 tries; 2 rounds at least)
+      elseif rounds >= 2 then
         local q = PRM.RUN_P * PRM.RUN_Q ^ rounds
         if q * (net - vendor) - (1 - q) * PRM.DEP_X * vendor < PRM.TIME_GOLD * PRM.POST_SEC then
           r.status, r.gaveUp = "vendor", ran -- (the vendor only because it kept running out)
