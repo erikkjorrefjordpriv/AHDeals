@@ -2729,7 +2729,16 @@ do
     if (NS.BrowseGen or 0) ~= j.gen then return end -- a suffix search in between: let go again
     local r = j.r
     local ok, list = pcall(takeItems, { key = r.key, itemKey = key, r = r })
-    if ok and type(list) == "table" and #list > 0 then r.list, r.gen = list, j.gen; refresh() end
+    if not (ok and type(list) == "table") then return end
+    -- (20.12.2026, the owner: yellow ? left after the sweep) none left at the limit: gone, the row says so (not a ? that
+    -- finds nothing at its click); the deal last clicked (buying) gets its list too - its Buy button reads buying's gen
+    r.list, r.gen = list, j.gen
+    local b = buying
+    if b and b.r == r and not b.commodity and not BUY_BUSY[b.step] then
+      b.list, b.gen = list, j.gen
+      b.step = #list > 0 and b.left > 0 and "ready" or (b.bought > 0 and "done" or "none")
+    end
+    refresh()
   end
   local function pump()
     if not R then return stop() end
@@ -2740,6 +2749,8 @@ do
       local n = A.GetNumItemSearchResults and A.GetNumItemSearchResults(R.job.itemKey) or 0
       if n > 0 then answer(R.job.itemKey) end -- (a list may come without an event - Search.lua POLL)
       if R.job and GetTime() - R.job.t < 3 then return end
+      -- no answer: once more, last (20.12.2026 - before, it was dropped and kept its ?)
+      if R.job and not R.job.again then R.list[#R.list + 1] = R.job.r; R.again[R.job.r] = true end
       R.job = nil
     end
     if NS.SweepBusy and NS.SweepBusy() or buying and BUY_BUSY[buying.step] then return end
@@ -2747,10 +2758,11 @@ do
     local r
     while R.list[1] and not r do
       local x = table.remove(R.list, 1)
-      if stale(x) and not (buying and buying.r == x) then r = x end
+      -- (the deal last clicked too - 20.12.2026: it was left out and kept its ?; a purchase running waits above)
+      if stale(x) then r = x end
     end
     if not r then return stop() end
-    R.job = { r = r, itemKey = r.itemKey, t = GetTime(), gen = NS.BrowseGen or 0 }
+    R.job = { r = r, itemKey = r.itemKey, t = GetTime(), gen = NS.BrowseGen or 0, again = R.again[r] }
     local order = Enum and Enum.AuctionHouseSortOrder
     if NS.AHTag then NS.AHTag("relook") end
     if not pcall(A.SendSearchQuery, r.itemKey, { { sortOrder = order and order.Buyout or 4, reverseSort = false } }, true) then R.job = nil end
@@ -2768,7 +2780,7 @@ do
     end
     if #list == 0 then return end
     table.sort(list, function(x, y) return x.relook > y.relook end)
-    R = { list = list }
+    R = { list = list, again = {} }
     if not ticker then ticker = C_Timer.NewTicker(0.2, pump) end
   end
   NS.StopRefresh = stop
