@@ -168,7 +168,7 @@ do
     for _, name in ipairs({ "SendBrowseQuery", "RequestMoreBrowseResults", "SendSearchQuery", "SendSellSearchQuery",
       "RequestMoreItemSearchResults", "RequestMoreCommoditySearchResults", "PlaceBid", "StartCommoditiesPurchase",
       "ConfirmCommoditiesPurchase", "PostItem", "ConfirmPostItem", "PostCommodity", "ConfirmPostCommodity",
-      "QueryOwnedAuctions", "QueryBids", "CancelAuction", "ReplicateItems", "SearchForFavorites" }) do
+      "QueryOwnedAuctions", "QueryBids", "CancelAuction", "ReplicateItems", "SearchForFavorites", "SearchForItemKeys" }) do
       if type(A[name]) == "function" then
         hooksecurefunc(A, name, function(a1)
           callT = GetTime()

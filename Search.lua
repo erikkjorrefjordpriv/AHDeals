@@ -1178,7 +1178,7 @@ end
 
 -- the result list of a search: the rows worth a look-up, the most promising first
 local function onBrowse(fresh, tAns)
-  if NS.FilterTesting then return end -- (FilterTest.lua's queries)
+  if NS.FilterTesting or NS.KeysAsked then return end -- (FilterTest.lua's queries; a list of item keys: not a search)
   local d = getDB()
   if not d then return end
   local ok, list = pcall(A.GetBrowseResults)
@@ -1436,6 +1436,7 @@ end
 -- the text of every search sent (the auction house's own search box, ours): a new search starts with it
 if hooksecurefunc and A and A.SendBrowseQuery then
   hooksecurefunc(A, "SendBrowseQuery", function(q)
+    NS.KeysAsked = nil
     if NS.FilterTesting then return end -- (FilterTest.lua's queries: not a search, not the window's filters)
     -- (each suffix search lets the game forget the auctions looked up before it: NS.BrowseGen - a deal's r.gen)
     NS.BrowseGen = (NS.BrowseGen or 0) + 1
@@ -1445,6 +1446,8 @@ if hooksecurefunc and A and A.SendBrowseQuery then
     if not direct and type(q) == "table" then uiQuery = q end -- (the window's: its filters, for a direct search)
     if cur and cur.state == "searching" and type(q) == "table" then local ok, s = pcall(qText, q); cur.st.q = ok and s or "?" end
   end)
+  -- (25.12.2026: SearchForItemKeys - AHLab's test - answers with the same event as a search: its rows are not one's)
+  if A.SearchForItemKeys then hooksecurefunc(A, "SearchForItemKeys", function() NS.KeysAsked = true end) end
   -- a purchase (ours or the game's own window's): the game's query after it (busy, BID_SETTLE)
   for _, f in ipairs({ "PlaceBid", "ConfirmCommoditiesPurchase" }) do
     if A[f] then hooksecurefunc(A, f, function() NS.lastBidT = GetTime() end) end
