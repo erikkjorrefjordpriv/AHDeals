@@ -1446,7 +1446,7 @@ if hooksecurefunc and A and A.SendBrowseQuery then
     if not direct and type(q) == "table" then uiQuery = q end -- (the window's: its filters, for a direct search)
     if cur and cur.state == "searching" and type(q) == "table" then local ok, s = pcall(qText, q); cur.st.q = ok and s or "?" end
   end)
-  -- (25.12.2026: SearchForItemKeys - AHLab's test - answers with the same event as a search: its rows are not one's)
+  -- (25.12.2026: SearchForItemKeys - Sell.lua, AHLab's test - answers with the same event as a search: its rows are not one's)
   if A.SearchForItemKeys then hooksecurefunc(A, "SearchForItemKeys", function() NS.KeysAsked = true end) end
   -- a purchase (ours or the game's own window's): the game's query after it (busy, BID_SETTLE)
   for _, f in ipairs({ "PlaceBid", "ConfirmCommoditiesPurchase" }) do

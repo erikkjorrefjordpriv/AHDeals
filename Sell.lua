@@ -58,6 +58,11 @@ local function freshEnough(st, ahead)
   if st.liveT then return GetTime() - st.liveT <= within end
   return st.scanT ~= nil and time() - st.scanT <= within
 end
+-- the whole bag's lowest prices in one query (25.12.2026, SearchForItemKeys - askKeys below)
+local KEYS_MAX = 100 -- keys a query: NEVER more - 101 closed the connection at once (tested 25.12.2026; 100 were answered in 0.12 s)
+local KEYS_AGE = 5 * 60 -- s: a price this old is asked for again
+local KEYS_GAP = 10 -- s from one such query to the next, unless the row posted next needs it or more than KEYS_MAX are due
+local KEYS_CHECKS = 3 -- the first answers: so many rows looked up as well, the prices compared (db.keysLog)
 local AGAIN_SOON = 30 -- s: the same when the auction house did not answer or did not take the post
 local VENDOR_X, VENDOR_UP = 1.5, 3 -- x what a vendor pays: the least a post must bring; the price with nothing else known
 
@@ -107,6 +112,7 @@ local page, ahOpen = nil, false
 local items, state, offset, selected = {}, {}, 0, nil
 local static = {} -- [key] = { typeName, level, order, short }: what is shown of an item that does not change
 local searching, missing
+local asking -- the query of the bag's keys not answered yet: { t, ids = { [id of the item key] = { rows' keys } }, n }
 local refresh
 
 -- bags ----------------------------------------------------------------------------------------------------------------
@@ -200,7 +206,7 @@ local function decide(key, st)
   st.worth, st.conf, st.info = worth, conf, info
   st.hist = NS.PostHistory and NS.PostHistory(st.name) -- (shown: how often ours ran out; the value has it already)
   st.fair = NS.MarketFair and NS.MarketFair(key) -- (for the log only)
-  local lowest = st.liveT and "lowest on the AH" or st.from == "bought" and "lowest when bought"
+  local lowest = (st.liveT or st.from == "keys") and "lowest on the AH" or st.from == "bought" and "lowest when bought"
     or st.from == "sweep" and "lowest in the sweep" or "lowest in the scan"
   if not (st.liveT or st.scanT) then
     -- not looked up yet: its worth for now (never posted at that - "Post next" looks it up first)
@@ -471,7 +477,7 @@ local function auctionsOf(s)
   return list
 end
 
-local lookNext
+local searchDone -- (the next look-up, and the check of the bag query's price: below)
 local function searchAnswer(commodity, arg)
   local s = searching
   if not s or s.commodity ~= commodity then return end
@@ -488,8 +494,141 @@ local function searchAnswer(commodity, arg)
     st.auctions, st.buyR, st.itemKey, st.lookGen = ok2 and all or nil, nil, s.itemKey, NS.BrowseGen or 0
     decide(s.key, st)
   end
+  searchDone(s.key, st and st.live, st and st.liveN)
+end
+
+-- the lowest price of every row in one query ---------------------------------------------------------------------------
+-- 25.12.2026 (a friend of the owner's: "can price 100 items with one call"): a look-up a row is 0.65 s, 50 rows 30 s -
+-- C_AuctionHouse.SearchForItemKeys answers the lowest price and how many are out for up to KEYS_MAX item keys at once.
+-- Taken as the sweep's prices are (st.scanT, st.from "keys"): how many are under its worth it does not say, so a row
+-- with the cheapest far under is still looked up alone (st.needLive), and so is one with ours among them (the lowest
+-- may be ours) or one the answer left out. No answer twice, or two prices unlike the look-ups': off for the session.
+local keysT, keysFails, keysOff, keysBad, keysOk = 0, 0, false, 0, 0
+local checks = {} -- { { key, min, qty }, ... }: rows to look up to compare
+
+local function keysLog(...)
+  local db = NS.DB()
+  if type(db) ~= "table" then return end
+  if type(db.keysLog) ~= "table" then db.keysLog = {} end
+  local L = db.keysLog
+  L[#L + 1] = time() .. "|" .. table.concat({ ... }, "|")
+  while #L > 200 do table.remove(L, 1) end
+end
+
+local function keyId(k)
+  return (k.itemID or 0) .. ":" .. (k.itemSuffix or 0) .. ":" .. (k.itemLevel or 0)
+end
+
+-- its price is worth asking for again (not one bought from now, on its way, or that failed: those are looked up alone)
+local function keysDue(st, now)
+  if st.status == "searching" or st.status == "posting" or st.status == "buy" or st.postFails or (st.tries or 0) > 0 then return false end
+  if st.keysNo and now - st.keysNo < KEYS_AGE then return false end
+  if st.liveT then return now - st.liveT >= KEYS_AGE end
+  return not st.scanT or time() - st.scanT >= KEYS_AGE
+end
+
+local function keysMay()
+  local A = C_AuctionHouse
+  return not keysOff and not asking and not (NS.DB() or {}).keysStop and A.SearchForItemKeys ~= nil and not (NS.SweepBusy and NS.SweepBusy())
+end
+
+-- the query, `first` (the row wanted now) in it: true when sent
+local function askKeys(now, first)
+  local A = C_AuctionHouse
+  local keys, ids = {}, {}
+  local function add(it)
+    if #keys >= KEYS_MAX or not keysDue(it.st, now) then return end
+    local loc = it.locs[1] and location(it.locs[1])
+    if not loc then return end
+    local ok, status = pcall(A.GetItemCommodityStatus, loc)
+    if not ok or status ~= 1 then return end -- (2: a commodity, 0: not known yet)
+    local ok2, k = pcall(A.GetItemKeyFromItem, loc)
+    if not ok2 or type(k) ~= "table" or not k.itemID then return end
+    local id = keyId(k)
+    if not ids[id] then ids[id] = {}; keys[#keys + 1] = k end
+    for _, key in ipairs(ids[id]) do if key == it.key then return end end
+    table.insert(ids[id], it.key)
+  end
+  if first then add(first) end
+  if first and #keys == 0 then return false end
+  for _, it in ipairs(items) do add(it) end
+  if #keys < 2 or #keys > KEYS_MAX then return false end -- (one alone: its look-up tells more)
+  local order = Enum and Enum.AuctionHouseSortOrder
+  if NS.AHTag then NS.AHTag("sellkeys") end
+  asking, keysT = { t = now, ids = ids, n = #keys }, now
+  if not pcall(A.SearchForItemKeys, keys, { { sortOrder = order and order.Price or 0, reverseSort = false } }) then
+    asking, keysOff = nil, true
+    keysLog("error", #keys)
+    return false
+  end
+  return true
+end
+
+local lookNext
+local function keysAnswer()
+  local a = asking
+  if not a then return end
+  local ok, rows = pcall(C_AuctionHouse.GetBrowseResults)
+  if not ok or type(rows) ~= "table" then return end
+  local got, hit = {}, 0
+  for _, r in ipairs(rows) do
+    local id = type(r.itemKey) == "table" and keyId(r.itemKey)
+    if id and a.ids[id] and not got[id] then got[id], hit = r, hit + 1 end
+  end
+  if hit == 0 then return end -- (another search's answer)
+  asking, keysFails = nil, 0
+  local now, ours, same = GetTime(), 0, 0
+  for id, list in pairs(a.ids) do
+    local r = got[id]
+    local min, qty = r and tonumber(r.minPrice) or 0, r and tonumber(r.totalQuantity) or 0
+    for _, key in ipairs(list) do
+      local st = state[key]
+      if st and st.status ~= "searching" and st.status ~= "posting" and st.status ~= "buy" then
+        if r and r.containsOwnerItem then ours = ours + 1 end
+        if not r or r.containsOwnerItem or (min <= 0 and qty > 0) then st.keysNo = now -- (not known by this: its look-up)
+        elseif st.liveT and (st.live or 0) == min and (st.liveN or 0) == qty then st.liveT, same = now, same + 1 -- (as its look-up saw)
+        else
+          st.live, st.liveN, st.scanT, st.from = min > 0 and min or nil, qty, time(), "keys"
+          st.liveT, st.auctions, st.buyR, st.cheaperN, st.status = nil, nil, nil, nil, nil
+          if min > 0 and keysOk + keysBad + #checks < KEYS_CHECKS then checks[#checks + 1] = { key = key, min = min, qty = qty } end
+          decide(key, st)
+        end
+      end
+    end
+  end
+  keysLog("answer", a.n, #rows, hit, ours, same, math.floor((now - a.t) * 1000))
   refresh()
   lookNext()
+end
+
+-- a look-up's answer against what the query said of the row
+local function keysCheck(key, low, n)
+  for i, c in ipairs(checks) do
+    if c.key == key then
+      table.remove(checks, i)
+      local good = low ~= nil and math.abs(low - c.min) <= 1
+      if good then keysOk = keysOk + 1 else keysBad = keysBad + 1 end
+      keysLog("check", key, c.min, c.qty, low or "", n or "", good and 1 or 0)
+      if keysBad >= 2 and not keysOff then
+        keysOff, checks = true, {}
+        for _, st in pairs(state) do
+          if st.from == "keys" and not st.liveT then
+            st.live, st.liveN, st.scanT, st.from = nil, nil, nil, nil
+            if st.status ~= "searching" and st.status ~= "posting" then st.status = nil; decide(st.key, st) end
+          end
+        end
+      end
+      return
+    end
+  end
+end
+
+-- no answer (TIMEOUT, or the auction house said no): the rows' own look-ups; twice in a row: not again this session
+local function keysFailed(why)
+  if not asking then return end
+  keysLog(why, asking.n)
+  asking, keysFails = nil, keysFails + 1
+  if keysFails >= 2 then keysOff = true end
 end
 
 -- a row held back to look up again: never looked up live, the auction house opened since (st.again) or HOLD_AGAIN ago -
@@ -503,6 +642,15 @@ end
 
 -- the row whose price to look up now (nil: none)
 local function pickRow(now)
+  -- the first answers of the bag's query: some of its prices looked up as well (not while posting)
+  if checks[1] and not (NS.LastPost and now - NS.LastPost < POST_QUIET) then
+    while checks[1] do
+      for _, it in ipairs(items) do
+        if it.key == checks[1].key and it.st.status ~= "searching" and it.st.status ~= "posting" then return it, true end
+      end
+      table.remove(checks, 1) -- (gone from the bags)
+    end
+  end
   -- what to look up: the row posted next and the one after it when their price is about to be too old (the next 10 s,
   -- the one after it 30 s before LISTING_FRESH - ready when its turn comes), then rows with no price at all, then those the scan holds back (that
   -- cheap one may be gone), then the unchecked rows once (a price to see on every row); the others go by the scan
@@ -518,7 +666,7 @@ local function pickRow(now)
         end
         if not noinfo and not st.liveT and not st.scanT then noinfo = it end
         if not held and holdAgain(st, now) then held = it end
-      elseif not other and not st.liveT then other = it end
+      elseif not other and not st.liveT and st.from ~= "keys" then other = it end
     end
   end
   -- while posting (a post in the last POST_QUIET s) only the row posted next, when its price is too old: the others
@@ -532,23 +680,39 @@ end
 -- look-up went 0.26 s after the throttle was free on average, 1.02 s from one to the next): asked for by tick and by
 -- each answer; nothing while a post is on its way, the player buys or the page is closed
 lookNext = function()
-  if not ahOpen or missing or searching then return end
+  if not ahOpen or missing or searching or asking then return end
   NS.WhenFree("sell", NS.PRIO.sell, function()
-    if not ahOpen or missing or searching or not (page and page:IsShown()) then return end
+    if not ahOpen or missing or searching or asking or not (page and page:IsShown()) then return end
     if NS.IsBuying and NS.IsBuying() then return end
     for _, it in ipairs(items) do if it.st.status == "posting" then return end end
     local now = GetTime()
-    local want = pickRow(now)
+    local want, check = pickRow(now)
+    -- the whole bag at once: when the row wanted is due (its look-up would cost as much), else when others are and
+    -- nothing is being posted
+    if not check and keysMay() then
+      if want and not (want.st.needLive and not want.st.liveT) and keysDue(want.st, now) then
+        if askKeys(now, want) then return end
+      elseif not want and now - keysT >= KEYS_GAP and not (NS.LastPost and now - NS.LastPost < POST_QUIET) then
+        if askKeys(now) then return end
+      end
+    end
     if not want then return end
     -- (one the game cannot look up yet waits 10 s: the rows after it go on)
     if startSearch(want) then refresh() else want.st.failT = now; lookNext() end
   end)
 end
 
+searchDone = function(key, low, n)
+  if checks[1] then keysCheck(key, low, n) end
+  refresh()
+  lookNext()
+end
+
 -- twice a second while the page is shown: timeouts, and the next price to look up
 local function tick()
   if not ahOpen or missing then return end
   local now, dirty = GetTime(), false
+  if asking and now - asking.t > TIMEOUT then keysFailed("no answer") end
   if searching and now - searching.t > TIMEOUT then
     local st = state[searching.key]
     searching = nil
@@ -1100,7 +1264,7 @@ function S.Wheel(d) offset = offset - d * 3; refresh() end
 local ev = CreateFrame("Frame")
 for _, e in ipairs({ "AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "BAG_UPDATE_DELAYED", "COMMODITY_SEARCH_RESULTS_UPDATED",
   "ITEM_SEARCH_RESULTS_UPDATED", "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED", "AUCTION_HOUSE_THROTTLED_SYSTEM_READY",
-  "UI_ERROR_MESSAGE" }) do
+  "UI_ERROR_MESSAGE", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED", "AUCTION_HOUSE_BROWSE_FAILURE" }) do
   pcall(ev.RegisterEvent, ev, e) -- an event this client does not know must not stop the rest
 end
 ev:SetScript("OnEvent", function(_, e, arg, msg2)
@@ -1113,12 +1277,19 @@ ev:SetScript("OnEvent", function(_, e, arg, msg2)
     end
     if page and page:IsShown() then rebuild(); refresh() end
   elseif e == "AUCTION_HOUSE_CLOSED" then
-    ahOpen, searching = false, nil
+    if asking then
+      keysLog("closed", asking.n)
+      -- (the connection went as it did with 101 keys, or the player closed it just then: never sent again, db.keysStop)
+      if GetTime() - asking.t < 2 and NS.DB() then NS.DB().keysStop = time() end
+    end
+    ahOpen, searching, asking, checks = false, nil, nil, {}
     for _, st in pairs(state) do
       if st.status == "searching" or st.status == "posting" then st.status = nil end
     end
   elseif e == "BAG_UPDATE_DELAYED" then
     if page and page:IsShown() then rebuild(); refresh() end
+  elseif e == "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED" then keysAnswer()
+  elseif e == "AUCTION_HOUSE_BROWSE_FAILURE" then keysFailed("failure")
   elseif e == "COMMODITY_SEARCH_RESULTS_UPDATED" then searchAnswer(true, arg)
   elseif e == "ITEM_SEARCH_RESULTS_UPDATED" then searchAnswer(false, arg)
   elseif e == "AUCTION_HOUSE_THROTTLED_MESSAGE_DROPPED" then postRefused("dropped")
