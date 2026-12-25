@@ -87,7 +87,10 @@ end
 -- hist   every purchase and sale, in order (History.lua): { kind = "B", when, name, key, qty, paid, soldQty, soldNet
 --        (what its units sold for after the cut), soldAt } and { kind = "S", when, name, key, qty, net (after the cut),
 --        gross, cut, back (deposit), cost, known (units with a cost), bought (when the first was bought) }
+-- 25.12.2026: only the rows added since are read when the log has just grown (all 30,000 before, at each post and
+-- purchase: 82 ms every 2 s while posting) - the lists go on in a new table, so what is kept by it (summaryOf) is made anew
 local cache
+local ID_BACK = 2000 -- a post learns its auction's id minutes later: so many rows back are asked again
 local function readLog()
   local db = NS.DB and NS.DB()
   if not (db and NS.RealmKey) then return nil end
@@ -98,7 +101,17 @@ local function readLog()
   local Q, byName, open = {}, {}, {}
   local sales, buys, posts, ends, deposits, hist = {}, {}, {}, {}, {}, {}
   local first
-  for i = 1, n do
+  local from, c = 1, cache
+  if c and c.rk == rk and c.log == log and c.n > 0 and n > c.n and log[c.n] == c.last and log[1] == c.row1 then
+    Q, byName, open, first, from = c.Q, c.keyOf, c.open, c.first, c.n + 1
+    sales, buys, posts, ends, deposits, hist = c.sales, c.buys, c.posts, c.ends, c.deposits, c.hist
+    for i = math.max(1, c.n - ID_BACK), c.n do
+      local e = log[i]
+      if e[1] == "P" and e[13] then deposits[e[13]] = tonumber(e[8]) or 0 end
+    end
+  end
+  cache = nil -- (an error half way: read all of it again)
+  for i = from, n do
     local e = log[i]
     local kind, key, name = e[1], e[3] or nil, e[4] or nil
     local qty = math.max(1, tonumber(e[5]) or 1)
@@ -158,7 +171,7 @@ local function readLog()
     end
   end
   cache = { rk = rk, n = n, last = log[n], log = log, Q = Q, sales = sales, buys = buys, posts = posts, ends = ends,
-            deposits = deposits, first = first, keyOf = byName, hist = hist }
+            deposits = deposits, first = first, keyOf = byName, hist = hist, open = open, row1 = log[1] }
   return cache
 end
 St.ReadLog = readLog -- (History.lua)

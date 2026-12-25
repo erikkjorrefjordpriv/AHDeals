@@ -698,8 +698,14 @@ local function ownSales(rk)
   local log = db.log[rk] or {}
   local c = ownCache
   if c and c.rk == rk and c.n == #log and c.last == log[#log] then return c.map end
-  local open, map = {}, {}
-  for _, e in ipairs(log) do
+  local open, map, from = {}, {}, 1
+  -- (the log has only grown: just the new rows - 25.12.2026, 16 ms at each post before)
+  if c and c.rk == rk and c.log == log and c.n > 0 and #log > c.n and log[c.n] == c.last and log[1] == c.row1 then
+    open, map, from = c.open, c.map, c.n + 1
+  end
+  ownCache = nil
+  for i = from, #log do
+    local e = log[i]
     local kind, name = e[1], e[4]
     if kind == "P" and name then
       open[name] = open[name] or {}
@@ -715,7 +721,7 @@ local function ownSales(rk)
       end
     end
   end
-  ownCache = { rk = rk, n = #log, last = log[#log], map = map }
+  ownCache = { rk = rk, n = #log, last = log[#log], map = map, open = open, log = log, row1 = log[1] }
   return map
 end
 -- ours of a key that ran out in a row: the newest back to its last sale, HALF_OWN days at most. Returns the rounds (the
@@ -4108,6 +4114,18 @@ ev:SetScript("OnEvent", function(_, e, arg)
     if type(db.targets) ~= "table" then db.targets = {} end
     if type(db.suffix) ~= "table" then db.suffix = {} end
     if type(db.sales) ~= "table" then db.sales = {} end
+    -- (25.12.2026) the sales between two scans older than they are used (SOLD_DAYS, saleValues): 6 MB of the saved file, the
+    -- newest 20 days old, as no scans are made any more
+    pcall(function()
+      local old = math.floor(time() / 86400) - SOLD_DAYS
+      for _, s in pairs(db.sales) do
+        for _, name in ipairs({ "key", "seg" }) do
+          for k, l in pairs(type(s) == "table" and type(s[name]) == "table" and s[name] or {}) do
+            if type(l) ~= "table" or type(l.d) ~= "table" or (tonumber(l.d[#l.d]) or 0) < old then s[name][k] = nil end
+          end
+        end
+      end
+    end)
     if type(db.track) ~= "table" then db.track = {} end
     if type(db.buys) ~= "table" then db.buys = {} end
     db.scans = nil -- the short history of scans: now in the archive outside the game
