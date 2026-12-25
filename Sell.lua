@@ -44,6 +44,7 @@ local TIMEOUT = 5
 local POST_TRIES = 3 -- posts the game did not take before the row is held back
 local POST_QUIET = 4 -- s after a post: no look-ups but the next row's (8.12.2026)
 local SCAN_FRESH = 30 * 60 -- s: the latest scan's lowest price stands in for a look-up until it is this old
+local HOLD_AGAIN = 5 * 60 -- s: a row held back is looked up again when its look-up is this old (25.12.2026: once only before)
 local LISTING_FRESH = 30 * 60 -- s: a lowest price this old at most is posted at, with no look-up
 -- (6.12.2026: what the Buy page's look-up saw, 15 -> 30 min, and the scan's and the sweep's as well (before: looked up
 -- when older than a minute). Every look-up Post next still had to make was of an item bought 15-17 min before; a new,
@@ -110,8 +111,12 @@ local function sellable(l, bound)
   return true
 end
 
--- the price boxes (gold, silver, copper) of the selected row
+-- the price boxes (gold, silver, copper) of the selected row; boxed: the price put in them by us - only another one was
+-- typed (25.12.2026: they were held against the row's price, so one looked up after the click made the old price in the
+-- boxes a typed one, over every rule)
+local boxed
 local function setBoxes(copper)
+  boxed = copper and math.floor(copper + 0.5) or nil
   if not page then return end
   if not copper then page.gold:SetText(""); page.silver:SetText(""); page.copper:SetText(""); return end
   copper = math.floor(copper + 0.5)
@@ -122,6 +127,14 @@ end
 local function readBoxes()
   local v = (tonumber(page.gold:GetText()) or 0) * 10000 + (tonumber(page.silver:GetText()) or 0) * 100 + (tonumber(page.copper:GetText()) or 0)
   return v > 0 and math.floor(v) or nil
+end
+
+-- the selected row has a new price and nothing is typed: the boxes show it
+local function syncBoxes()
+  local st = selected and state[selected]
+  local cur = st and (st.manual or st.price)
+  cur = cur and math.floor(cur + 0.5) or nil
+  if st and cur ~= boxed and readBoxes() == boxed then setBoxes(cur) end
 end
 
 -- 8.12.2026, the owner: "cheaper ones that came up when we sell - buy them when they are deals too, so ours goes up at
@@ -385,7 +398,9 @@ local function startSearch(it)
   local order = Enum and Enum.AuctionHouseSortOrder
   local sort = it.commodity and (order and order.Price or 0) or (order and order.Buyout or 4)
   searching = { key = it.key, id = it.id, itemKey = itemKey, commodity = it.commodity, t = GetTime() }
-  it.st.status = "searching"
+  -- (held back after POST_TRIES or no answer: it starts over)
+  if it.st.status == "hold" then it.st.postFails = nil end
+  it.st.status, it.st.again = "searching", nil
   if NS.AHTag then NS.AHTag("selllook") end
   A.SendSearchQuery(itemKey, { { sortOrder = sort, reverseSort = false } }, false)
   return true
@@ -452,6 +467,14 @@ local function searchAnswer(commodity, arg)
   lookNext()
 end
 
+-- a row held back to look up again: never looked up live, the auction house opened since (st.again) or HOLD_AGAIN ago -
+-- the cheap one may be gone, the price may pay now, the game may answer. Not one with no worth: no look-up gives it one
+local function holdAgain(st, now)
+  if st.status ~= "hold" then return false end
+  if not st.liveT then return st.scanT ~= nil or (st.again and st.worth ~= nil) or false end
+  return st.worth ~= nil and (st.again or now - st.liveT >= HOLD_AGAIN) or false
+end
+
 -- the row whose price to look up now (nil: none)
 local function pickRow(now)
   -- what to look up: the row posted next and the one after it when their price is about to be too old (the next 10 s,
@@ -460,7 +483,7 @@ local function pickRow(now)
   local ahead, next2, noinfo, held, other = 0, nil, nil, nil, nil
   for _, it in ipairs(items) do
     local st = it.st
-    if not st.manual and st.status ~= "searching" and st.status ~= "posting" and (st.tries or 0) < 2
+    if not st.manual and st.status ~= "searching" and st.status ~= "posting" and ((st.tries or 0) < 2 or holdAgain(st, now))
       and not (st.failT and now - st.failT < 10) then
       if st.checked then
         if st.status ~= "hold" then
@@ -468,7 +491,7 @@ local function pickRow(now)
           if ahead <= 2 and not next2 and not freshEnough(st, ahead == 1 and 10 or 30) then next2 = it end
         end
         if not noinfo and not st.liveT and not st.scanT then noinfo = it end
-        if not held and st.status == "hold" and not st.liveT and st.scanT then held = it end
+        if not held and holdAgain(st, now) then held = it end
       elseif not other and not st.liveT then other = it end
     end
   end
@@ -669,10 +692,10 @@ local function applyBoxes()
   if not st then return end
   local v = readBoxes()
   if v then
-    if v == math.floor((st.manual or st.price or 0) + 0.5) then return end -- nothing typed
+    if v == boxed then return end -- nothing typed
     st.manual = v
   elseif st.manual then st.manual, st.liveT, st.live, st.tries = nil, nil, nil, 0
-  else return end
+  else setBoxes(st.price); return end
   decide(selected, st)
   setBoxes(st.manual or st.price)
   refresh()
@@ -683,11 +706,12 @@ local function postSelected()
   if not ahOpen or missing or not selected then return end
   local st = state[selected]
   if not st or st.status == "posting" then return end
+  syncBoxes()
   local v = readBoxes()
   if not v then msg("Type a price first."); return end
   for _, it in ipairs(items) do
     if it.key == selected then
-      if v ~= math.floor((st.price or 0) + 0.5) then st.manual = v; decide(selected, st) end
+      if v ~= boxed then st.manual = v; decide(selected, st); setBoxes(v) end
       post(it, v)
       return
     end
@@ -924,6 +948,7 @@ end
 
 refresh = function()
   if not (page and page:IsShown()) then return end
+  syncBoxes()
   local n = #items
   offset = math.max(0, math.min(offset, n - ROWS))
   local checked, ready, posting = 0, 0, false
@@ -1163,6 +1188,11 @@ end
 ev:SetScript("OnEvent", function(_, e, arg, msg2)
   if e == "AUCTION_HOUSE_SHOW" then
     ahOpen = true
+    for _, st in pairs(state) do
+      if st.status == "hold" then
+        if st.manual then st.status, st.note, st.postFails = "ready", nil, nil else st.again = true end
+      end
+    end
     if page and page:IsShown() then rebuild(); refresh() end
   elseif e == "AUCTION_HOUSE_CLOSED" then
     ahOpen, searching = false, nil
