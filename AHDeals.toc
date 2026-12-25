@@ -20,5 +20,6 @@ Search.lua
 FilterTest.lua
 Record.lua
 Mail.lua
+Vendor.lua
 Stats.lua
 History.lua

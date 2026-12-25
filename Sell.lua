@@ -236,6 +236,7 @@ local function decide(key, st)
     -- (not one of our deals: priced, but checked by hand - it may be the player's own)
     if not st.deal and not flip and not st.picked then st.checked = false end
     if buyN then st.buyNote, st.status = st.status == "hold" and st.note or nil, "buy" end
+    if NS.GiveUp then NS.GiveUp(key, st.status == "hold" and st.price and st.count or nil) end
     logDecision(key, st)
     return
   end
@@ -276,6 +277,7 @@ local function decide(key, st)
   end
   -- cheaper deals to buy first (buyFirst): Post next buys them, then posts ours at this price (or holds it back)
   if buyN then st.buyNote, st.status = st.status == "hold" and (st.note or "held back") or nil, "buy" end
+  if NS.GiveUp then NS.GiveUp(key, plan.status == "vendor" and st.status == "hold" and st.count or nil) end -- (Vendor.lua's button)
   if not st.needLive then logDecision(key, st, plan) end
 end
 
@@ -366,6 +368,7 @@ local function rebuild()
       st = { checked = deal or not skipped()[it.id], deal = deal, name = it.name }
       state[it.key] = st
     end
+    st.count = it.count
     st.id, st.key, st.quality, st.tex = it.id, it.key, it.quality, it.tex
     it.st = st
     st.vendor = it.vendor or st.vendor

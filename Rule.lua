@@ -133,14 +133,15 @@ local function build(L)
   end
   local map, cut = {}, now - HELD_DAYS * 86400
   for k, U in pairs(units) do
-    local n, failed = 0, 0
+    local n, failed, bags = 0, 0, 0 -- bags: bought by us, not out on the auction house
     for j = 1, #U do
       if (U[j].t or 0) >= cut then
         n = n + 1
         if U[j].f >= 1 then failed = failed + 1 end
+        if U[j].b and U[j].s ~= 1 then bags = bags + 1 end
       end
     end
-    if n > 0 then map[k] = { n, failed } end
+    if n > 0 then map[k] = { n, failed, nil, bags } end
   end
   local vcut = now - VENDOR_BLOCK_DAYS * 86400
   for k, t in pairs(vend) do
@@ -150,6 +151,17 @@ local function build(L)
     end
   end
   return map
+end
+
+-- the units of a key we bought here that are in the bags by the log, read afresh (Vendor.lua: what it may sell)
+function NS.HeldBags(key)
+  local db = NS.DB and NS.DB()
+  local L = db and type(db.log) == "table" and NS.RealmKey and db.log[NS.RealmKey()]
+  if type(L) ~= "table" or not key then return 0 end
+  local n = #L
+  if not held.map or held.n ~= n or held.last ~= L[n] then held = { n = n, last = L[n], at = GetTime(), map = build(L) } end
+  local h = held.map[key]
+  return h and h[4] or 0
 end
 
 -- the units of a key we hold, and how many of them ran out at least once (read again when the log has grown, every
