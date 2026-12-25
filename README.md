@@ -20,11 +20,11 @@ for fresh prices. (A copy of the repository works too, without the price list un
   profit** (the least a deal must make), **Min ROI** and **Max price** (no unit dearer; empty: no limit) - Enter applies.
 - `/ahdeals scan` reads the whole auction house, at most once per 15 minutes (the game's limit). The prices come from
   the price list; a scan adds your own data.
-- **Sell:** your bags' gear with a suggested price and duration; post one by one. **Price test** (off by default) posts a first copy now and then at 1.1-1.35 x its worth to learn which price pays; `/ahdeals selltest` shows how it goes.
+- **Sell:** your bags' gear, each with its price and duration set for you; **Post next** posts one a click. It never waits: with cheaper copies out far under an item's worth it posts at its worth when few are (they sell first), at the cheapest when many are. A red row goes to a vendor.
 - **Stats:** profit per day (or per hour today) or by item type, level range and suffix, what sold and was bought, the time from buying to selling, when things sell (by hour), the margin of the sales, how much sells by price and the best and worst items - for today, 7 or 14 days. Profit is counted when an item sells: what it brought after the cut, less what it cost, less the deposits.
 - **History:** every purchase and sale of the last 14 days - bought, sold or all - with the time, what was paid, what it sold for after the cut, the profit and ROI (a purchase shows what its units sold for; hover a row for the whole story). Filter by name, price and day; click a column title to sort.
 - **Status bar** (under every page): your active auctions with what they cost and bring if all sell, the ones sold with the gold on its way, and today's profit. Click it for the Stats page.
-- **Macros:** `/click AHDeals_Deals`, `/click AHDeals_Sell`, `/click AHDeals_Stats`, `/click AHDeals_History` switch page; `/click AHDealsGo` and `/click AHDealsSweepAll` sweep; `/run AHDeals_PostNext()` posts the next item on the Sell page.
+- **Macros:** `/click AHDeals_Deals`, `/click AHDeals_Sell`, `/click AHDeals_Stats`, `/click AHDeals_History` switch page; `/click AHDealsGo` and `/click AHDealsStop` sweep and stop; `/run AHDeals_PostNext()` posts the next item on the Sell page.
 - **Mailbox:** opening it takes everything the auction house sent (bought, sold, expired, cancelled, outbid) - never
   a player's mail or cash on delivery. Hold Shift while opening it to take nothing.
 

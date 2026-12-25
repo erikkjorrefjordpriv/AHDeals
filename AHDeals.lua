@@ -2989,7 +2989,7 @@ local function sellOdds2(P, o, sales, apiN, spread)
   local si, ei = tostring(type(P.ritems) == "table" and P.ritems[item] or ""):match("^(%d+)|(%d+)$")
   local ourE, ourX = NS.OurMails(key, o.at)
   -- the copies out: only the cheapest and how many are known here - one under or at the price when the cheapest is
-  local cheaper = (c and copies > 0 and c < price) and 1 or 0
+  local cheaper = (c and copies > 0 and c < price) and math.max(1, o.cheaper or 1) or 0 -- (o.cheaper: how many, when known)
   local same = (c and copies > 0 and c >= price * 0.99 and c <= price * 1.01) and 1 or 0
   local f = { 1, math.log(1 + sales), math.log(1 + math.max(0, copies)),
     (apiN >= 2 and spread and spread > 0.3) and 1 or 0, ratio, math.max(0, ratio),
@@ -3199,16 +3199,41 @@ function NS.CapWorth(key, v)
   if f and f > 0 and v > NS.FAIR_CAP * f then return f, true end
   return v, false
 end
-function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first)
+-- cheaper: how many others are out under the worth (the Sell page, which posts at once whatever is out - 25.12.2026, the
+-- owner: "never wait with selling: the lowest price or our value, by the supply"). The cheapest far under the worth:
+-- NS.OverCheapest picks our worth over it (src "over") or the cheapest (src "cheapest"); nil (the Buy page): "guard"
+-- 25.12.2026, auctions of keys that sell with the cheapest other under 0.7 x the value: at 0.9-1.15 x it 63 % sold with
+-- one cheaper out (239), 50 % with two or more (67); at the cheapest 95 % (4,942) however many were out. Over it pays
+-- when the chance is worth what a return costs - a deposit, the post's time and a day's waiting - as the unit can still go
+-- at the cheapest after: q x 0.95 x (worth - cheapest) > (1 - q) x that. Ours came back: a lower q. OVER_MAX under the
+-- worth at most (the owner: only a single one or so; only 24 of those auctions had three or more)
+local OVER_MAX = 2
+function NS.OverCheapest(q, worth, cheapest, vendor, cheaper)
+  if not q or (cheaper or 1) > OVER_MAX then return false end
+  local cost = PRM.DEP_X * (vendor or 0) + PRM.TIME_GOLD * PRM.POST_SEC + PRM.SELL_TEMPO * worth
+  return q * 0.95 * (worth - cheapest) > (1 - q) * cost
+end
+function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first, cheaper)
   if not worth or worth <= 0 then return nil end
   local r = {}
   r.worth, r.capped = NS.CapWorth(key, worth)
   worth = r.worth
   vendor = vendor or (id and type(db.vendor) == "table" and tonumber(db.vendor[id])) or nil
   local floorW = math.max(1, math.floor(worth))
+  local far -- (the Sell page, the cheapest far under the worth: "over" or "cheapest")
   if cheapest then
     local under = math.max(1, math.floor(cheapest))
-    if cheapest < worth * PRM.SELL_GUARD then r.top, r.status, r.src = under, "guard", "lowest"
+    if cheaper and cheapest < worth * PRM.SELL_GUARD then
+      r.q = NS.SellOdds(info, { copies = copies, price = floorW, worth = worth, cheapest = cheapest, hours = SELL_HOURS,
+        x = NS.ValueX(key, id), key = key, cheaper = cheaper })
+      far = NS.OverCheapest(r.q, worth, cheapest, vendor, cheaper) and "over" or "cheapest"
+      -- (the cheapest so low that a vendor pays about as much: our worth all the same while a try at it brings more than
+      -- the vendor - they sell out, the unit is worth it)
+      local x = (NS.VENDOR_X or 1.5) * (vendor or 0)
+      if far == "cheapest" and r.q and 0.95 * under < x and 0.95 * worth >= x
+        and r.q * (0.95 * worth - vendor) > (1 - r.q) * (PRM.DEP_X * vendor + PRM.TIME_GOLD * PRM.POST_SEC) then far = "over" end
+      r.top, r.src, r.top0 = far == "over" and floorW or under, far, under
+    elseif cheapest < worth * PRM.SELL_GUARD then r.top, r.status, r.src = under, "guard", "lowest"
     elseif under > worth then r.top, r.src = floorW, "worth"
     else r.top, r.src = under, "lowest" end
   else r.top, r.src = floorW, "none" end
@@ -3228,11 +3253,16 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
     if best.price < r.top then r.src = "faster" end
   else r.price, r.e = r.top, 0.95 * r.top end -- (no sales known at all: the price, as it is)
   if r.status == "guard" then r.price = r.top end
+  if far then
+    r.price, r.src, r.hours = r.top, far, r.hours or SELL_HOURS
+    r.odds = far == "over" and r.q or NS.SellOdds(info, { copies = copies, price = r.price, worth = worth,
+      cheapest = cheapest, hours = r.hours, x = NS.ValueX(key, id), key = key })
+  end
   -- the step from our last post of the key (PRM.STEP_UP / STEP_DOWN): over a sale, under a return - never over the
   -- cheapest other, nor STEP_MAX x its worth. Down, what a unit brings goes down with it (the buy side counts that);
   -- up, it stays (a step up buys nothing more)
   local lastP, lastK = NS.OwnLast(key)
-  if lastP and lastP > 0 and r.status == "ready" then
+  if lastP and lastP > 0 and r.status == "ready" and far ~= "cheapest" then
     -- (the cap counts from the last sale too, if over its worth - 15.12.2026: Ivycloth Pants of the Elder sold 3/3 at
     -- 72-80s and was told 65s, 1.1 x a worth of 60s)
     local cap = math.floor(math.min(cheapest and cheapest - 1 or math.huge,
@@ -3244,11 +3274,12 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
       r.price = math.max(1, math.min(r.price, math.floor(lastP * (1 - PRM.STEP_DOWN))))
       if r.price < old and old > 0 then r.e = r.e * r.price / old end
     end
+    if far and r.price < cheapest * 1.1 then r.price, r.src, old = r.top0, "cheapest", r.top0 end
     r.step, r.last = lastK, lastP
     if r.price ~= old then
       r.src = "step"
       r.odds = NS.SellOdds(info, { copies = copies, price = r.price, worth = worth, cheapest = cheapest, hours = r.hours,
-        x = NS.ValueX(key, id), key = key }) or r.odds
+        x = NS.ValueX(key, id), key = key, cheaper = cheaper }) or r.odds
     end
   end
   r.vendor = vendor
@@ -3272,7 +3303,7 @@ function NS.SellPlan(key, worth, info, cheapest, copies, vendor, id, durs, first
   end
   -- (a key we posted before steps from that instead: no trial or lift over it)
   local case = first and not r.step and r.status == "ready" and NS.TrialCase(worth, cheapest)
-  -- (the trial only when ticked on the Sell page - db.priceTrial, off by default: 6.12.2026)
+  -- (the trial: off - its box is gone since 25.12.2026; db.priceTrial by hand)
   local a = case and db.priceTrial and NS.TrialPick(key, case, worth, cheapest, r.price)
   if a then
     r.trial, r.arm = a, case .. ":" .. a.m
@@ -4069,6 +4100,7 @@ ev:SetScript("OnEvent", function(_, e, arg)
     end
     db.v = 8
     if type(db.minRoi) ~= "number" then db.minRoi = 100 end
+    db.priceTrial = nil -- (its box on the Sell page is gone, 25.12.2026)
     if type(db.minProfit) ~= "number" then db.minProfit = 5000 end
     if type(db.hist) ~= "table" then db.hist = {} end
     if type(db.histT) ~= "table" then db.histT = {} end

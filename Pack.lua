@@ -13,7 +13,8 @@ local PACK = { "hist", "sales", "track", "mailSeen", "suffix" }
 local PACK_W, AH_JOIN = 20000, 500
 -- the logs written as their lines joined by "~" (ahdata.py reads them): the AH log, and the shadow log of the buy rule
 -- (10.12.2026, Rule.lua), and the expectation log of each unit bought (14.12.2026, AHDeals.lua NS.ExpLog)
-local JOINED = { "ahLog", "shadowLog", "expLog" }
+-- (25.12.2026: and what the Sell page decided, Sell.lua sellLog)
+local JOINED = { "ahLog", "shadowLog", "expLog", "sellLog" }
 
 local fmt, floor, huge = string.format, math.floor, math.huge
 
