@@ -396,7 +396,7 @@ function St.Now()
       for _, o in ipairs(list) do
         if not o.gone and o.name == name then
           local sc = ((kind == "S") == o.sold) and 2 or 0
-          if kind == "S" and math.abs(o.each * o.qty - (tonumber(e[6]) or 0)) <= o.qty then sc = sc + 1 end
+          if kind == "S" and math.abs(o.each - (tonumber(e[6]) or 0)) <= 1 then sc = sc + 1 end
           if sc > score then best, score = o, sc end
         end
       end
@@ -408,7 +408,7 @@ function St.Now()
   for _, o in ipairs(list) do -- (the sold ones take the oldest units bought)
     if not o.gone and o.sold then
       r.sold = r.sold + 1
-      r.incoming = r.incoming + o.each * o.qty * (1 - CUT) + (L.deposits[o.id] or 0)
+      r.incoming = r.incoming + o.each * (1 - CUT) + (L.deposits[o.id] or 0)
       peek(L.Q, o.key, o.qty, taken)
     end
   end
@@ -417,7 +417,7 @@ function St.Now()
       if o.left and at + o.left < now then r.ended = r.ended + 1
       else
         r.n = r.n + 1
-        r.value = r.value + o.each * o.qty * (1 - CUT)
+        r.value = r.value + o.each * (1 - CUT)
         local cost, known = peek(L.Q, o.key, o.qty, taken)
         r.cost = r.cost + cost
         if known < o.qty then r.unknown = r.unknown + 1 end
